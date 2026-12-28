@@ -92,7 +92,7 @@ fn devices_follow_the_setup_while_in_use() {
     until("a second one appears", 15, || named("Second"));
     let output = session.add_source(0, &Source::new(From::Output)).unwrap();
     until("the input is an output too", 15, || named("Test Out").filter(|d| d.outputs == 2));
-    session.set_goes(second, Goes::Virtual { microphone: false });
+    session.set_goes(second, Goes::Virtual { microphone: false, daw: false });
     until("the second one goes", 15, || named("Second").is_none().then_some(()));
     session.remove_source(output);
     until("the output goes", 15, || named("Test Out").is_none().then_some(()));

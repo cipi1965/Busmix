@@ -7,6 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+busmix-daw-link = { path = "../daw-link" }
 busmix-engine = { path = "../engine" }
 busmix-plugin-link = { path = "../plugin-link" }
 serde = { version = "1", features = ["derive"] }
@@ -22,6 +23,7 @@ objc2-core-foundation = "0.3"
 objc2-foundation = "0.3"
 
 [target.'cfg(windows)'.dependencies]
+busmix-asio = { path = "../asio" }
 usbip-audio = { git = "https://github.com/network-audio/usbip-audio", rev = "226e91c26e3c8455a0f94515a44fe781af2de152" }
 windows-core = "0.58"
 windows = { version = "0.58", features = [

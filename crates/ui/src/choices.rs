@@ -3,6 +3,9 @@
 use crate::mixer::Fader;
 use busmix_io::{App, BusPlace, Device, From, Goes, Layout, SlotStatus, Sound, SourcePlace, Status};
 
+/// Only Windows has the mixer's own ASIO device. A setup from there can still be changed elsewhere.
+const DAWS: bool = cfg!(windows);
+
 /// What a click does.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Act {
@@ -12,6 +15,10 @@ pub enum Act {
     Device(Option<usize>, String),
     Rename,
     Microphone(bool),
+    /// Whether music programs can record a bus
+    Daw(bool),
+    /// Shows the maker's own settings for an ASIO device
+    Panel(String),
     /// Whether an application is also heard directly
     Direct(usize, bool),
     Duplicate,
@@ -23,6 +30,13 @@ pub enum Act {
 pub enum Row {
     Title(&'static str),
     Line,
+    /// The same, between parts that move together
+    Break,
+    /// A button for the item above it
+    Button {
+        text: String,
+        act: Act,
+    },
     /// How many channels a strip has
     Channels(Fader, usize),
     Note(String),
@@ -52,9 +66,74 @@ fn reference(device: &Device, all: &[&Device]) -> String {
 
 /// Each device with how the setup names it, and whether that's the one meant by `now`. The default is first.
 fn real(devices: &[Device], input: bool) -> Vec<(&str, String, &Device)> {
-    let all: Vec<&Device> =
-        devices.iter().filter(|d| !d.own && if input { d.inputs > 0 } else { d.outputs > 0 }).collect();
+    // what one that doesn't work has isn't known
+    let has = |d: &Device| d.problem.is_some() || if input { d.inputs > 0 } else { d.outputs > 0 };
+    let all: Vec<&Device> = devices.iter().filter(|d| !d.own && has(d)).collect();
     all.iter().map(|d| (d.name.as_str(), reference(d, &all), *d)).collect()
+}
+
+fn channels(count: u32) -> String {
+    if count == 1 { "1 channel".into() } else { format!("{count} channels") }
+}
+fn sentence(text: &str) -> String {
+    let mut rest = text.chars();
+    rest.next().map_or_else(String::new, |c| c.to_uppercase().to_string() + rest.as_str())
+}
+fn is(device: &Device, named: &str) -> bool {
+    device.id == named || device.name == named
+}
+
+/// The ASIO device that's in use, not counting what a bus plays to.
+fn asio_in_use<'a>(layout: &Layout, but: Option<usize>, devices: &'a [Device]) -> Option<&'a Device> {
+    let sources = layout.inputs.iter().flat_map(|i| &i.sources).filter_map(|s| match &s.from {
+        From::Device(d) => Some(d),
+        _ => None,
+    });
+    let buses = layout.buses.iter().filter(|b| Some(b.index) != but).filter_map(|b| match &b.goes {
+        Goes::Device(d) => Some(d),
+        Goes::Virtual { .. } => None,
+    });
+    let mut used = sources.chain(buses);
+    used.find_map(|d| devices.iter().find(|x| is(x, d)).filter(|x| x.is_asio()))
+}
+
+/// Puts the ASIO devices in a group of their own, before those of Windows. Each comes with its row.
+fn grouped(rows: Vec<(&Device, Row)>, input: bool, in_use: Option<&Device>, title: &'static str) -> Vec<Row> {
+    let (asio, others): (Vec<_>, Vec<_>) = rows.into_iter().partition(|(d, _)| d.is_asio());
+    let mut all = vec![];
+    if asio.is_empty() {
+        all.push(Row::Title(title));
+        all.extend(others.into_iter().map(|(_, row)| row));
+        return all;
+    }
+    all.push(Row::Title("ASIO"));
+    for (device, row) in asio {
+        let Row::Item { text, detail, chosen, act } = row else { continue };
+        let why = match &device.problem {
+            Some(problem) => Some(sentence(problem)),
+            None => in_use.filter(|d| d.id != device.id).map(|_| "One at a time".into()),
+        };
+        if let (Some(detail), false) = (&why, chosen) {
+            all.push(Row::Off { text, detail: detail.clone() });
+            continue;
+        }
+        let has = format!("{} in, {} out", device.inputs, device.outputs);
+        let detail = why.or(Some(detail).filter(|d| !d.is_empty())).unwrap_or(has);
+        let panel = format!("{text} settings");
+        all.push(Row::Item { text, detail, chosen, act });
+        if chosen && device.problem.is_none() {
+            all.push(Row::Button { text: panel, act: Act::Panel(device.id.clone()) });
+        }
+    }
+    all.extend([Row::Break, Row::Title("Windows")]);
+    all.extend(others.into_iter().map(|(device, row)| match row {
+        Row::Item { text, detail, chosen, act } if detail.is_empty() => {
+            let count = if input { device.inputs } else { device.outputs };
+            Row::Item { text, detail: channels(count), chosen, act }
+        }
+        row => row,
+    }));
+    all
 }
 
 /// What an input can be made of. `label` is what the mixer calls a source now.
@@ -88,15 +167,19 @@ pub fn sources(
     let mut device_rows = vec![];
     let (own, other) = find(&|f| *f == From::Device("default".into()));
     let default = Act::Source(From::Device("default".into()));
-    device_rows.push(item("Default input", other.unwrap_or_default(), own.is_some(), default));
+    let default = item("Default input", other.unwrap_or_default(), own.is_some(), default);
     for (name, reference, device) in real(devices, true) {
         let is = |f: &From| matches!(f, From::Device(d) if *d == reference || *d == device.id);
         let (own, other) = find(&is);
         // removing takes the source as the setup names it
         let act = Act::Source(own.clone().unwrap_or(From::Device(reference.clone())));
-        device_rows.push(item(name, other.unwrap_or_default(), own.is_some(), act));
+        device_rows.push((device, item(name, other.unwrap_or_default(), own.is_some(), act)));
     }
+    let mut device_rows = grouped(device_rows, true, asio_in_use(layout, None, devices), "Devices");
+    let first = device_rows.iter().rposition(|r| matches!(r, Row::Title(_))).map_or(0, |title| title + 1);
+    device_rows.insert(first, default);
     let (output, _) = find(&|f| *f == From::Output);
+    let (daw, _) = find(&|f| *f == From::Daw);
     // what isn't there now stays in the list, so that it can be removed
     for source in left {
         let row = item(label(source), "Not there now", true, Act::Source(source.from.clone()));
@@ -104,27 +187,38 @@ pub fn sources(
     }
     let mut rows = vec![Row::Title("Applications")];
     rows.append(&mut app_rows);
-    rows.push(Row::Title("Devices"));
     rows.append(&mut device_rows);
     rows.push(Row::Line);
     let detail = if output.is_some() { "On" } else { "" };
     rows.push(item("Show as an output in other apps", detail, output.is_some(), Act::Source(From::Output)));
+    if DAWS || daw.is_some() {
+        let detail = if daw.is_some() { "On" } else { "" };
+        rows.push(item("Output in DAWs", detail, daw.is_some(), Act::Source(From::Daw)));
+    }
     rows
 }
 
 /// The devices a physical bus can play to; without one, those for a new bus.
-pub fn outputs(bus: Option<&BusPlace>, devices: &[Device], label: impl FnOnce() -> String) -> Vec<Row> {
+pub fn outputs(
+    layout: &Layout,
+    bus: Option<&BusPlace>,
+    devices: &[Device],
+    label: impl FnOnce() -> String,
+) -> Vec<Row> {
     let index = bus.map(|b| b.index);
     let now = bus.and_then(|b| if let Goes::Device(d) = &b.goes { Some(d.as_str()) } else { None });
-    let mut rows = vec![Row::Title("Plays to")];
+    let mut rows = vec![];
     let default = Act::Device(index, "default".into());
-    rows.push(item("Default output", "Follows the system", now == Some("default"), default));
+    let default = item("Default output", "Follows the system", now == Some("default"), default);
     let mut found = now.is_none_or(|n| n == "default");
     for (name, reference, device) in real(devices, false) {
         let chosen = now.is_some_and(|n| n == device.id || n == reference);
         found |= chosen;
-        rows.push(item(name, "", chosen, Act::Device(index, reference)));
+        rows.push((device, item(name, "", chosen, Act::Device(index, reference))));
     }
+    let mut rows = grouped(rows, false, asio_in_use(layout, index, devices), "Plays to");
+    let first = rows.iter().rposition(|r| matches!(r, Row::Title(_))).map_or(0, |title| title + 1);
+    rows.insert(first, default);
     if let (Some(now), false) = (now, found) {
         rows.push(item(label(), "Not there now", true, Act::Device(index, now.into())));
     }
@@ -201,8 +295,11 @@ pub fn strip(layout: &Layout, fader: Fader, label: impl Fn(&SourcePlace) -> Stri
     match fader {
         Fader::Bus(b) => {
             what = "bus";
-            if let Some(Goes::Virtual { microphone }) = layout.bus(b).map(|b| &b.goes) {
+            if let Some(Goes::Virtual { microphone, daw }) = layout.bus(b).map(|b| &b.goes) {
                 rows.push(item("Show as a microphone in other apps", "", *microphone, Act::Microphone(!microphone)));
+                if DAWS || *daw {
+                    rows.push(item("Show as a microphone in DAWs (ASIO)", "", *daw, Act::Daw(!daw)));
+                }
             }
         }
         // Windows always plays an application directly
@@ -238,6 +335,7 @@ mod tests {
             default_output: false,
             own,
             built_in: false,
+            problem: None,
         }
     }
     fn app(id: &str, regular: bool, playing: bool) -> App {
@@ -316,14 +414,67 @@ mod tests {
             plugins: vec![],
         };
         let devices = [device("4", "Speakers", 0, false), device("1", "Mic", 1, false)];
-        let rows = |d: &str| outputs(Some(&bus(d)), &devices, || "Headphones".into());
+        let rows = |d: &str| outputs(&Layout::default(), Some(&bus(d)), &devices, || "Headphones".into());
         assert_eq!(chosen(&rows("Headphones")), ["Headphones"]);
         assert_eq!(chosen(&rows("4")), ["Speakers"]);
         assert_eq!(chosen(&rows("default")), ["Default output"]);
         assert!(find(&rows("4"), "Mic").is_empty());
-        let new = outputs(None, &devices, String::new);
+        let new = outputs(&Layout::default(), None, &devices, String::new);
         assert!(chosen(&new).is_empty());
         assert_eq!(find(&new, "Speakers")[0].2, Act::Device(None, "Speakers".into()));
+    }
+
+    #[test]
+    fn asio_devices_have_a_group_and_one_is_used_at_a_time() {
+        let asio = |id: &str, name: &str, problem: Option<&str>| Device {
+            outputs: 2,
+            problem: problem.map(Into::into),
+            ..device(&format!("asio:{id}"), name, 2, false)
+        };
+        let devices = [
+            asio("1", "UMC", None),
+            asio("2", "Card", None),
+            asio("3", "Bad", Some("crashed when tried")),
+            device("4", "Mic", 1, false),
+        ];
+        let from = |d: &str| From::Device(d.into());
+        let off = |text: &str, detail: &str| Row::Off { text: text.into(), detail: detail.into() };
+        let place = layout(&[&[from("UMC")], &[]]);
+        let rows = sources(&place, 0, &devices, &[], |_| String::new());
+        let start = rows.iter().position(|r| *r == Row::Title("ASIO")).unwrap();
+        let expected = [
+            item("UMC", "2 in, 2 out", true, Act::Source(from("UMC"))),
+            Row::Button { text: "UMC settings".into(), act: Act::Panel("asio:1".into()) },
+            off("Card", "One at a time"),
+            off("Bad", "Crashed when tried"),
+            Row::Break,
+            Row::Title("Windows"),
+            item("Default input", "", false, Act::Source(from("default"))),
+            item("Mic", "1 channel", false, Act::Source(from("Mic"))),
+        ];
+        assert_eq!(rows[start + 1..][..expected.len()], expected);
+        // its outputs are free, and those of others aren't
+        let rows = outputs(&place, None, &devices, String::new);
+        assert_eq!(find(&rows, "UMC")[0].2, Act::Device(None, "UMC".into()));
+        assert!(rows.contains(&off("Card", "One at a time")));
+        // the only one that uses it can go to another
+        let bus = BusPlace {
+            number: 0,
+            index: 3,
+            id: "x".into(),
+            name: "X".into(),
+            channels: 2,
+            goes: Goes::Device("asio:1".into()),
+            outputs: vec![],
+            plugins: vec![],
+        };
+        let place = Layout { buses: vec![bus.clone()], ..Default::default() };
+        let rows = outputs(&place, Some(&bus), &devices, String::new);
+        assert_eq!((chosen(&rows), find(&rows, "Card").len()), (vec!["UMC"], 1));
+        // one that has stopped working stays, so that it can be removed
+        let place = layout(&[&[from("Bad")]]);
+        let rows = sources(&place, 0, &devices, &[], |_| String::new());
+        assert_eq!(find(&rows, "Bad"), [("Crashed when tried".into(), true, Act::Source(from("Bad")))]);
     }
 
     #[test]

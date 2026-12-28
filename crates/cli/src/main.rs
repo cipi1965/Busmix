@@ -77,8 +77,17 @@ fn command() -> Result<()> {
     match args.next("command").unwrap_or_default().as_str() {
         "devices" => {
             args.done()?;
+            // it takes a moment to find out what ASIO devices have
+            platform::try_devices();
+            while platform::devices()?.iter().any(|d| d.is_tried()) {
+                std::thread::sleep(Duration::from_millis(100));
+            }
             for d in platform::devices()? {
                 let mut notes = vec![];
+                if let Some(problem) = &d.problem {
+                    println!("{}\n    {problem}\n    ID: {}", d.name, d.id);
+                    continue;
+                }
                 if d.inputs > 0 {
                     notes.push(format!("{} in", d.inputs));
                 }
@@ -96,7 +105,9 @@ fn command() -> Result<()> {
                     notes.push("default output".into());
                 }
                 #[cfg(windows)]
-                if let Ok((db, [least, most, _], muted)) = platform::volume(&d.id) {
+                if !d.is_asio()
+                    && let Ok((db, [least, most, _], muted)) = platform::volume(&d.id)
+                {
                     let muted = if muted { ", muted" } else { "" };
                     notes.push(format!("volume {db:.1} dB of {least:.0} to {most:.0}{muted}"));
                 }
@@ -163,6 +174,10 @@ fn describe(s: &SlotStatus, master: bool) -> String {
     if let Some(problem) = &s.problem {
         return format!("{} - {problem}", s.name);
     }
+    // music programs have no device
+    if s.rate == 0 {
+        return s.name.clone();
+    }
     let mut text = format!("{}, {} Hz", s.name, s.rate);
     if s.block > 0 {
         text += &format!(", {} samples", s.block);
@@ -221,6 +236,10 @@ fn run(config: &Config, only: Only, seconds: Option<f64>, plain: bool, remote: b
             let slot = &status.buses[b.index];
             let about = if slot.unused { String::new() } else { describe(slot, status.master == Some(b.index)) };
             line(&format!("> {}", b.name), controls.buses[b.index].level.take_peaks(), &about);
+        }
+        let (programs, late) = status.daws;
+        if programs > 0 {
+            text += &format!("{programs} in DAWs, late {late} times\n");
         }
         if plain {
             println!("{:.0} s\n{text}", started.elapsed().as_secs_f32());

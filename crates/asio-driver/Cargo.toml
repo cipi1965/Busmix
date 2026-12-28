@@ -1,0 +1,26 @@
+[package]
+name = "busmix-asio-driver"
+description = "Busmix as an ASIO device in music programs on Windows"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "busmix_asio"
+crate-type = ["cdylib"]
+
+[target.'cfg(windows)'.dependencies]
+busmix-asio = { path = "../asio" }
+busmix-daw-link = { path = "../daw-link" }
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Media",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }

@@ -51,3 +51,12 @@ pub fn check(kind: &str, what: &str, output: File) -> Result<()> {
     }
     tell(plugins, output)
 }
+
+/// The class is a number in hexadecimal.
+#[cfg(windows)]
+pub fn asio(class: &str, mut output: File) -> Result<()> {
+    crate::guard::quiet();
+    let class = u128::from_str_radix(class, 16).map_err(|e| e.to_string())?;
+    let text = toml::to_string(&busmix_asio::check(class)?).map_err(|e| e.to_string())?;
+    output.write_all(text.as_bytes()).map_err(|e| e.to_string())
+}

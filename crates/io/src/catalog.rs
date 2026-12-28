@@ -92,11 +92,21 @@ struct Listed {
     plugins: Vec<Plugin>,
 }
 
+/// Why something that was tried can't be used.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Refused {
+    /// It took the helper with it
+    Crashed,
+    NoAnswer,
+    /// What it said itself, or why it couldn't be tried
+    Because(String),
+}
+
 /// Runs the helper and reads what it says.
-fn ask(args: &[&str]) -> Result<Vec<Plugin>> {
-    let mut command = helper()?;
+pub(crate) fn try_out(args: &[&str], patience: Duration) -> std::result::Result<String, Refused> {
+    let mut command = helper().map_err(Refused::Because)?;
     command.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = command.spawn().map_err(|e| format!("it can't be tried: {e}"))?;
+    let mut child = command.spawn().map_err(|e| Refused::Because(format!("it can't be tried: {e}")))?;
     let read = |from: Option<Box<dyn Read + Send>>| {
         std::thread::spawn(move || {
             let mut data = vec![];
@@ -110,7 +120,7 @@ fn ask(args: &[&str]) -> Result<Vec<Plugin>> {
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
-            Ok(None) if started.elapsed() < PATIENCE => std::thread::sleep(Duration::from_millis(10)),
+            Ok(None) if started.elapsed() < patience => std::thread::sleep(Duration::from_millis(10)),
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -118,17 +128,27 @@ fn ask(args: &[&str]) -> Result<Vec<Plugin>> {
             }
         }
     };
-    let Some(status) = status else { return Err("Didn't answer when it was tried".into()) };
+    let Some(status) = status else { return Err(Refused::NoAnswer) };
     if status.success() {
-        let text = output.join().unwrap_or_default();
-        return toml::from_str::<Listed>(&text).map(|l| l.plugins).map_err(|e| e.to_string());
+        return Ok(output.join().unwrap_or_default());
     }
     // what plugins themselves print comes before
     let errors = errors.join().unwrap_or_default();
     let said = errors.lines().rev().find_map(|l| l.strip_prefix("busmix-plugins: "));
-    let mut said = said.filter(|_| status.code() == Some(1)).unwrap_or("stopped working when it was tried").chars();
-    let first = said.next().map(|c| c.to_uppercase().to_string());
-    Err(first.unwrap_or_default() + said.as_str())
+    let said = said.filter(|_| status.code() == Some(1));
+    Err(said.map_or(Refused::Crashed, |s| Refused::Because(s.into())))
+}
+
+fn ask(args: &[&str]) -> Result<Vec<Plugin>> {
+    let problem = match try_out(args, PATIENCE) {
+        Ok(text) => return toml::from_str::<Listed>(&text).map(|l| l.plugins).map_err(|e| e.to_string()),
+        Err(Refused::Crashed) => "Stopped working when it was tried".into(),
+        Err(Refused::NoAnswer) => "Didn't answer when it was tried".into(),
+        Err(Refused::Because(problem)) => problem,
+    };
+    let mut rest = problem.chars();
+    let first = rest.next().map(|c| c.to_uppercase().to_string());
+    Err(first.unwrap_or_default() + rest.as_str())
 }
 
 /// Those come with the system.

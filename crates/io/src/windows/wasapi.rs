@@ -91,6 +91,7 @@ pub fn devices() -> Result<Vec<Device>> {
                 Some(Device {
                     own: super::virtual_usb::is_own(&path),
                     built_in: false,
+                    problem: None,
                     inputs: if input { channels } else { 0 },
                     outputs: if input { 0 } else { channels },
                     stereo_inputs: [0, 1],

@@ -1,10 +1,14 @@
 use crate::effects::Chain;
 use crate::grid::{Gains, Grid};
 use crate::insert::{Insert, Inserted};
+use crate::shared::{Drain, Feed, Output, Supply};
 use crate::tap::{Tap, add_part};
-use crate::{BUSES, CHANNELS, Controls, DEVICE_PAIRS, FEEDS, Frame, INPUTS, PAIRS, Receiver, SOURCES, Sender};
+use crate::{BUSES, CHANNELS, Controls, DEVICE_PAIRS, FEEDS, Frame, INPUTS, OUTPUTS, PAIRS, Receiver, SOURCES, Sender};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
+
+/// A bus can go to two outputs at once
+const TAPS: usize = 2 * BUSES;
 
 /// The largest block any device asks for at once. Links must see each block whole, or their timing is off.
 pub const MAX_BLOCK: usize = 4096;
@@ -13,9 +17,9 @@ const RAMP: usize = 32;
 const RAMP_SECONDS: f32 = 0.005;
 
 enum Change {
-    Feed(usize, Option<Receiver>),
+    Feed(usize, Option<Feed>),
     Source(usize, Option<(usize, usize, Tap)>),
-    Output(usize, Option<Sender>),
+    Output(usize, Option<Output>),
     Bus(usize, Option<(usize, Tap)>),
     /// Inputs, then buses
     Insert(usize, Option<Box<dyn Insert>>),
@@ -40,7 +44,11 @@ pub enum PatchError {
 impl Patch {
     /// Sets where sound comes from: a device or an application, with all its channels.
     pub fn feed(&mut self, index: usize, from: Option<Receiver>) -> Result<(), PatchError> {
-        self.send(index < FEEDS, Change::Feed(index, from))
+        self.send(index < FEEDS, Change::Feed(index, from.map(Feed::Link)))
+    }
+    /// The same for one that follows the engine's clock.
+    pub fn supply(&mut self, index: usize, from: Box<dyn Supply>) -> Result<(), PatchError> {
+        self.send(index < FEEDS, Change::Feed(index, Some(Feed::Shared(from, 0))))
     }
     /// Sets the input a source is mixed into, the feed it's from, and which of its channels.
     pub fn source(&mut self, index: usize, to: Option<(usize, usize, Tap)>) -> Result<(), PatchError> {
@@ -49,11 +57,16 @@ impl Patch {
     }
     /// Sets where the sound of an output goes, unless it's the master.
     pub fn output(&mut self, index: usize, to: Option<Sender>) -> Result<(), PatchError> {
-        self.send(index < BUSES, Change::Output(index, to))
+        self.send(index < OUTPUTS, Change::Output(index, to.map(Output::Link)))
     }
-    /// Sets the output a bus goes to, and which of its channels. Several can go to the same.
+    /// The same for one that follows the engine's clock.
+    pub fn drain(&mut self, index: usize, to: Box<dyn Drain>) -> Result<(), PatchError> {
+        self.send(index < OUTPUTS, Change::Output(index, Some(Output::Shared(to))))
+    }
+    /// Sets the output a bus goes to, and which of its channels. Several can go to the same. With `index` + [`BUSES`],
+    /// that's a second output of the bus.
     pub fn bus(&mut self, index: usize, to: Option<(usize, Tap)>) -> Result<(), PatchError> {
-        let valid = index < BUSES && to.is_none_or(|(output, _)| output < BUSES);
+        let valid = index < TAPS && to.is_none_or(|(output, _)| output < OUTPUTS);
         self.send(valid, Change::Bus(index, to))
     }
     /// Sets what an input's sound goes through, after its effects. Not while it has more than 2 channels.
@@ -86,13 +99,14 @@ pub struct Engine {
     controls: Arc<Controls>,
     changes: rtrb::Consumer<Change>,
     returned: rtrb::Producer<Change>,
-    feeds: Box<[Option<Receiver>]>,
+    feeds: Box<[Option<Feed>]>,
     sources: Box<[Option<(usize, usize, Tap)>]>,
     /// The sources of each feed, a bit each
     members: Box<[u128]>,
     source_gains: [f32; SOURCES],
     effects: Box<[Chain]>,
-    outputs: Box<[Option<Sender>]>,
+    outputs: Box<[Option<Output>]>,
+    /// The first output of each bus, then the second
     taps: Box<[Option<(usize, Tap)>]>,
     rate: u32,
     smoothing: f32,
@@ -128,7 +142,7 @@ impl Strip {
 }
 
 pub fn engine(rate: u32, controls: Arc<Controls>) -> (Engine, Patch) {
-    const CHANGES: usize = 2 * (FEEDS + SOURCES + INPUTS + 3 * BUSES);
+    const CHANGES: usize = 2 * (FEEDS + SOURCES + INPUTS + OUTPUTS + TAPS + BUSES);
     let (change, changes) = rtrb::RingBuffer::new(CHANGES);
     // room for everything that can be on its way back
     let (returned, collect) = rtrb::RingBuffer::new(2 * CHANGES);
@@ -144,8 +158,8 @@ pub fn engine(rate: u32, controls: Arc<Controls>) -> (Engine, Patch) {
         members: vec![0; FEEDS].into(),
         source_gains: [0.0; SOURCES],
         effects: (0..INPUTS).map(|_| Chain::new(rate)).collect(),
-        outputs: (0..BUSES).map(|_| None).collect(),
-        taps: vec![None; BUSES].into(),
+        outputs: (0..OUTPUTS).map(|_| None).collect(),
+        taps: vec![None; TAPS].into(),
         rate,
         smoothing: 1.0 - (-(RAMP as f32) / (RAMP_SECONDS * rate as f32)).exp(),
         gains: Gains::new(),
@@ -227,9 +241,9 @@ impl Engine {
 
     /// Tells a feed which of its pairs the sources want.
     fn use_pairs(&mut self, feed: usize) {
-        if let Some(receiver) = &mut self.feeds[feed] {
+        if let Some(from) = &mut self.feeds[feed] {
             let taps = self.sources.iter().flatten().filter(|s| s.1 == feed);
-            receiver.used = taps.fold(0, |used, s| used | s.2.used);
+            *from.used() = taps.fold(0, |used, s| used | s.2.used);
         }
     }
 
@@ -237,14 +251,11 @@ impl Engine {
     fn take_feeds(&mut self, frames: usize, now_ns: u64) -> u64 {
         let controls = &*self.controls;
         let mut live = 0u64;
-        for (receiver, members) in self.feeds.iter_mut().zip(&self.members) {
-            let Some(receiver) = receiver.as_mut().filter(|_| *members != 0) else { continue };
-            let (pairs, used) = (receiver.pairs(), receiver.used);
+        for (from, members) in self.feeds.iter_mut().zip(&self.members) {
+            let Some(from) = from.as_mut().filter(|_| *members != 0) else { continue };
+            let (pairs, used) = (from.pairs(), *from.used());
             let feed = &mut self.feed;
-            // one bad sample from a device must not poison every bus
-            receiver.run(frames, now_ns, |i, pair, frame| {
-                feed[pair * MAX_BLOCK + i] = frame.map(|s| if s.is_finite() { s } else { 0.0 });
-            });
+            from.run(frames, now_ns, feed, MAX_BLOCK);
             let mut left = *members;
             while left != 0 {
                 let n = left.trailing_zeros() as usize;
@@ -341,12 +352,12 @@ impl Engine {
             self.bus(b, open, left, frames);
         }
         for (i, output) in self.outputs.iter_mut().enumerate() {
-            let Some(sender) = output else { continue };
-            let pairs = sender.pairs();
+            let Some(output) = output else { continue };
+            let pairs = output.pairs();
             let out = &mut self.out[..frames * pairs];
             out.fill([0.0; 2]);
-            sender.set_used(collect(&self.taps, &self.mix, i, out, pairs));
-            sender.push(out.iter().copied(), now_ns);
+            let used = collect(&self.taps, &self.mix, i, out, pairs);
+            output.send(out, used, now_ns);
         }
         for b in bits(self.was_open & !open) {
             // jump, should it be used again
@@ -427,7 +438,9 @@ impl Engine {
 /// Adds everything that goes to an output to `out`. Returns the pairs that are in use, a bit each.
 fn collect(taps: &[Option<(usize, Tap)>], mix: &[Wide], output: usize, out: &mut [Frame], pairs: usize) -> u32 {
     let mut used = 0;
-    for ((_, tap), mix) in taps.iter().zip(mix).filter_map(|(t, m)| Some((t.filter(|t| t.0 == output)?, m))) {
+    for ((_, tap), mix) in
+        taps.iter().zip(mix.iter().cycle()).filter_map(|(t, m)| Some((t.filter(|t| t.0 == output)?, m)))
+    {
         used |= tap.used;
         tap.each(|from, to, sides, gain| {
             if to < pairs {

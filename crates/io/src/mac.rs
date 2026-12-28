@@ -83,6 +83,17 @@ fn stereo(device: AudioObjectID, scope: u32) -> [usize; 2] {
         .map_or([0, 1], |s| s.map(|c| c.saturating_sub(1) as usize))
 }
 
+/// Only Windows has ASIO devices.
+pub fn try_device(_id: &str) {}
+pub fn try_devices() {}
+pub fn show_panel(_id: &str) -> Result<()> {
+    Err("the device has no such window".into())
+}
+/// Music programs on a Mac use the virtual devices, like all others.
+pub fn daw_memory() -> Result<busmix_daw_link::Memory> {
+    Err("only on Windows: DAWs on a Mac use the outputs and microphones in other apps".into())
+}
+
 pub fn devices() -> Result<Vec<Device>> {
     let default = |selector| get::<AudioObjectID>(SYSTEM, selector, GLOBAL).unwrap_or(0);
     let input = default(kAudioHardwarePropertyDefaultInputDevice);
@@ -105,6 +116,7 @@ pub fn devices() -> Result<Vec<Device>> {
                 default_input: id == input,
                 default_output: id == output,
                 built_in: get(id, kAudioDevicePropertyTransportType, GLOBAL) == Some(kAudioDeviceTransportTypeBuiltIn),
+                problem: None,
             })
         })
         .collect())

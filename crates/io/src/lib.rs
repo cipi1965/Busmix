@@ -46,7 +46,24 @@ pub struct Device {
     pub own: bool,
     /// Part of the computer. Windows doesn't say, so it's never set there.
     pub built_in: bool,
+    /// Why it can't be used now, for an ASIO device. What it has isn't known then.
+    pub problem: Option<String>,
 }
+
+/// What the ID of an ASIO device begins with. Its inputs and outputs have one clock and one ID.
+const ASIO: &str = "asio:";
+
+impl Device {
+    pub fn is_asio(&self) -> bool {
+        self.id.starts_with(ASIO)
+    }
+    /// It's just being tried, so more is known soon.
+    pub fn is_tried(&self) -> bool {
+        self.problem.as_deref() == Some(TRYING)
+    }
+}
+
+const TRYING: &str = "being tried";
 
 /// An application that can be recorded.
 #[derive(Clone, Debug, PartialEq)]

@@ -14,7 +14,9 @@ import sys
 
 FITS = {"MIT", "MIT-0", "Apache-2.0", "Zlib", "Unicode-3.0", "BSD-2-Clause", "BSD-3-Clause", "0BSD", "ISC", "BSL-1.0",
         "CC0-1.0", "Unlicense", "MPL-2.0", "NCSA", "GPL-3.0-only"}
-PROGRAMS = ["busmix", "busmix-mac-driver", "busmix-plugin-host", "busmix-ui"]
+PROGRAMS = ["busmix", "busmix-asio-driver", "busmix-mac-driver", "busmix-plugin-host", "busmix-ui"]
+ASIO = """The ASIO interface is from Steinberg's ASIO SDK, used under the GNU General Public License, version 3.
+ASIO is a registered trademark of Steinberg Media Technologies GmbH."""
 
 
 def fits(licence):
@@ -49,6 +51,8 @@ def main(target, out):
         sys.exit("May not fit the GPLv3:\n" + "\n".join(problems))
     line = "\n\n" + "-" * 80 + "\n\n"
     parts = ["Busmix is under the GNU General Public License, version 3. These libraries are in it:"]
+    if "windows" in target:
+        parts.append(ASIO)
     parts += ["\n".join(names) + "\n\n" + text for text, names in sorted(texts.items(), key=lambda t: t[1])]
     pathlib.Path(out).write_text(line.join(parts) + "\n")
     print(f"{sum(map(len, texts.values()))} libraries, {len(texts)} texts: {out}")

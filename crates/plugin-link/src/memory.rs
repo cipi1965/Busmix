@@ -105,7 +105,14 @@ impl Signal {
     pub fn wait(&self) {
         self.0.wait();
     }
+    /// Waits only so long.
+    #[cfg(windows)]
+    pub fn wait_for(&self, most: std::time::Duration) {
+        self.0.wait_for(most);
+    }
 }
+
+pub use system::Map;
 
 #[cfg(target_os = "macos")]
 mod system {
@@ -116,6 +123,7 @@ mod system {
         format!("{what}: {}", std::io::Error::last_os_error())
     }
 
+    /// Memory under a name.
     pub struct Map {
         pub start: NonNull<u8>,
         size: usize,
@@ -205,6 +213,7 @@ mod system {
     use windows::Win32::System::Threading::*;
     use windows::core::HSTRING;
 
+    /// Memory under a name. Created again while something still has it, it's the same.
     pub struct Map {
         pub start: NonNull<u8>,
         handle: HANDLE,
@@ -259,6 +268,9 @@ mod system {
         }
         pub fn wait(&self) {
             unsafe { WaitForSingleObject(self.0, INFINITE) };
+        }
+        pub fn wait_for(&self, most: std::time::Duration) {
+            unsafe { WaitForSingleObject(self.0, most.as_millis() as u32) };
         }
     }
     impl Drop for Signal {

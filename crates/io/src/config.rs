@@ -14,6 +14,8 @@ pub enum From {
     App(String),
     /// The input is a virtual output with its name: what applications play to that
     Output,
+    /// What music programs play to the channels with the input's name, on the mixer's own ASIO device (Windows)
+    Daw,
     /// A test tone of this frequency
     Tone(f32),
 }
@@ -207,6 +209,9 @@ pub struct Bus {
     /// Whether applications see a virtual bus as a microphone with its name
     #[serde(default, skip_serializing_if = "is_default")]
     pub microphone: bool,
+    /// Whether music programs can record a virtual bus from the mixer's own ASIO device (Windows)
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub daw: bool,
     #[serde(default, skip_serializing_if = "is_default")]
     pub gain: f32,
     #[serde(default, skip_serializing_if = "is_default")]
@@ -236,6 +241,7 @@ impl Bus {
             device: None,
             outputs: vec![],
             microphone: false,
+            daw: false,
             gain: 0.0,
             mute: false,
             to: vec![],
@@ -391,8 +397,10 @@ impl Config {
         }
         for input in &self.inputs {
             input.to.iter().chain(input.levels.keys()).try_for_each(|id| place(id).map(drop))?;
-            if input.sources.iter().filter(|s| s.from == From::Output).count() > 1 {
-                return Err(format!("{} is a virtual output twice", input.name));
+            for (from, what) in [(From::Output, "a virtual output"), (From::Daw, "an output in DAWs")] {
+                if input.sources.iter().filter(|s| s.from == from).count() > 1 {
+                    return Err(format!("{} is {what} twice", input.name));
+                }
             }
             for source in &input.sources {
                 match source.from {
@@ -403,7 +411,7 @@ impl Config {
         }
         let mut to = vec![];
         for bus in &self.buses {
-            if bus.microphone && bus.device.is_some() {
+            if (bus.microphone || bus.daw) && bus.device.is_some() {
                 return Err(format!("{} can't have a device and be a microphone", bus.name));
             }
             bus.levels.keys().try_for_each(|id| place(id).map(drop))?;

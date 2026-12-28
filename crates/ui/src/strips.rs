@@ -33,6 +33,9 @@ const DOWN: &[&[(f32, f32)]] = &[&[(0.1, 0.3), (0.5, 0.7), (0.9, 0.3)]];
 pub const PLUS: &[&[(f32, f32)]] = &[&[(0.5, 0.0), (0.5, 1.0)], &[(0.0, 0.5), (1.0, 0.5)]];
 const TICK: &[&[(f32, f32)]] = &[&[(0.1, 0.55), (0.4, 0.85), (0.9, 0.2)]];
 
+/// Of the lists of devices. ASIO devices have longer details.
+const DEVICES_WIDTH: f32 = if cfg!(windows) { 360. } else { 320. };
+
 impl Mixer {
     /// Something to click, also with the keyboard and a screen reader.
     pub fn pressable(
@@ -427,18 +430,21 @@ impl Mixer {
             Fader::Bus(b) => {
                 let slot = &self.status.buses[b];
                 let physical = matches!(self.layout.bus(b).map(|b| &b.goes), Some(Goes::Device(_)));
-                let microphone =
-                    matches!(self.layout.bus(b).map(|b| &b.goes), Some(Goes::Virtual { microphone: true }));
+                let (microphone, daw) = match self.layout.bus(b).map(|b| &b.goes) {
+                    Some(Goes::Virtual { microphone, daw }) => (*microphone, *daw),
+                    _ => (false, false),
+                };
                 wrong = slot.problem.is_some();
                 kind = match (wrong, physical) {
                     (true, _) => "Not open",
                     (_, true) => "Physical bus",
                     (_, false) => "Virtual bus",
                 };
-                let what = match (physical, microphone) {
-                    (true, _) => slot.name.clone(),
-                    (_, true) => "Microphone in apps".into(),
-                    _ => "Only to other buses".into(),
+                let (what, more) = match (physical, microphone, daw) {
+                    (true, ..) => (slot.name.clone(), None),
+                    (_, true, _) => ("Microphone in apps".into(), daw.then_some("Microphone in DAWs")),
+                    (_, _, true) => ("Microphone in DAWs".into(), None),
+                    _ => ("Only to other buses".into(), None),
                 };
                 let what = div()
                     .h(px(20.))
@@ -448,7 +454,8 @@ impl Mixer {
                     .gap(px(8.))
                     .child(div().flex_1().min_w_0().truncate().child(what))
                     .children(self.channel_chip(fader, cx));
-                below = below.child(what).children(
+                let more = more.map(|text| div().h(px(20.)).flex_none().truncate().child(text));
+                below = below.child(what).children(more).children(
                     slot.problem
                         .clone()
                         .map(|p| div().pb(px(4.)).text_size(px(10.)).text_color(rgb(SECONDARY)).child(p)),
@@ -626,7 +633,7 @@ impl Mixer {
             }
             List::Sources(input) => {
                 let rows = found.map(|(devices, apps)| choices::sources(&self.layout, input, devices, apps, label));
-                ("Sources", rows, 320.)
+                ("Sources", rows, DEVICES_WIDTH)
             }
             // drawn by their own panels
             List::Remote
@@ -638,9 +645,9 @@ impl Mixer {
             List::Outputs(bus) => {
                 let rows = found.map(|(devices, _)| {
                     let name = || bus.map(|b| self.status.buses[b].name.clone()).unwrap_or_default();
-                    choices::outputs(bus.and_then(|b| self.layout.bus(b)), devices, name)
+                    choices::outputs(&self.layout, bus.and_then(|b| self.layout.bus(b)), devices, name)
                 });
-                ("Devices", rows, 320.)
+                ("Devices", rows, DEVICES_WIDTH)
             }
         };
         let mut below = 0;
@@ -705,7 +712,27 @@ impl Mixer {
                 .child(div().text_size(px(11.)).max_w(px(140.)).truncate().child(detail))
                 .into_any_element(),
             Row::Channels(fader, now) => self.channel_row(fader, now, cx),
-            Row::Line => div().flex_none().h(px(1.)).my(px(1.)).bg(rgb(POPUP_BORDER)).into_any_element(),
+            Row::Button { text, act } => {
+                let label = text.clone();
+                let press = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                    this.act(act.clone(), "", window, cx);
+                };
+                let button = self
+                    .pressable(format!("button-{text}"), Role::Button, label, press, cx)
+                    .h(px(24.))
+                    .px(px(10.))
+                    .max_w_full()
+                    .flex()
+                    .items_center()
+                    .rounded(px(5.))
+                    .bg(rgb(BUTTON))
+                    .hover(|s| s.bg(rgb(HIGHLIGHT)))
+                    .focus_visible(|s| s.bg(rgb(HIGHLIGHT)))
+                    .text_size(px(11.))
+                    .child(div().truncate().child(text));
+                div().flex_none().flex().pl(px(28.)).pr(px(8.)).py(px(4.)).child(button).into_any_element()
+            }
+            Row::Line | Row::Break => div().flex_none().h(px(1.)).my(px(1.)).bg(rgb(POPUP_BORDER)).into_any_element(),
             Row::Item { text, detail, chosen, act } => {
                 let label = if detail.is_empty() { text.clone() } else { format!("{text}. {detail}") };
                 let colour = if act == Act::Remove { PROBLEM } else { TEXT };

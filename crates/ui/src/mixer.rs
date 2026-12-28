@@ -325,17 +325,24 @@ impl Mixer {
             cx.notify();
             return;
         }
-        let find = cx
-            .background_executor()
-            .spawn(async { (platform::devices().unwrap_or_default(), platform::apps().unwrap_or_default()) });
+        let find = || (platform::devices().unwrap_or_default(), platform::apps().unwrap_or_default());
         cx.spawn(async move |this, cx| {
-            let found = find.await;
-            let _ = this.update(cx, |this, cx| {
-                if let Some(menu) = this.menu.as_mut().filter(|m| m.list == list) {
-                    menu.found = Some(found);
+            platform::try_devices();
+            loop {
+                let found = cx.background_executor().spawn(async move { find() }).await;
+                let more = found.0.iter().any(|d| d.is_tried());
+                let open = this.update(cx, |this, cx| {
+                    let menu = this.menu.as_mut().filter(|m| m.list == list);
+                    let open = menu.map(|menu| menu.found = Some(found)).is_some();
                     cx.notify();
+                    open
+                });
+                if !more || !open.unwrap_or(false) {
+                    break;
                 }
-            });
+                // what they have is known soon
+                cx.background_executor().timer(Duration::from_millis(300)).await;
+            }
         })
         .detach();
         cx.notify();
@@ -408,6 +415,7 @@ impl Mixer {
         match &source.from {
             // the status is from a moment ago, when this place may have had another source
             From::Output => "Output in apps".into(),
+            From::Daw => "Output in DAWs".into(),
             _ if !name.is_empty() => name.clone(),
             From::App(name) | From::Device(name) => name.clone(),
             From::Tone(hz) => format!("{hz} Hz tone"),
@@ -453,7 +461,7 @@ impl Mixer {
             self.session.remove_source(there.index);
             return Ok(());
         }
-        let (first, output) = (place.sources.is_empty(), from == From::Output);
+        let (first, output) = (place.sources.is_empty(), matches!(from, From::Output | From::Daw));
         let device = matches!(from, From::Device(_));
         self.session.add_source(input, &Source::new(from))?;
         let strip = &self.controls().inputs[input];
@@ -484,7 +492,16 @@ impl Mixer {
             cx.notify();
             return;
         }
+        if let Act::Panel(device) = act {
+            self.problem = platform::show_panel(&device).err();
+            cx.notify();
+            return;
+        }
         self.close_menu(window, cx);
+        let virtual_bus = |this: &Self, b: usize| match this.session.layout().bus(b).map(|b| b.goes.clone()) {
+            Some(Goes::Virtual { microphone, daw }) => (microphone, daw),
+            _ => (false, false),
+        };
         let result = match (act, list) {
             (Act::Device(Some(bus), device), _) => {
                 self.session.set_goes(bus, Goes::Device(device));
@@ -500,7 +517,13 @@ impl Mixer {
                 Ok(())
             }
             (Act::Microphone(microphone), List::Strip(Fader::Bus(b))) => {
-                self.session.set_goes(b, Goes::Virtual { microphone });
+                let (_, daw) = virtual_bus(self, b);
+                self.session.set_goes(b, Goes::Virtual { microphone, daw });
+                Ok(())
+            }
+            (Act::Daw(daw), List::Strip(Fader::Bus(b))) => {
+                let (microphone, _) = virtual_bus(self, b);
+                self.session.set_goes(b, Goes::Virtual { microphone, daw });
                 Ok(())
             }
             (Act::Direct(source, on), _) => {

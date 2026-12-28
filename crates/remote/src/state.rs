@@ -88,6 +88,7 @@ pub fn source_id(from: &From) -> String {
         From::App(id) => format!("app:{id}"),
         From::Device(id) => format!("device:{id}"),
         From::Output => "output".into(),
+        From::Daw => "daw".into(),
         From::Tone(hz) => format!("tone:{hz}"),
     }
 }
@@ -128,6 +129,7 @@ impl State {
             let id = source_id(&s.from);
             let name = match (&s.from, slot) {
                 (From::Output, _) => "Output in apps".into(),
+                (From::Daw, _) => "Output in DAWs".into(),
                 (_, Some(slot)) if !slot.name.is_empty() => slot.name.clone(),
                 (From::App(name) | From::Device(name), _) => name.clone(),
                 (From::Tone(hz), _) => format!("{hz} Hz tone"),

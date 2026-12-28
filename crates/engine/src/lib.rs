@@ -14,6 +14,7 @@ mod insert;
 mod link;
 mod master;
 mod resample;
+mod shared;
 mod tap;
 
 pub use controls::{Bus, Controls, Level, Routes, Strip};
@@ -24,6 +25,7 @@ pub use insert::{Insert, Seam};
 pub use link::{LinkStats, Receiver, Sender, State, direct, link, link_wide, link_with};
 pub use master::Master;
 pub use resample::Quality;
+pub use shared::{Drain, Supply};
 pub use tap::Tap;
 
 /// The most there can be of each. Unused ones cost next to nothing.
@@ -31,7 +33,9 @@ pub const INPUTS: usize = 64;
 pub const BUSES: usize = 64;
 pub const SOURCES: usize = 128;
 /// Devices, applications and others that sources take their sound from
-pub const FEEDS: usize = SOURCES;
+pub const FEEDS: usize = SOURCES + 1;
+/// Devices and others that buses go to
+pub const OUTPUTS: usize = BUSES + 1;
 
 /// The most pairs of channels a strip can have, and a device.
 pub const PAIRS: usize = 4;

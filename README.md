@@ -19,9 +19,12 @@ A virtual audio mixer for macOS and Windows. Inputs and buses are added, renamed
 | `crates/mac-driver` | The virtual devices on macOS, an AudioServerPlugIn. Windows uses usbip-win2 instead. |
 | `crates/plugin-host` | `busmix-plugins`, the program that runs the plugins and shows their windows. |
 | `crates/plugin-link` | What the mixer and that program share: sound through shared memory, and messages. |
+| `crates/asio` | The ASIO interface and a way to use its drivers, on Windows. `kit` has Steinberg's headers. |
+| `crates/asio-driver` | `busmix_asio.dll`: Busmix as an ASIO device in DAWs. |
+| `crates/daw-link` | What the mixer and that driver share: every channel in shared memory, at the engine's pace. |
 | `crates/remote` | Remote control over WebSocket, for Bitfocus Companion and others. `PROTOCOL.md` describes it. |
 | `crates/cli` | `busmix`, which runs a mixer from a file. See `examples/`. |
-| `crates/ui` | `busmix-ui`, the window, with GPUI. The design is `Busmix.figcraft`, pages "Version 2 - dynamic", "Mac app", "Effects", "Sound settings", "Plugins", "Route volumes" and "Remote control". `app` has what makes it a Mac app. |
+| `crates/ui` | `busmix-ui`, the window, with GPUI. The design is `Busmix.figcraft`, pages "Version 2 - dynamic", "Mac app", "Effects", "Sound settings", "Plugins", "Route volumes", "Remote control" and "Channels and ASIO". `app` has what makes it a Mac app. |
 
 The first physical bus with a connected device is the clock: its audio callback runs the engine. Every other device is joined by a `link`,
 which resamples very slightly faster or slower to keep a constant delay. Nothing on an audio thread locks, allocates or
@@ -77,6 +80,16 @@ an output. Windows adds "(Busmix)" to the devices' names, and they go when the m
 
 Windows makes a new output the default one. `default` in a configuration still means the last real one.
 
+**ASIO** (Windows): devices with an ASIO driver are in the lists too, one at a time. Each driver is first tried by
+`busmix-plugins`, a program of its own; one that crashes there isn't used until Busmix is started again. If the main
+output is an ASIO device at the mixer's rate, its inputs are in the same block as its outputs, without any delay between.
+
+In DAWs, Busmix is an ASIO device itself (64 bits), with the channels of all inputs that have the source "Output in DAWs"
+and of all buses that show as a microphone in DAWs. Several can use it at once. What they play is in the mixer one
+buffer later if theirs and the mixer's are the same size. Install it as administrator, from a folder where it can stay:
+
+    regsvr32 busmix_asio.dll
+
 ## Building for Windows on a Mac
 
 `./build-windows.sh` uses the Windows SDK that cargo-xwin caches, and `lld-link`. The window (`build --release -p
@@ -92,11 +105,12 @@ busmix-ui -p busmix-plugin-host`) also needs shaders compiled once on Windows, b
     BUSMIX_BUNDLE=$PWD/target/Busmix.driver cargo test -p busmix-mac-driver    the built driver, without installing it
     cargo test -p busmix-ui                                          the window, with a simulated mouse
     cargo test --release -p busmix-io --test virtual_devices -- --ignored      renaming devices in use. Replaces yours
+    tools/test-asio.ps1 exact|odd|bad|restart                        ASIO both ways on Windows, without a device; see there
     tools/test-mac.sh 60, tools/test-windows.ps1 -Seconds 60         the whole path, sample by sample. Replaces yours
 
 ## Not done yet
 
-more than two channels, changing the order of strips, tray icon on Windows, ASIO, VBAN, installers. A release for
+changing the order of strips, plugins on strips with more than two channels, tray icon on Windows, VBAN, installers. A release for
 Windows needs its own USB product ID: the current one is for private tests.
 
 ## Licence
@@ -104,3 +118,6 @@ Windows needs its own USB product ID: the current one is for private tests.
 Copyright (C) 2026 Matteo Piccina. Busmix is free software under the [GNU General Public License, version 3](LICENSE), without any
 warranty. `tools/licences.py` writes the licences of the libraries in it, and stops at one that may not fit. The Companion
 module is a program of its own, under the MIT licence.
+
+`crates/asio/kit` is from Steinberg's ASIO SDK, used under the same licence. ASIO is a registered trademark of Steinberg
+Media Technologies GmbH.

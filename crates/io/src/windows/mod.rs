@@ -1,13 +1,18 @@
 //! WASAPI devices and applications, and virtual devices through usbip-win2.
 
 mod apps;
+mod asio;
 mod virtual_usb;
 mod wasapi;
 
 pub use apps::{app_name, apps};
+pub use asio::{show_panel, try_device, try_devices};
 pub use virtual_usb::{open_virtual_microphone, open_virtual_output, set_cables};
-pub use wasapi::{devices, open_app, open_input, open_output, raw, volume};
+pub use wasapi::{open_app, raw, volume};
 
+use crate::stream::{InputFn, OutputFn, Shape, Stream};
+use crate::{ASIO, Device, Result, Sound};
+use busmix_daw_link::Memory;
 use std::time::Duration;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
@@ -23,6 +28,23 @@ fn at(call: &'static str) -> impl Fn(windows::core::Error) -> String {
     }
 }
 
+/// ASIO devices, then those of Windows.
+pub fn devices() -> Result<Vec<Device>> {
+    let mut all = asio::devices();
+    all.extend(wasapi::devices()?);
+    Ok(all)
+}
+pub fn open_input(id: &str, sound: Sound, make: impl FnOnce(Shape) -> InputFn) -> Result<Stream> {
+    if id.starts_with(ASIO) { asio::open_input(id, sound, make) } else { wasapi::open_input(id, sound, make) }
+}
+pub fn open_output(id: &str, sound: Sound, make: impl FnOnce(Shape) -> OutputFn) -> Result<Stream> {
+    if id.starts_with(ASIO) { asio::open_output(id, sound, make) } else { wasapi::open_output(id, sound, make) }
+}
+/// Where music programs and the mixer meet.
+pub fn daw_memory() -> Result<Memory> {
+    Memory::create()
+}
+
 /// Prepares the calling thread for COM.
 fn com() {
     thread_local!(static DONE: () = {
@@ -34,7 +56,9 @@ fn com() {
 
 /// Closes a handle when dropped.
 struct Handle(HANDLE);
+// Windows' handles belong to the whole program
 unsafe impl Send for Handle {}
+unsafe impl Sync for Handle {}
 impl Drop for Handle {
     fn drop(&mut self) {
         let _ = unsafe { CloseHandle(self.0) };

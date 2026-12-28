@@ -10,7 +10,7 @@ mod memory;
 mod message;
 
 pub use lane::{Lane, LaneStats, Work, Worker};
-pub use memory::{LANES, Memory, Signal};
+pub use memory::{LANES, Map, Memory, Signal};
 pub use message::{FromHelper, Kind, Plugin, ToHelper, receive, send};
 
 /// Binary data as text, for the configuration file.
