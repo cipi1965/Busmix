@@ -2,15 +2,10 @@ use busmix_io::{Config, Source, bus_index, bus_name};
 
 #[test]
 fn examples_are_valid_and_survive_saving() {
-    let mut count = 0;
-    for file in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples")).unwrap() {
-        let path = file.unwrap().path();
-        let config =
-            Config::parse(&std::fs::read_to_string(&path).unwrap()).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+    for text in [include_str!("../../../examples/call.toml"), include_str!("../../../examples/two-outputs.toml")] {
+        let config = Config::parse(text).unwrap();
         assert_eq!(Config::parse(&toml::to_string(&config).unwrap()).unwrap(), config);
-        count += 1;
     }
-    assert!(count > 0);
 }
 
 #[test]
