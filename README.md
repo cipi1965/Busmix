@@ -19,6 +19,7 @@ A virtual audio mixer for macOS and Windows. Inputs and buses are added, renamed
 | `crates/mac-driver` | The virtual devices on macOS, an AudioServerPlugIn. Windows uses usbip-win2 instead. |
 | `crates/plugin-host` | `busmix-plugins`, the program that runs the plugins and shows their windows. |
 | `crates/plugin-link` | What the mixer and that program share: sound through shared memory, and messages. |
+| `crates/remote` | Remote control over WebSocket, for Bitfocus Companion and others. `PROTOCOL.md` describes it. |
 | `crates/cli` | `busmix`, which runs a mixer from a file. See `examples/`. |
 | `crates/ui` | `busmix-ui`, the window, with GPUI. The design is `Busmix.figcraft`, pages "Version 2 - dynamic", "Mac app", "Effects", "Sound settings" and "Plugins". `app` has what makes it a Mac app. |
 
@@ -47,6 +48,10 @@ virtual devices change their rate too, and real devices keep theirs and are conv
 
 A strip's bus buttons are also small faders: drag one sideways to make that route quieter (`levels` in the file, in dB
 by bus ID). They go up to 0 dB; the strip's fader is for all its routes together.
+
+`busmix run --remote` lets controllers such as Bitfocus Companion connect over WebSocket; `crates/remote/PROTOCOL.md` says
+what they send and get. Who may connect is in `remote.toml`, next to the setup: only this computer at first, and others
+(`network = true`) with the password that's in it.
 
 Applications know a virtual device by the ID in the setup, so it can get another name while they use it.
 

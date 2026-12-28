@@ -1,6 +1,8 @@
 use busmix_io::engine::Level;
 use busmix_io::files::Only;
 use busmix_io::{Config, Result, Session, SlotStatus, platform};
+use busmix_remote::{Remote, Settings};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
@@ -12,6 +14,7 @@ busmix apps                       applications that can be recorded
 busmix run <file> [options]       run a mixer; Ctrl-C ends it, and its virtual devices stay
     --seconds <n>                 end after n seconds
     --plain                       a line for each second instead of live meters
+    --remote                      let controllers connect, as remote.toml in Busmix's folder says
 
 For testing, a tone and a check that it arrives without gaps:
 busmix play <device> [--hz 997] [--db -20] [--wait 0] [--seconds <n>]
@@ -107,12 +110,12 @@ fn command() -> Result<()> {
             }
         }
         "run" => {
-            let (seconds, plain) = (args.number("--seconds")?, args.flag("--plain"));
+            let (seconds, plain, remote) = (args.number("--seconds")?, args.flag("--plain"), args.flag("--remote"));
             let file = args.next("configuration file")?;
             args.done()?;
             let text = std::fs::read_to_string(&file).map_err(|e| format!("{file}: {e}"))?;
             let config = Config::parse(&text).map_err(|e| format!("{file}: {e}"))?;
-            run(&config, busmix_io::files::only_one()?, seconds, plain)?;
+            run(&config, busmix_io::files::only_one()?, seconds, plain, remote)?;
         }
         "play" => {
             let (hz, db) = (args.number("--hz")?.unwrap_or(997.0), args.number("--db")?.unwrap_or(-20.0));
@@ -174,8 +177,23 @@ fn describe(s: &SlotStatus, master: bool) -> String {
     text
 }
 
-fn run(config: &Config, only: Only, seconds: Option<f64>, plain: bool) -> Result<()> {
-    let session = Session::start(config, Some(only))?;
+/// Those of the window, but on. The first time there are none, and the file is made.
+fn remote_settings() -> Result<Settings> {
+    let settings = Settings::load()?;
+    let file = Settings::file()?;
+    if !file.exists() {
+        settings.save()?;
+    }
+    let from = if settings.network { "all computers, with the password" } else { "this computer only" };
+    println!("Remote control: port {}, from {from} ({})", settings.port, file.display());
+    Ok(Settings { on: true, ..settings })
+}
+
+fn run(config: &Config, only: Only, seconds: Option<f64>, plain: bool, remote: bool) -> Result<()> {
+    let settings = remote.then(remote_settings).transpose()?;
+    let session = Arc::new(Session::start(config, Some(only))?);
+    // it ends before the session
+    let _remote = settings.map(|s| Remote::start(session.clone(), s));
     let end = seconds.map(|s| Instant::now() + Duration::from_secs_f64(s));
     let started = Instant::now();
     let mut lines = 0;

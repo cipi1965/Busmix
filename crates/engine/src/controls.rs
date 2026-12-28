@@ -134,11 +134,18 @@ pub struct Level {
     gain: AtomicU32,
     pub mute: AtomicBool,
     peaks: [AtomicU32; 2],
+    /// The same for remote controls: taking them resets them
+    remote_peaks: [AtomicU32; 2],
 }
 
 impl Default for Level {
     fn default() -> Self {
-        Self { gain: AtomicU32::new(1f32.to_bits()), mute: AtomicBool::new(false), peaks: Default::default() }
+        Self {
+            gain: AtomicU32::new(1f32.to_bits()),
+            mute: AtomicBool::new(false),
+            peaks: Default::default(),
+            remote_peaks: Default::default(),
+        }
     }
 }
 
@@ -158,6 +165,7 @@ impl Level {
         self.set_db(0.0);
         self.mute.store(false, Relaxed);
         self.take_peaks();
+        self.take_remote_peaks();
     }
     pub(crate) fn target(&self) -> f32 {
         if self.mute.load(Relaxed) { 0.0 } else { f32::from_bits(self.gain.load(Relaxed)) }
@@ -166,10 +174,16 @@ impl Level {
     pub fn take_peaks(&self) -> [f32; 2] {
         [0, 1].map(|c| f32::from_bits(self.peaks[c].swap(0, Relaxed)))
     }
+    /// The same since the last call of this one, so that a window and remote controls don't miss what the other took
+    pub fn take_remote_peaks(&self) -> [f32; 2] {
+        [0, 1].map(|c| f32::from_bits(self.remote_peaks[c].swap(0, Relaxed)))
+    }
     pub(crate) fn add_peaks(&self, peaks: [f32; 2]) {
-        for (stored, peak) in self.peaks.iter().zip(peaks) {
-            // the bits of non-negative floats sort like the floats
-            stored.fetch_max(peak.to_bits(), Relaxed);
+        for stored in [&self.peaks, &self.remote_peaks] {
+            for (stored, peak) in stored.iter().zip(peaks) {
+                // the bits of non-negative floats sort like the floats
+                stored.fetch_max(peak.to_bits(), Relaxed);
+            }
         }
     }
 }

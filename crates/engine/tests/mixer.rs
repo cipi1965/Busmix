@@ -237,6 +237,8 @@ fn meters_show_peaks_once() {
     );
     assert!(r.controls.buses[2].level.take_peaks()[0] > 0.49);
     assert_eq!(r.controls.buses[2].level.take_peaks(), [0.0; 2]);
+    assert!(r.controls.buses[2].level.take_remote_peaks()[0] > 0.49, "the other reader's are still there");
+    assert_eq!(r.controls.buses[2].level.take_remote_peaks(), [0.0; 2]);
 }
 
 #[test]

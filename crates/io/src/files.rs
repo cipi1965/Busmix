@@ -2,6 +2,7 @@
 
 use crate::Result;
 use std::fs::{self, File, TryLockError};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// The setup the window saves.
@@ -27,10 +28,29 @@ pub fn folder() -> Result<PathBuf> {
 
 /// Replaces a file in one step: if anything goes wrong, the old one stays whole.
 pub fn write(path: &Path, text: &str) -> Result<()> {
+    replace(path, text, false)
+}
+/// The same for something other users of the computer mustn't read
+pub fn write_private(path: &Path, text: &str) -> Result<()> {
+    replace(path, text, true)
+}
+
+fn replace(path: &Path, text: &str, private: bool) -> Result<()> {
     let new = path.with_extension("new");
     let write = || {
         fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))?;
-        fs::write(&new, text)?;
+        let mut options = File::options();
+        options.write(true).create(true).truncate(true);
+        // on Windows, the folder already is only for its user
+        #[cfg(unix)]
+        if private {
+            // one left from before keeps the rights it has
+            let _ = fs::remove_file(&new);
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        }
+        #[cfg(windows)]
+        let _ = private;
+        options.open(&new)?.write_all(text.as_bytes())?;
         File::open(&new)?.sync_all().or_else(|e| if cfg!(windows) { Ok(()) } else { Err(e) })?;
         fs::rename(&new, path)
     };

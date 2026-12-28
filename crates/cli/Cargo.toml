@@ -7,4 +7,5 @@ publish.workspace = true
 
 [dependencies]
 busmix-io = { path = "../io" }
+busmix-remote = { path = "../remote" }
 ctrlc = "3"

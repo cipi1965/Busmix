@@ -1,0 +1,83 @@
+# Controlling Busmix from other programs
+
+WebSocket, by default at `ws://<address>:8426/`. Every message is a text with one JSON object that has a `type`. This is
+protocol 1. New fields and message types can be added to it, so ignore what you don't know.
+
+Levels are in dB with one decimal. -60 is silence.
+
+## Connecting
+
+Busmix speaks first:
+
+    {"type": "hello", "app": "Busmix", "version": "0.5.0", "protocol": 1, "challenge": null}
+
+Answer within 10 seconds. The name is shown in Busmix:
+
+    {"type": "login", "name": "Companion", "proof": "5bdc..."}
+
+`proof` is only needed if there's a `challenge`, which is so for other computers. It's the HMAC-SHA-256 of the challenge
+(the text as it is) with the password as the key, in lower-case hexadecimal. In Node:
+
+    createHmac('sha256', password).update(challenge).digest('hex')
+
+With a wrong password, `{"type": "refused", "message": "..."}` comes after a second and the connection ends. Connections
+with an `Origin` header are refused, as those are from web pages.
+
+## What Busmix tells
+
+After the login, and whenever strips are added, removed or moved, or the sound settings change, there's all of it:
+
+    {"type": "state", "rate": 48000, "buffer": 480, "inputs": [...], "buses": [...]}
+
+    an input: {"id": "music", "name": "Music", "level": -10.0, "mute": false, "solo": false,
+               "sources": [{"id": "app:com.spotify.client", "name": "Spotify", "level": 0.0, "mute": false, "problem": null}],
+               "effects": {"gate": false, "equalizer": true, "compressor": false},
+               "sends": {"main": {"on": true, "level": 0.0}, "call": {"on": false, "level": -18.0}},
+               "plugins": [{"id": "...", "name": "LoudMax", "on": true, "problem": null}], "problem": null}
+    a bus:    the same without solo, sources and effects, but with "physical": whether it plays to a device
+
+IDs never change; names can. `sends` has every bus something can go to, by ID. `problem` says why something isn't working.
+
+When something else changes, whoever did it, the strips it's on come again, whole, at most about 30 times a second:
+
+    {"type": "changed", "inputs": [...], "buses": [...]}
+
+## Setting things
+
+    {"type": "set", "input": "music", "level": -20}
+
+First say what, with `input` or `bus` and an ID. For something of that strip, add one of:
+
+- `"source"`: the ID of a source of the input
+- `"send"`: the ID of a bus it goes to
+- `"effect"`: `"gate"`, `"equalizer"` or `"compressor"`, only for inputs
+- `"plugin"`: the ID of a plugin
+
+Then say one or more of:
+
+- `"level"`: -60 to 12, or to 0 for a send. More or less than that is taken as the nearest.
+- `"by"`: dB to add to the level instead, such as -3
+- `"fade"`: with either of these, the seconds to take, up to 3600. Something else that moves the level ends the fade.
+- `"mute"`: strips and sources; `"solo"`: inputs; `"on"`: sends, effects and plugins. `true`, `false` or `"toggle"`
+
+A send keeps its level while it's off, and setting the level doesn't turn it on.
+
+    {"type": "set", "input": "music", "send": "call", "on": "toggle"}
+    {"type": "set", "bus": "main", "by": -60, "fade": 3}
+
+Any message can have an `id`, a text or number that comes back in `{"type": "done", "id": 7}`. If it doesn't work, nothing
+of it is done, and there's `{"type": "error", "id": 7, "message": "..."}`, also without an `id`.
+
+## Meters
+
+    {"type": "meters", "on": true}
+
+From then on, about 10 times a second, the peaks of the left and right channel since the last ones, after the fader:
+
+    {"type": "meters", "inputs": {"music": [-18.3, -17.9]}, "buses": {"main": [-20.0, -19.4]}}
+
+## Limits
+
+32 connections, and messages of 64 KB. Busmix pings every 5 seconds, which WebSocket libraries answer by themselves; one
+that gives no sign of life for 16 seconds, or doesn't take what's sent for 2, is disconnected. All are when the port, the
+password or who may connect is changed.

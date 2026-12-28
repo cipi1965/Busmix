@@ -3,10 +3,10 @@ resolver = "3"
 members = ["crates/*"]
 
 # the interface prototype pulls in a lot, so it is built only when asked for
-default-members = ["crates/cli", "crates/engine", "crates/io", "crates/mac-driver", "crates/plugin-host", "crates/plugin-link"]
+default-members = ["crates/cli", "crates/engine", "crates/io", "crates/mac-driver", "crates/plugin-host", "crates/plugin-link", "crates/remote"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.5.0"
 edition = "2024"
 publish = false
 
