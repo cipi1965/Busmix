@@ -725,9 +725,9 @@ impl Mixer {
                     .flex()
                     .items_center()
                     .rounded(px(5.))
-                    .bg(rgb(BUTTON))
-                    .hover(|s| s.bg(rgb(HIGHLIGHT)))
-                    .focus_visible(|s| s.bg(rgb(HIGHLIGHT)))
+                    .bg(rgb(HIGHLIGHT))
+                    .hover(|s| s.bg(rgb(POPUP_BORDER)))
+                    .focus_visible(|s| s.bg(rgb(POPUP_BORDER)))
                     .text_size(px(11.))
                     .child(div().truncate().child(text));
                 div().flex_none().flex().pl(px(28.)).pr(px(8.)).py(px(4.)).child(button).into_any_element()
