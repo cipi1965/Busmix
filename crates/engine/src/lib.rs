@@ -8,11 +8,13 @@
 mod controls;
 mod engine;
 mod link;
+mod master;
 mod resample;
 
-pub use controls::{Bus, Controls, Strip};
+pub use controls::{Bus, Controls, Level, Strip};
 pub use engine::{Disconnected, Engine, MAX_BLOCK, Patch, PatchError, engine};
 pub use link::{LinkStats, Receiver, Sender, State, link, link_with};
+pub use master::Master;
 pub use resample::Quality;
 
 pub const INPUTS: usize = 8;
@@ -24,8 +26,5 @@ pub type Frame = [f32; 2];
 /// Nanoseconds on a monotonic clock shared by every device.
 pub fn now_ns() -> u64 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    START
-        .get_or_init(std::time::Instant::now)
-        .elapsed()
-        .as_nanos() as u64
+    START.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64
 }

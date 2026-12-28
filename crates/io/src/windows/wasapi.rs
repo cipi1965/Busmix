@@ -1,0 +1,386 @@
+//! Shared-mode streams: devices, and what one application plays (Windows 10 2004 and later).
+
+use super::{Handle, at, audio_thread, com};
+use crate::stream::{Activity, Backend, InputFn, OutputFn, Stream, scratch};
+use crate::{Device, RATE, Result};
+use busmix_engine::{Frame, MAX_BLOCK, now_ns};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::mpsc::{Receiver, Sender, channel, sync_channel};
+use std::thread::JoinHandle;
+use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Media::Audio::*;
+use windows::Win32::Media::Multimedia::WAVE_FORMAT_IEEE_FLOAT;
+use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, STGM_READ};
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
+use windows::core::{GUID, HSTRING, Interface, PROPVARIANT, implement};
+
+const FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
+/// The format Windows mixes at for a device, as a WAVEFORMATEX
+const DEVICE_FORMAT: PROPERTYKEY =
+    PROPERTYKEY { fmtid: GUID::from_u128(0xf19f064d_082c_4e27_bc73_6882a1bb8e4c), pid: 0 };
+
+pub(super) fn enumerator() -> Result<IMMDeviceEnumerator> {
+    com();
+    unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.map_err(at("MMDeviceEnumerator"))
+}
+
+fn id(device: &IMMDevice) -> Option<String> {
+    unsafe {
+        let raw = device.GetId().ok()?;
+        let id = raw.to_string().ok();
+        CoTaskMemFree(Some(raw.0.cast()));
+        id
+    }
+}
+
+/// A PROPVARIANT that holds bytes.
+#[repr(C)]
+struct Blob {
+    kind: u16,
+    reserved: [u16; 3],
+    size: u32,
+    data: *const u8,
+}
+const VT_BLOB: u16 = 65;
+
+/// Channels and rate, without opening the device.
+fn device_format(value: &PROPVARIANT) -> Option<(u32, u32)> {
+    let blob = unsafe { &*(&raw const *value).cast::<Blob>() };
+    if blob.kind != VT_BLOB || (blob.size as usize) < 16 || blob.data.is_null() {
+        return None;
+    }
+    let f = unsafe { blob.data.cast::<WAVEFORMATEX>().read_unaligned() };
+    Some((f.nChannels as u32, f.nSamplesPerSec))
+}
+
+pub fn devices() -> Result<Vec<Device>> {
+    let all = enumerator()?;
+    let mut devices = vec![];
+    for flow in [eCapture, eRender] {
+        let default = unsafe { all.GetDefaultAudioEndpoint(flow, eConsole) }.ok().and_then(|d| id(&d));
+        let list = unsafe { all.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE) }.map_err(at("EnumAudioEndpoints"))?;
+        for i in 0..unsafe { list.GetCount() }.map_err(at("GetCount"))? {
+            let device = || {
+                let device = unsafe { list.Item(i) }.ok()?;
+                let store = unsafe { device.OpenPropertyStore(STGM_READ) }.ok()?;
+                let name = unsafe { store.GetValue(&PKEY_Device_FriendlyName) }.ok()?.to_string();
+                let format = unsafe { store.GetValue(&DEVICE_FORMAT) }.ok()?;
+                let (channels, rate) = device_format(&format).unwrap_or((2, 0));
+                let (id, input) = (id(&device)?, flow == eCapture);
+                Some(Device {
+                    own: super::virtual_usb::is_own(&name),
+                    inputs: if input { channels } else { 0 },
+                    outputs: if input { 0 } else { channels },
+                    default_input: input && default.as_ref() == Some(&id),
+                    default_output: !input && default.as_ref() == Some(&id),
+                    id,
+                    name,
+                    rate,
+                })
+            };
+            // a device can vanish while it's being read
+            devices.extend(device());
+        }
+    }
+    Ok(devices)
+}
+
+#[derive(Clone, Copy)]
+enum What {
+    Input,
+    Output,
+    /// Record this process and those it started
+    App(u32),
+}
+
+enum Callback {
+    Input(InputFn),
+    Output(OutputFn),
+}
+
+struct Running {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<Result<()>>>,
+    /// The process being recorded
+    process: Option<Handle>,
+}
+
+impl Running {
+    fn finish(&mut self) -> Result<()> {
+        self.stop.store(true, Relaxed);
+        self.thread.take().map_or(Ok(()), |t| t.join().unwrap_or(Err("the audio thread crashed".into())))
+    }
+}
+
+impl Backend for Running {
+    fn failure(&mut self) -> Option<String> {
+        if self.process.as_ref().is_some_and(|p| unsafe { WaitForSingleObject(p.0, 0) } == WAIT_OBJECT_0) {
+            return Some("the application ended".into());
+        }
+        let ended = self.thread.as_ref().is_none_or(|t| t.is_finished());
+        ended.then(|| self.finish().err().unwrap_or("the stream ended".into()))
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.finish();
+    }
+}
+
+fn open(device: &str, what: What, make: impl FnOnce(u32) -> Callback) -> Result<Stream> {
+    let (stop, activity) = (Arc::new(AtomicBool::new(false)), Arc::new(Activity::default()));
+    let (send_rate, rate) = channel();
+    let (send_callback, callback) = channel();
+    let (send_started, started) = channel();
+    let thread = std::thread::Builder::new().name("audio".into()).spawn({
+        let (device, stop, activity) = (device.to_owned(), stop.clone(), activity.clone());
+        move || run(&device, what, &stop, &activity, send_rate, callback, send_started)
+    });
+    let mut running = Running { stop, thread: Some(thread.map_err(|e| e.to_string())?), process: None };
+    // the thread ends early only with an error
+    let failed = |mut r: Running| r.finish().err().unwrap_or("the device didn't start".into());
+    let Ok(rate) = rate.recv() else { return Err(failed(running)) };
+    let _ = send_callback.send(make(rate));
+    if started.recv().is_err() {
+        return Err(failed(running));
+    }
+    if let What::App(process) = what {
+        running.process = super::apps::watch(process);
+    }
+    let stream = Stream::new(rate, activity, Box::new(running));
+    // Windows sends nothing while the application plays nothing
+    Ok(if matches!(what, What::App(_)) { stream.may_idle() } else { stream })
+}
+
+pub fn open_input(id: &str, make: impl FnOnce(u32) -> InputFn) -> Result<Stream> {
+    open(id, What::Input, |rate| Callback::Input(make(rate)))
+}
+pub fn open_output(id: &str, make: impl FnOnce(u32) -> OutputFn) -> Result<Stream> {
+    open(id, What::Output, |rate| Callback::Output(make(rate)))
+}
+/// Records what an application plays. Windows can't mute the original, so `mute` changes nothing: to hear an
+/// application only through the mixer, let it play to one of the virtual outputs.
+pub fn open_app(app: &str, _mute: bool, make: impl FnOnce(u32) -> InputFn) -> Result<Stream> {
+    let process = super::apps::find(app).ok_or("not running")?;
+    open("", What::App(process), |rate| Callback::Input(make(rate)))
+}
+
+#[implement(IActivateAudioInterfaceCompletionHandler)]
+struct Activated(std::sync::mpsc::SyncSender<()>);
+impl IActivateAudioInterfaceCompletionHandler_Impl for Activated_Impl {
+    fn ActivateCompleted(&self, _: Option<&IActivateAudioInterfaceAsyncOperation>) -> windows::core::Result<()> {
+        let _ = self.0.send(());
+        Ok(())
+    }
+}
+
+fn activate_app(process: u32) -> Result<IAudioClient> {
+    let params = AUDIOCLIENT_ACTIVATION_PARAMS {
+        ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+        Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
+            ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+                TargetProcessId: process,
+                ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+            },
+        },
+    };
+    let blob =
+        Blob { kind: VT_BLOB, reserved: [0; 3], size: size_of_val(&params) as u32, data: (&raw const params).cast() };
+    let (done, wait) = sync_channel(1);
+    let handler: IActivateAudioInterfaceCompletionHandler = Activated(done).into();
+    unsafe {
+        let operation = ActivateAudioInterfaceAsync(
+            VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+            &IAudioClient::IID,
+            Some((&raw const blob).cast::<PROPVARIANT>()),
+            &handler,
+        )
+        .map_err(at("ActivateAudioInterfaceAsync"))?;
+        wait.recv_timeout(std::time::Duration::from_secs(5)).map_err(|_| "Windows didn't answer")?;
+        let (mut result, mut client) = (windows::core::HRESULT(0), None);
+        operation.GetActivateResult(&mut result, &mut client).map_err(at("GetActivateResult"))?;
+        result.ok().map_err(at("recording an application (needs Windows 10 2004)"))?;
+        client.ok_or("Windows returned nothing")?.cast().map_err(at("IAudioClient"))
+    }
+}
+
+/// The two channels to use; one is used for both sides.
+struct Layout {
+    channels: usize,
+    rate: u32,
+}
+
+/// Opens a device in the format and with the block size Windows mixes at.
+unsafe fn initialize(device: &str, what: What) -> Result<(IAudioClient, Layout)> {
+    unsafe {
+        if let What::App(process) = what {
+            let client = activate_app(process)?;
+            let format = WAVEFORMATEX {
+                wFormatTag: WAVE_FORMAT_IEEE_FLOAT as u16,
+                nChannels: 2,
+                nSamplesPerSec: RATE,
+                nAvgBytesPerSec: RATE * 8,
+                nBlockAlign: 8,
+                wBitsPerSample: 32,
+                cbSize: 0,
+            };
+            let flags = AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
+            client
+                .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 200_000, 0, &format, None)
+                .map_err(at("recording an application"))?;
+            return Ok((client, Layout { channels: 2, rate: RATE }));
+        }
+        let device = enumerator()?.GetDevice(&HSTRING::from(device)).map_err(|_| "not connected")?;
+        let client: IAudioClient3 = device.Activate(CLSCTX_ALL, None).map_err(at("Activate"))?;
+        let format = client.GetMixFormat().map_err(at("GetMixFormat"))?;
+        let f = format.read_unaligned();
+        let extended = || (&raw const (*format.cast::<WAVEFORMATEXTENSIBLE>()).SubFormat).read_unaligned();
+        let float = f.wFormatTag == WAVE_FORMAT_IEEE_FLOAT as u16 || f.wFormatTag == 0xfffe && extended() == FLOAT;
+        let layout = Layout { channels: f.nChannels as usize, rate: f.nSamplesPerSec };
+        let (mut default, mut step, mut least, mut most) = (0, 0, 0, 0);
+        let started = if float && f.wBitsPerSample == 32 && layout.channels > 0 {
+            client
+                .GetSharedModeEnginePeriod(format, &mut default, &mut step, &mut least, &mut most)
+                .and_then(|()| {
+                    client.InitializeSharedAudioStream(AUDCLNT_STREAMFLAGS_EVENTCALLBACK, default, format, None)
+                })
+                .map_err(at("opening the device"))
+        } else {
+            Err("the device's format isn't supported".into())
+        };
+        CoTaskMemFree(Some(format.cast()));
+        started?;
+        Ok((client.cast().map_err(at("IAudioClient"))?, layout))
+    }
+}
+
+fn run(
+    device: &str,
+    what: What,
+    stop: &AtomicBool,
+    activity: &Activity,
+    rate: Sender<u32>,
+    callback: Receiver<Callback>,
+    started: Sender<()>,
+) -> Result<()> {
+    com();
+    audio_thread(0);
+    unsafe {
+        let (client, layout) = initialize(device, what)?;
+        let event = Handle(CreateEventW(None, false, false, None).map_err(at("CreateEvent"))?);
+        client.SetEventHandle(event.0).map_err(at("SetEventHandle"))?;
+        let _ = rate.send(layout.rate);
+        let mut block = scratch();
+        match callback.recv().map_err(|_| "cancelled")? {
+            Callback::Input(mut f) => {
+                let capture: IAudioCaptureClient = client.GetService().map_err(at("GetService"))?;
+                client.Start().map_err(at("starting the device"))?;
+                let _ = started.send(());
+                let mut first = true;
+                while !stop.load(Relaxed) {
+                    wait(event.0);
+                    record(&capture, &layout, &mut block, activity, &mut f, &mut first)?;
+                }
+            }
+            Callback::Output(mut f) => {
+                let render: IAudioRenderClient = client.GetService().map_err(at("GetService"))?;
+                let size = client.GetBufferSize().map_err(at("GetBufferSize"))?;
+                // begin with silence, so that the callback runs only at the device's pace
+                render.GetBuffer(size).map_err(at("GetBuffer"))?;
+                render.ReleaseBuffer(size, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32).map_err(at("ReleaseBuffer"))?;
+                client.Start().map_err(at("starting the device"))?;
+                let _ = started.send(());
+                while !stop.load(Relaxed) {
+                    wait(event.0);
+                    let free = size - client.GetCurrentPadding().map_err(at("GetCurrentPadding"))?;
+                    if free == size {
+                        // it had nothing left to play
+                        activity.lost.fetch_add(1, Relaxed);
+                    }
+                    play(&render, free as usize, &layout, &mut block, activity, &mut f)?;
+                }
+            }
+        }
+        client.Stop().map_err(at("Stop"))
+    }
+}
+
+unsafe fn wait(event: HANDLE) {
+    unsafe { WaitForSingleObject(event, 100) };
+}
+
+unsafe fn record(
+    capture: &IAudioCaptureClient,
+    layout: &Layout,
+    block: &mut [Frame],
+    activity: &Activity,
+    f: &mut InputFn,
+    first: &mut bool,
+) -> Result<()> {
+    unsafe {
+        while capture.GetNextPacketSize().map_err(at("GetNextPacketSize"))? > 0 {
+            let (mut data, mut frames, mut flags) = (std::ptr::null_mut(), 0, 0);
+            capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None).map_err(at("GetBuffer"))?;
+            let now = now_ns();
+            // the first packet always says so
+            if flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0 && !std::mem::take(first) {
+                activity.lost.fetch_add(1, Relaxed);
+            }
+            *first = false;
+            let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
+            let (data, n) = (data.cast::<f32>().cast_const(), layout.channels);
+            let right = 1.min(n - 1);
+            let mut done = 0;
+            while done < frames as usize {
+                let block = &mut block[..(frames as usize - done).min(MAX_BLOCK)];
+                for (i, frame) in block.iter_mut().enumerate() {
+                    let at = data.add((done + i) * n);
+                    *frame = if silent { [0.0; 2] } else { [*at, *at.add(right)] };
+                }
+                activity.input(block);
+                f(block, now);
+                done += block.len();
+            }
+            capture.ReleaseBuffer(frames).map_err(at("ReleaseBuffer"))?;
+        }
+    }
+    Ok(())
+}
+
+unsafe fn play(
+    render: &IAudioRenderClient,
+    frames: usize,
+    layout: &Layout,
+    block: &mut [Frame],
+    activity: &Activity,
+    f: &mut OutputFn,
+) -> Result<()> {
+    if frames == 0 {
+        return Ok(());
+    }
+    unsafe {
+        let data = render.GetBuffer(frames as u32).map_err(at("GetBuffer"))?.cast::<f32>();
+        let (now, n) = (now_ns(), layout.channels);
+        let mut done = 0;
+        while done < frames {
+            let block = &mut block[..(frames - done).min(MAX_BLOCK)];
+            f(block, now);
+            for (i, [l, r]) in block.iter().enumerate() {
+                let at = std::slice::from_raw_parts_mut(data.add((done + i) * n), n);
+                at.fill(0.0);
+                if n == 1 {
+                    at[0] = (l + r) * 0.5;
+                } else {
+                    (at[0], at[1]) = (*l, *r);
+                }
+            }
+            done += block.len();
+        }
+        activity.output(frames);
+        render.ReleaseBuffer(frames as u32, 0).map_err(at("ReleaseBuffer"))
+    }
+}

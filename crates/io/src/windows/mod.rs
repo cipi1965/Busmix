@@ -1,0 +1,65 @@
+//! WASAPI devices and applications, and virtual devices through usbip-win2.
+
+mod apps;
+mod virtual_usb;
+mod wasapi;
+
+pub use apps::apps;
+pub use virtual_usb::{open_virtual_microphone, open_virtual_output};
+pub use wasapi::{devices, open_app, open_input, open_output};
+
+use std::time::Duration;
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+use windows::Win32::System::Threading::*;
+use windows::core::w;
+
+fn at(call: &'static str) -> impl Fn(windows::core::Error) -> String {
+    move |e| match e.code().0 as u32 {
+        0x8889_0004 => "the device was disconnected or its settings changed".into(),
+        0x8889_000a => "another program uses the device exclusively".into(),
+        0x8007_0005 => "Windows doesn't allow it (Settings > Privacy > Microphone)".into(),
+        _ => format!("{call}: {e}"),
+    }
+}
+
+/// Prepares the calling thread for COM.
+fn com() {
+    thread_local!(static DONE: () = {
+        // fails only if the thread already uses COM another way, which works too
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    });
+    DONE.with(|()| ());
+}
+
+/// Closes a handle when dropped.
+struct Handle(HANDLE);
+unsafe impl Send for Handle {}
+impl Drop for Handle {
+    fn drop(&mut self) {
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// Gives the calling thread the priority of Windows' audio threads.
+pub fn audio_thread(_period_ns: u64) {
+    let mut task = 0;
+    let _ = unsafe { AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut task) };
+}
+
+/// Sleeps to within about half a millisecond, instead of Windows' usual 16.
+pub fn sleep(time: Duration) {
+    thread_local!(static TIMER: Option<Handle> = unsafe {
+        CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0).ok().map(Handle)
+    });
+    TIMER.with(|timer| {
+        // negative: from now, in 100 ns
+        let due = -((time.as_nanos() / 100).max(1) as i64);
+        match timer {
+            Some(t) if unsafe { SetWaitableTimer(t.0, &due, 0, None, None, false) }.is_ok() => unsafe {
+                WaitForSingleObject(t.0, INFINITE);
+            },
+            _ => std::thread::sleep(time),
+        }
+    });
+}

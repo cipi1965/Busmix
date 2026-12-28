@@ -81,19 +81,11 @@ pub fn engine(rate: u32, controls: Arc<Controls>) -> (Engine, Patch) {
         input: vec![[[0.0; 2]; MAX_BLOCK]; INPUTS].try_into().unwrap(),
         mix: vec![[[0.0; 2]; MAX_BLOCK]; BUSES].try_into().unwrap(),
     };
-    (
-        engine,
-        Patch {
-            changes: change,
-            returned: collect,
-        },
-    )
+    (engine, Patch { changes: change, returned: collect })
 }
 
 fn peaks(frames: &[Frame]) -> [f32; 2] {
-    frames.iter().fold([0.0; 2], |p, f| {
-        [p[0].max(f[0].abs()), p[1].max(f[1].abs())]
-    })
+    frames.iter().fold([0.0; 2], |p, f| [p[0].max(f[0].abs()), p[1].max(f[1].abs())])
 }
 
 impl Engine {
@@ -116,9 +108,7 @@ impl Engine {
                 return;
             };
             let old = match change {
-                Change::Input(i, new) => {
-                    Change::Input(i, std::mem::replace(&mut self.sources[i], new))
-                }
+                Change::Input(i, new) => Change::Input(i, std::mem::replace(&mut self.sources[i], new)),
                 Change::Bus(i, new) => Change::Bus(i, std::mem::replace(&mut self.sinks[i], new)),
             };
             let _ = self.returned.push(old);
@@ -127,9 +117,7 @@ impl Engine {
 
     fn block(&mut self, frames: usize, now_ns: u64) {
         let controls = &*self.controls;
-        self.mix
-            .iter_mut()
-            .for_each(|bus| bus[..frames].fill([0.0; 2]));
+        self.mix.iter_mut().for_each(|bus| bus[..frames].fill([0.0; 2]));
         let solo = controls.inputs.iter().any(|s| s.solo.load(Relaxed));
 
         for (i, strip) in controls.inputs.iter().enumerate() {
@@ -146,11 +134,7 @@ impl Engine {
                 // one bad sample from a device must not poison every bus
                 *frame = frame.map(|s| if s.is_finite() { s } else { 0.0 });
             }
-            let gain = if solo && !strip.solo.load(Relaxed) {
-                0.0
-            } else {
-                strip.level.target()
-            };
+            let gain = if solo && !strip.solo.load(Relaxed) { 0.0 } else { strip.level.target() };
             strip.level.add_peaks(peaks(input).map(|p| p * gain));
             for (bus, mix) in self.mix.iter_mut().enumerate() {
                 let target = if strip.routed(bus) { gain } else { 0.0 };
@@ -158,17 +142,10 @@ impl Engine {
                 if *send == 0.0 && target == 0.0 {
                     continue;
                 }
-                ramp(
-                    send,
-                    target,
-                    self.smoothing,
-                    input,
-                    &mut mix[..frames],
-                    |mix, x, g| {
-                        mix[0] += x[0] * g;
-                        mix[1] += x[1] * g;
-                    },
-                );
+                ramp(send, target, self.smoothing, input, &mut mix[..frames], |mix, x, g| {
+                    mix[0] += x[0] * g;
+                    mix[1] += x[1] * g;
+                });
             }
         }
 

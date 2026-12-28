@@ -1,0 +1,442 @@
+//! Runs a mixer: opens what the configuration names, and reopens whatever fails or comes back.
+
+use crate::config::{Config, Input, Output, Source, Virtual, bus_index, bus_name};
+use crate::stream::{InputFn, Stream};
+use crate::{Device, PHYSICAL, RATE, Result, VIRTUAL, clock, platform};
+use busmix_engine::{BUSES, Controls, Engine, INPUTS, LinkStats, Master, Patch, engine, link};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+const CHECK: Duration = Duration::from_millis(500);
+const RETRY: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Debug, PartialEq)]
+enum Want {
+    Input(Source, bool),
+    Output(String),
+    Microphone(usize),
+}
+
+/// What a slot is connected to and how it's doing.
+#[derive(Clone, Debug, Default)]
+pub struct SlotStatus {
+    /// Nothing is assigned to it
+    pub unused: bool,
+    /// The device's or application's name
+    pub name: String,
+    /// Why it isn't running
+    pub problem: Option<String>,
+    pub rate: u32,
+    pub frames: u64,
+    /// Only digital silence came in so far
+    pub silent: bool,
+    /// Times audio was missing: reported by the system, or because this side ran dry or too far ahead
+    pub glitches: u64,
+    pub drift_ppm: f64,
+    /// Of the mixer's own buffering
+    pub delay_ms: f64,
+    /// Times it was opened
+    pub opened: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Status {
+    pub inputs: Vec<SlotStatus>,
+    /// By bus
+    pub buses: Vec<SlotStatus>,
+    /// The bus whose device is the clock. Without one, the computer's own clock is used.
+    pub master: Option<usize>,
+}
+
+struct Shared {
+    wants: Mutex<[Option<Want>; INPUTS + BUSES]>,
+    changed: Condvar,
+    status: Mutex<Status>,
+    stop: AtomicBool,
+    engine: Mutex<Engine>,
+    /// Which stream runs the engine: 0 is the timer
+    clock: AtomicU64,
+    controls: Arc<Controls>,
+}
+
+pub struct Session {
+    shared: Arc<Shared>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Session {
+    pub fn start(config: &Config) -> Result<Self> {
+        config.check()?;
+        let controls = Arc::new(Controls::default());
+        let (engine, patch) = engine(RATE, controls.clone());
+        let shared = Arc::new(Shared {
+            wants: Default::default(),
+            changed: Condvar::new(),
+            status: Mutex::new(Status {
+                inputs: vec![SlotStatus::default(); INPUTS],
+                buses: vec![SlotStatus::default(); BUSES],
+                master: None,
+            }),
+            stop: AtomicBool::new(false),
+            engine: Mutex::new(engine),
+            clock: AtomicU64::new(0),
+            controls,
+        });
+        let mut session = Self { shared: shared.clone(), threads: vec![] };
+        for (i, input) in config.inputs.iter().enumerate() {
+            let strip = &session.controls().inputs[i];
+            strip.level.set_db(input.gain);
+            strip.level.mute.store(input.mute, Relaxed);
+            strip.solo.store(input.solo, Relaxed);
+            for name in &input.to {
+                strip.route(bus_index(name)?, true);
+            }
+            session.set_input(i, Some((input.source.clone(), input.unmuted)));
+        }
+        for o in &config.outputs {
+            let bus = bus_index(&o.bus)?;
+            session.controls().buses[bus].level.set_db(o.gain);
+            session.controls().buses[bus].level.mute.store(o.mute, Relaxed);
+            session.set_output(bus, Some(o.device.clone()));
+        }
+        for m in &config.microphones {
+            let bus = bus_index(&m.bus)?;
+            session.controls().buses[bus].level.set_db(m.gain);
+            session.controls().buses[bus].level.mute.store(m.mute, Relaxed);
+            session.set_microphone(bus - PHYSICAL, true);
+        }
+        let spawn = |name: &str, f: fn(Arc<Shared>, Patch), patch| {
+            let shared = shared.clone();
+            std::thread::Builder::new().name(name.into()).spawn(move || f(shared, patch)).map_err(|e| e.to_string())
+        };
+        let supervisor = spawn("supervisor", |s, p| Supervisor::new(s, p).run(), patch)?;
+        session.threads.push(supervisor);
+        let timer = shared.clone();
+        let timer = std::thread::Builder::new().name("timer".into()).spawn(move || run_timer(&timer));
+        session.threads.push(timer.map_err(|e| e.to_string())?);
+        Ok(session)
+    }
+
+    /// Faders, buttons and meters.
+    pub fn controls(&self) -> &Arc<Controls> {
+        &self.shared.controls
+    }
+    pub fn status(&self) -> Status {
+        lock(&self.shared.status).clone()
+    }
+
+    fn want(&self, slot: usize, want: Option<Want>) {
+        lock(&self.shared.wants)[slot] = want;
+        self.shared.changed.notify_all();
+    }
+    /// Changes an input's source; with `true`, an application is also still heard directly.
+    pub fn set_input(&self, index: usize, source: Option<(Source, bool)>) {
+        assert!(index < INPUTS);
+        self.want(index, source.map(|(s, unmuted)| Want::Input(s, unmuted)));
+    }
+    /// Changes the device of bus A1 to A5 (0 to 4).
+    pub fn set_output(&self, bus: usize, device: Option<String>) {
+        assert!(bus < PHYSICAL);
+        self.want(INPUTS + bus, device.map(Want::Output));
+    }
+    /// Creates or removes virtual microphone B1 to B3 (0 to 2).
+    pub fn set_microphone(&self, n: usize, on: bool) {
+        assert!(n < VIRTUAL);
+        self.want(INPUTS + PHYSICAL + n, on.then_some(Want::Microphone(n)));
+    }
+
+    /// The setup as it is now, for saving.
+    pub fn config(&self) -> Config {
+        let (controls, wants) = (self.controls(), lock(&self.shared.wants).clone());
+        let mut config = Config::default();
+        for (strip, want) in controls.inputs.iter().zip(&wants) {
+            let Some(Want::Input(source, unmuted)) = want else { continue };
+            config.inputs.push(Input {
+                source: source.clone(),
+                unmuted: *unmuted,
+                gain: strip.level.db(),
+                mute: strip.level.mute.load(Relaxed),
+                solo: strip.solo.load(Relaxed),
+                to: (0..BUSES).filter(|b| strip.routed(*b)).map(bus_name).collect(),
+            });
+        }
+        for (b, want) in wants[INPUTS..].iter().enumerate() {
+            let level = &controls.buses[b].level;
+            let (bus, gain, mute) = (bus_name(b), level.db(), level.mute.load(Relaxed));
+            match want {
+                Some(Want::Output(device)) => {
+                    config.outputs.push(Output { bus, device: device.clone(), gain, mute });
+                }
+                Some(Want::Microphone(_)) => config.microphones.push(Virtual { bus, gain, mute }),
+                _ => {}
+            }
+        }
+        config
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, SeqCst);
+        self.shared.changed.notify_all();
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Keeps the mixer going while no output is connected, so that virtual microphones still work.
+fn run_timer(shared: &Shared) {
+    const FRAMES: usize = RATE as usize / 100;
+    let mut out = [[0.0; 2]; FRAMES];
+    clock::every_block(FRAMES, &shared.stop, |now| {
+        if shared.clock.load(Acquire) == 0
+            && let Ok(mut engine) = shared.engine.try_lock()
+        {
+            engine.render(None, &mut out, now);
+        }
+    });
+}
+
+#[derive(Default)]
+struct Slot {
+    want: Option<Want>,
+    stream: Option<Stream>,
+    /// The device it's connected to, to notice when `default` means another one
+    device: Option<String>,
+    name: String,
+    link: Option<LinkStats>,
+    problem: Option<String>,
+    retry: Option<Instant>,
+    opened: u64,
+    /// Glitches of earlier streams
+    glitches: u64,
+}
+
+impl Slot {
+    fn glitches_now(&self) -> u64 {
+        let lost = self.stream.as_ref().map_or(0, |s| s.activity.lost.load(Relaxed));
+        lost + self.link.as_ref().map_or(0, |l| l.underruns() + l.resyncs())
+    }
+}
+
+struct Supervisor {
+    shared: Arc<Shared>,
+    patch: Patch,
+    slots: [Slot; INPUTS + BUSES],
+    master: Option<usize>,
+    generation: u64,
+}
+
+fn resolve<'a>(devices: &'a [Device], wanted: &str, input: bool) -> Result<&'a Device> {
+    let usable = |d: &&Device| if input { d.inputs > 0 } else { d.outputs > 0 };
+    let found = if wanted == "default" {
+        devices.iter().filter(usable).find(|d| if input { d.default_input } else { d.default_output })
+    } else {
+        let mut all = devices.iter().filter(usable);
+        all.clone().find(|d| d.id == wanted).or_else(|| all.find(|d| d.name == wanted))
+    };
+    let device = found.ok_or("not connected")?;
+    if device.own {
+        return Err("that's one of the mixer's own virtual devices".into());
+    }
+    Ok(device)
+}
+
+impl Supervisor {
+    fn new(shared: Arc<Shared>, patch: Patch) -> Self {
+        Self { shared, patch, slots: Default::default(), master: None, generation: 0 }
+    }
+
+    fn run(mut self) {
+        while !self.shared.stop.load(SeqCst) {
+            self.step();
+            let wants = lock(&self.shared.wants);
+            let same = |w: &mut [Option<Want>; INPUTS + BUSES]| {
+                w.iter().zip(&self.slots).all(|(w, s)| *w == s.want) && !self.shared.stop.load(SeqCst)
+            };
+            drop(self.shared.changed.wait_timeout_while(wants, CHECK, same));
+        }
+        (0..self.slots.len()).for_each(|i| self.close(i));
+    }
+
+    fn step(&mut self) {
+        let wants = lock(&self.shared.wants).clone();
+        let devices = platform::devices().unwrap_or_default();
+        for (i, want) in wants.into_iter().enumerate() {
+            if self.slots[i].want != want {
+                self.close(i);
+                self.slots[i] = Slot { want, ..Default::default() };
+            }
+            let slot = &mut self.slots[i];
+            let Some(stream) = &mut slot.stream else { continue };
+            let moved = match &slot.want {
+                Some(Want::Input(Source::Device(d), _)) if d == "default" => Some(resolve(&devices, d, true)),
+                Some(Want::Output(d)) if d == "default" => Some(resolve(&devices, d, false)),
+                _ => None,
+            };
+            let moved = moved.is_some_and(|d| d.map(|d| &d.id).ok() != slot.device.as_ref());
+            if let Some(problem) = stream.failure().or(moved.then(|| "the default device changed".into())) {
+                self.close(i);
+                let slot = &mut self.slots[i];
+                slot.problem = Some(problem);
+                // whatever it is, it may work again at once
+                slot.retry = None;
+            }
+        }
+        if self.master.is_none() {
+            // an output that follows the clock can't become it while it runs
+            if let Some(b) = (0..PHYSICAL).find(|b| self.slots[INPUTS + b].stream.is_some()) {
+                self.close(INPUTS + b);
+                self.slots[INPUTS + b].retry = None;
+            }
+        }
+        for i in (INPUTS..INPUTS + BUSES).chain(0..INPUTS) {
+            let slot = &self.slots[i];
+            let due = slot.retry.is_none_or(|t| Instant::now() >= t);
+            if let (Some(want), None, true) = (slot.want.clone(), &slot.stream, due) {
+                match self.open(i, &want, &devices) {
+                    Ok(()) => {
+                        self.slots[i].problem = None;
+                        self.slots[i].opened += 1;
+                    }
+                    Err(e) => {
+                        self.slots[i].problem = Some(e);
+                        self.slots[i].retry = Some(Instant::now() + RETRY);
+                    }
+                }
+            }
+        }
+        while self.patch.collect().is_some() {}
+        self.report();
+    }
+
+    fn close(&mut self, i: usize) {
+        let slot = &mut self.slots[i];
+        slot.glitches += slot.glitches_now();
+        let was_open = slot.stream.take().is_some();
+        slot.link = None;
+        slot.device = None;
+        if self.master == Some(i) {
+            self.master = None;
+            self.shared.clock.store(0, Release);
+        } else if was_open {
+            // if the engine doesn't take it, the link just stays silent until it's replaced
+            let _ = if i < INPUTS { self.patch.input(i, None) } else { self.patch.bus(i - INPUTS, None) };
+        }
+    }
+
+    fn open(&mut self, i: usize, want: &Want, devices: &[Device]) -> Result<()> {
+        let busy = |e| format!("the mixer isn't running: {e:?}");
+        match want {
+            Want::Input(source, unmuted) => {
+                let mut receiver = None;
+                let make = |rate: u32| -> InputFn {
+                    let (mut sender, r) = link(rate, RATE);
+                    receiver = Some(r);
+                    Box::new(move |frames, now| sender.push(frames.iter().copied(), now))
+                };
+                let mut device = None;
+                let (name, stream) = match source {
+                    Source::Device(d) => {
+                        let d = resolve(devices, d, true)?;
+                        device = Some(d.id.clone());
+                        (d.name.clone(), platform::open_input(&d.id, make)?)
+                    }
+                    Source::App(app) => (app.clone(), platform::open_app(app, !unmuted, make)?),
+                    Source::Virtual(n) => (format!("Busmix In {n}"), platform::open_virtual_output(n - 1, make)?),
+                    Source::Tone(hz) => (format!("{hz} Hz tone"), clock::tone(*hz, make)),
+                };
+                let receiver = receiver.ok_or("the device didn't start")?;
+                self.slots[i].link = Some(receiver.stats());
+                self.patch.input(i, Some(receiver)).map_err(busy)?;
+                let slot = &mut self.slots[i];
+                (slot.name, slot.device, slot.stream) = (name, device, Some(stream));
+            }
+            Want::Output(d) => {
+                let bus = i - INPUTS;
+                let device = resolve(devices, d, false)?;
+                let stream = if self.master.is_none() {
+                    self.generation += 1;
+                    let (shared, generation) = (self.shared.clone(), self.generation);
+                    let stream = platform::open_output(&device.id, move |rate| {
+                        let mut master = Master::new(RATE, rate);
+                        Box::new(move |out, now| {
+                            // the timer stops when the device really runs
+                            shared.clock.store(generation, Release);
+                            match shared.engine.try_lock() {
+                                Ok(mut engine) => master.render(&mut engine, Some(bus), out, now),
+                                Err(_) => out.fill([0.0; 2]),
+                            }
+                        })
+                    });
+                    // it may have run before it failed
+                    let stream = stream.inspect_err(|_| self.shared.clock.store(0, Release))?;
+                    self.master = Some(i);
+                    stream
+                } else {
+                    self.open_follower(i, |make| platform::open_output(&device.id, make))?
+                };
+                let slot = &mut self.slots[i];
+                (slot.name, slot.device, slot.stream) = (device.name.clone(), Some(device.id.clone()), Some(stream));
+            }
+            Want::Microphone(n) => {
+                let stream = self.open_follower(i, |make| platform::open_virtual_microphone(*n, make))?;
+                let slot = &mut self.slots[i];
+                (slot.name, slot.stream) = (format!("Busmix B{}", n + 1), Some(stream));
+            }
+        }
+        Ok(())
+    }
+
+    /// Opens an output that has its own clock.
+    fn open_follower(
+        &mut self,
+        i: usize,
+        open: impl FnOnce(Box<dyn FnOnce(u32) -> crate::OutputFn + '_>) -> Result<Stream>,
+    ) -> Result<Stream> {
+        let mut sender = None;
+        let stream = open(Box::new(|rate| {
+            let (s, mut receiver) = link(RATE, rate);
+            sender = Some(s);
+            Box::new(move |out, now| receiver.pull(out, now))
+        }))?;
+        let sender = sender.ok_or("the device didn't start")?;
+        self.slots[i].link = Some(sender.stats());
+        let patched = self.patch.bus(i - INPUTS, Some(sender));
+        patched.map_err(|e| format!("the mixer isn't running: {e:?}"))?;
+        Ok(stream)
+    }
+
+    fn report(&self) {
+        let one = |i: usize| {
+            let slot = &self.slots[i];
+            let (stream, link) = (slot.stream.as_ref(), slot.link.as_ref());
+            let rate = stream.map_or(0, |s| s.rate);
+            let link_rate = if i < INPUTS { rate } else { RATE };
+            SlotStatus {
+                unused: slot.want.is_none(),
+                name: slot.name.clone(),
+                problem: slot.problem.clone(),
+                rate,
+                frames: stream.map_or(0, |s| s.activity.frames.load(Relaxed)),
+                silent: i < INPUTS && stream.is_some_and(|s| !s.activity.heard.load(Relaxed)),
+                glitches: slot.glitches + slot.glitches_now(),
+                drift_ppm: link.map_or(0.0, |l| l.drift_ppm()),
+                delay_ms: link.map_or(0.0, |l| l.delay() / link_rate.max(1) as f64 * 1e3),
+                opened: slot.opened,
+            }
+        };
+        *lock(&self.shared.status) = Status {
+            inputs: (0..INPUTS).map(one).collect(),
+            buses: (INPUTS..INPUTS + BUSES).map(one).collect(),
+            master: self.master.map(|m| m - INPUTS),
+        };
+    }
+}

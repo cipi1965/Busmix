@@ -1,0 +1,76 @@
+//! What every kind of audio stream has in common.
+
+use busmix_engine::{Frame, MAX_BLOCK};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::time::{Duration, Instant};
+
+/// Gets each block recorded, on an audio thread, with the time in nanoseconds ([`busmix_engine::now_ns`]).
+pub type InputFn = Box<dyn FnMut(&[Frame], u64) + Send>;
+/// Fills each block to play, on an audio thread.
+pub type OutputFn = Box<dyn FnMut(&mut [Frame], u64) + Send>;
+
+/// Without a block for this long, a stream counts as failed.
+const STALLED: Duration = Duration::from_secs(2);
+
+/// What an audio thread reports.
+#[derive(Default)]
+pub struct Activity {
+    pub frames: AtomicU64,
+    /// Something other than digital silence came in
+    pub heard: AtomicBool,
+    /// Times the system said that audio was lost
+    pub lost: AtomicU64,
+}
+
+impl Activity {
+    pub(crate) fn input(&self, frames: &[Frame]) {
+        self.frames.fetch_add(frames.len() as u64, Relaxed);
+        if !self.heard.load(Relaxed) && frames.iter().any(|f| *f != [0.0; 2]) {
+            self.heard.store(true, Relaxed);
+        }
+    }
+    pub(crate) fn output(&self, frames: usize) {
+        self.frames.fetch_add(frames as u64, Relaxed);
+    }
+}
+
+/// The system's side of a stream. Dropping it stops the stream; no callback runs after that.
+pub(crate) trait Backend: Send {
+    /// Why the stream has ended or has to be reopened.
+    fn failure(&mut self) -> Option<String>;
+}
+
+/// A running stream.
+pub struct Stream {
+    pub rate: u32,
+    pub activity: Arc<Activity>,
+    backend: Box<dyn Backend>,
+    last: (u64, Instant),
+    may_idle: bool,
+}
+
+impl Stream {
+    pub(crate) fn new(rate: u32, activity: Arc<Activity>, backend: Box<dyn Backend>) -> Self {
+        Self { rate, activity, backend, last: (0, Instant::now()), may_idle: false }
+    }
+    /// For a stream that gets no blocks while nobody uses the other side.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn may_idle(mut self) -> Self {
+        self.may_idle = true;
+        self
+    }
+    pub fn failure(&mut self) -> Option<String> {
+        let frames = self.activity.frames.load(Relaxed);
+        if frames != self.last.0 {
+            self.last = (frames, Instant::now());
+        } else if !self.may_idle && self.last.1.elapsed() > STALLED {
+            return Some("the device stopped responding".into());
+        }
+        self.backend.failure()
+    }
+}
+
+pub(crate) fn scratch() -> Box<[Frame]> {
+    vec![[0.0; 2]; MAX_BLOCK].into()
+}

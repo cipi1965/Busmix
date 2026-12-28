@@ -85,6 +85,8 @@ pub struct Receiver {
     read: u64,
     fraction: f64,
     seen: (u64, u64),
+    /// Dropped frames already dealt with
+    dropped: u64,
     largest_pull: usize,
     margin: f64,
     smoothed: f64,
@@ -100,10 +102,7 @@ pub fn link(in_rate: u32, out_rate: u32) -> (Sender, Receiver) {
 }
 
 pub fn link_with(in_rate: u32, out_rate: u32, quality: Quality) -> (Sender, Receiver) {
-    assert!(
-        in_rate >= 8000 && out_rate >= 8000,
-        "sample rates from 8 kHz"
-    );
+    assert!(in_rate >= 8000 && out_rate >= 8000, "sample rates from 8 kHz");
     // half a second
     let (producer, ring) = rtrb::RingBuffer::new(in_rate as usize / 2);
     let shared = Arc::new(Shared::default());
@@ -118,6 +117,7 @@ pub fn link_with(in_rate: u32, out_rate: u32, quality: Quality) -> (Sender, Rece
         read: 0,
         fraction: 0.0,
         seen: (0, 0),
+        dropped: 0,
         largest_pull: 0,
         margin: MARGIN_SECONDS * in_rate as f64,
         smoothed: 0.0,
@@ -126,14 +126,7 @@ pub fn link_with(in_rate: u32, out_rate: u32, quality: Quality) -> (Sender, Rece
         fade_step: (1.0 / (FADE_SECONDS * out_rate as f64)) as f32,
         last: [0.0; 2],
     };
-    (
-        Sender {
-            ring: producer,
-            shared,
-            written: 0,
-        },
-        receiver,
-    )
+    (Sender { ring: producer, shared, written: 0 }, receiver)
 }
 
 impl Sender {
@@ -142,9 +135,7 @@ impl Sender {
         let count = frames.len();
         let fits = count.min(self.ring.slots());
         if fits < count {
-            self.shared
-                .dropped
-                .fetch_add((count - fits) as u64, Relaxed);
+            self.shared.dropped.fetch_add((count - fits) as u64, Relaxed);
         }
         if let Ok(chunk) = self.ring.write_chunk_uninit(fits) {
             self.written += chunk.fill_from_iter(frames.take(fits)) as u64;
@@ -174,12 +165,9 @@ impl Receiver {
     fn sent(&mut self) -> (u64, u64) {
         for _ in 0..4 {
             let before = self.shared.version.load(Acquire);
-            let value = (
-                self.shared.written.load(Relaxed),
-                self.shared.at_ns.load(Relaxed),
-            );
+            let value = (self.shared.written.load(Relaxed), self.shared.at_ns.load(Relaxed));
             fence(Acquire);
-            if before % 2 == 0 && self.shared.version.load(Relaxed) == before {
+            if before.is_multiple_of(2) && self.shared.version.load(Relaxed) == before {
                 self.seen = value;
                 break;
             }
@@ -189,6 +177,13 @@ impl Receiver {
 
     /// Fills `out` with the next frames, needed at `now_ns`. Silence if there's nothing to play.
     pub fn pull(&mut self, out: &mut [Frame], now_ns: u64) {
+        let dropped = self.shared.dropped.load(Relaxed);
+        if dropped != self.dropped {
+            // We paused for so long that the ring filled up: what's in it is old
+            self.dropped = dropped;
+            self.discard(self.ring.slots());
+            self.refill();
+        }
         let (written, at_ns) = self.sent();
         let since = now_ns.saturating_sub(at_ns);
         let block = self.shared.largest_block.load(Relaxed) as f64;
@@ -209,11 +204,7 @@ impl Receiver {
                 self.fade_out(out);
                 return;
             }
-            let skip = ((delay - target) as usize).min(self.ring.slots());
-            if let Ok(chunk) = self.ring.read_chunk(skip) {
-                chunk.commit_all();
-                self.read += skip as u64;
-            }
+            self.discard(((delay - target) as usize).min(self.ring.slots()));
             self.state = State::Running;
             self.smoothed = 0.0;
         } else {
@@ -225,14 +216,9 @@ impl Receiver {
             self.integral = self.integral.clamp(-MAX_CORRECTION, MAX_CORRECTION);
         }
         let gain = 1.0 / (SETTLE_SECONDS * self.in_rate);
-        let correction =
-            (self.smoothed * gain + self.integral).clamp(-MAX_CORRECTION, MAX_CORRECTION);
-        self.shared
-            .correction
-            .store(self.integral.to_bits(), Relaxed);
-        self.shared
-            .delay
-            .store((delay + self.resampler.delay() as f64).to_bits(), Relaxed);
+        let correction = (self.smoothed * gain + self.integral).clamp(-MAX_CORRECTION, MAX_CORRECTION);
+        self.shared.correction.store(self.integral.to_bits(), Relaxed);
+        self.shared.delay.store((delay + self.resampler.delay() as f64).to_bits(), Relaxed);
 
         let step = self.step * (1.0 + correction);
         for i in 0..out.len() {
@@ -258,6 +244,13 @@ impl Receiver {
         }
     }
 
+    fn discard(&mut self, frames: usize) {
+        if let Ok(chunk) = self.ring.read_chunk(frames) {
+            chunk.commit_all();
+            self.read += frames as u64;
+        }
+    }
+
     fn refill(&mut self) {
         self.state = State::Filling;
         self.fraction = 0.0;
@@ -268,9 +261,7 @@ impl Receiver {
     /// Lets the last sample die away instead of stopping dead, which would click.
     fn fade_out(&mut self, out: &mut [Frame]) {
         for frame in out {
-            self.last = self
-                .last
-                .map(|s| if s.abs() < 1e-6 { 0.0 } else { s * 0.98 });
+            self.last = self.last.map(|s| if s.abs() < 1e-6 { 0.0 } else { s * 0.98 });
             *frame = self.last;
         }
     }

@@ -36,13 +36,7 @@ impl Rig {
     fn new(levels: &[f32]) -> Self {
         let controls = Arc::new(Controls::default());
         let (engine, patch) = engine(RATE, controls.clone());
-        let mut rig = Self {
-            engine,
-            patch,
-            controls,
-            inputs: vec![],
-            blocks: 0,
-        };
+        let mut rig = Self { engine, patch, controls, inputs: vec![], blocks: 0 };
         for (i, &level) in levels.iter().enumerate() {
             let (tx, rx) = link(RATE, RATE);
             rig.patch.input(i, Some(rx)).unwrap();
@@ -70,10 +64,7 @@ impl Rig {
 }
 
 fn near(a: Frame, b: f32) {
-    assert!(
-        (a[0] - b).abs() < 1e-3 && (a[1] + b).abs() < 1e-3,
-        "{a:?} instead of {b}"
-    );
+    assert!((a[0] - b).abs() < 1e-3 && (a[1] + b).abs() < 1e-3, "{a:?} instead of {b}");
 }
 
 #[test]
@@ -115,10 +106,7 @@ fn changes_never_click() {
     r.settled(0);
     r.controls.inputs[0].level.mute.store(true, Relaxed);
     let out = r.run(10, Some(0));
-    let largest = out
-        .windows(2)
-        .map(|w| (w[0][0] - w[1][0]).abs())
-        .fold(0.0, f32::max);
+    let largest = out.windows(2).map(|w| (w[0][0] - w[1][0]).abs()).fold(0.0, f32::max);
     assert!(largest < 0.003, "a step of {largest}");
     near(*out.last().unwrap(), 0.0);
 }
@@ -129,16 +117,10 @@ fn meters_show_peaks_once() {
     r.controls.inputs[0].route(2, true);
     r.settled(2);
     near(
-        r.controls.inputs[0]
-            .level
-            .take_peaks()
-            .map(|p| p)
-            .into_iter()
-            .enumerate()
-            .fold([0.0; 2], |mut a, (i, p)| {
-                a[i] = if i == 0 { p } else { -p };
-                a
-            }),
+        r.controls.inputs[0].level.take_peaks().map(|p| p).into_iter().enumerate().fold([0.0; 2], |mut a, (i, p)| {
+            a[i] = if i == 0 { p } else { -p };
+            a
+        }),
         0.5,
     );
     assert!(r.controls.buses[2].level.take_peaks()[0] > 0.49);
@@ -148,11 +130,7 @@ fn meters_show_peaks_once() {
 #[test]
 fn bad_samples_are_silenced() {
     let mut r = Rig::new(&[f32::NAN, f32::INFINITY, 0.25]);
-    r.controls
-        .inputs
-        .iter()
-        .take(3)
-        .for_each(|s| s.route(0, true));
+    r.controls.inputs.iter().take(3).for_each(|s| s.route(0, true));
     near(r.settled(0), 0.25);
 }
 
@@ -179,19 +157,13 @@ fn unplugging_goes_silent_and_hands_the_link_back() {
     near(r.settled(0), 0.0);
     assert!(r.patch.collect().is_some());
     assert_eq!(r.patch.input(INPUTS, None), Err(PatchError::NoSuchSlot));
-    assert_eq!(
-        (0..200).filter_map(|_| r.patch.input(0, None).err()).next(),
-        Some(PatchError::Busy)
-    );
+    assert_eq!((0..200).filter_map(|_| r.patch.input(0, None).err()).next(), Some(PatchError::Busy));
 }
 
 #[test]
 fn the_audio_thread_never_allocates() {
     let mut r = Rig::new(&[0.1; INPUTS]);
-    r.controls
-        .inputs
-        .iter()
-        .for_each(|s| (0..BUSES).for_each(|b| s.route(b, true)));
+    r.controls.inputs.iter().for_each(|s| (0..BUSES).for_each(|b| s.route(b, true)));
     let mut receivers = vec![];
     for b in 1..BUSES {
         let (tx, rx) = link(RATE, 44_100);
@@ -210,9 +182,56 @@ fn the_audio_thread_never_allocates() {
             }
         }
         r.engine.render(Some(0), &mut out, now);
-        receivers
-            .iter_mut()
-            .for_each(|rx| rx.pull(&mut pulled, now + 1_000_000));
+        receivers.iter_mut().for_each(|rx| rx.pull(&mut pulled, now + 1_000_000));
     }
     assert_eq!(USES.get(), before);
+}
+
+#[test]
+fn a_master_of_another_rate_gets_the_same_tone() {
+    for rate in [44_100u32, 96_000, 48_000] {
+        let controls = Arc::new(Controls::default());
+        let (mut engine, mut patch) = engine(RATE, controls.clone());
+        let (mut tx, rx) = link(RATE, RATE);
+        patch.input(0, Some(rx)).unwrap();
+        controls.inputs[0].route(0, true);
+        let mut master = Master::new(RATE, rate);
+        let (mut out, mut sent, mut n) = (vec![], 0usize, 0u64);
+        let mut block = [[0.0; 2]; 512];
+        while out.len() < rate as usize * 4 {
+            n += 1;
+            let now = (n as f64 * 512.0 / rate as f64 * 1e9) as u64;
+            while (sent + BLOCK) as f64 / RATE as f64 * 1e9 <= now as f64 {
+                let tone = |i: usize| ((sent + i) as f64 * 1000.0 / RATE as f64 * std::f64::consts::TAU).sin() as f32;
+                tx.push((0..BLOCK).map(|i| [tone(i) * 0.5; 2]), ((sent + BLOCK) as f64 / RATE as f64 * 1e9) as u64);
+                sent += BLOCK;
+            }
+            master.render(&mut engine, Some(0), &mut block, now);
+            out.extend(block.map(|f| f[0]));
+        }
+        // a sine follows x[n+1] = k x[n] - x[n-1]
+        let k = 2.0 * (1000.0 / rate as f32 * std::f32::consts::TAU).cos();
+        let worst = out[rate as usize * 2..].windows(3).map(|w| (w[2] - k * w[1] + w[0]).abs()).fold(0.0, f32::max);
+        assert!(worst < 1e-3, "{rate} Hz: {worst}");
+        assert!(out[rate as usize * 2..].iter().any(|x| *x > 0.45));
+    }
+}
+
+#[test]
+fn a_receiver_that_paused_hears_nothing_old() {
+    let (mut tx, mut rx) = link(RATE, RATE);
+    let mut out = [[0.0; 2]; BLOCK];
+    for n in 1..400u64 {
+        let now = n * 10_000_000;
+        // the level tells how old the audio is
+        tx.push(std::iter::repeat_n([n as f32 / 1000.0; 2], BLOCK), now);
+        if n > 300 {
+            rx.pull(&mut out, now + 2_000_000);
+            // old audio is at most 0.05 loud: the ring filled up after 50 blocks
+            let loudest = out.iter().map(|f| f[0].abs()).fold(0.0, f32::max);
+            assert!(loudest < 0.001 || loudest > 0.29, "block {n}: {loudest}");
+        }
+    }
+    assert_eq!((rx.stats().underruns(), rx.stats().resyncs()), (0, 0));
+    assert!(out[0][0] > 0.39);
 }

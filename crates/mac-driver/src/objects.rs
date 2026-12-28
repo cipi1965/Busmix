@@ -20,36 +20,12 @@ pub struct Cable {
 }
 
 pub const CABLES: [Cable; 6] = [
-    Cable {
-        uid: "busmix:b1",
-        name: "Busmix B1",
-        microphone: true,
-    },
-    Cable {
-        uid: "busmix:b2",
-        name: "Busmix B2",
-        microphone: true,
-    },
-    Cable {
-        uid: "busmix:b3",
-        name: "Busmix B3",
-        microphone: true,
-    },
-    Cable {
-        uid: "busmix:in1",
-        name: "Busmix In 1",
-        microphone: false,
-    },
-    Cable {
-        uid: "busmix:in2",
-        name: "Busmix In 2",
-        microphone: false,
-    },
-    Cable {
-        uid: "busmix:in3",
-        name: "Busmix In 3",
-        microphone: false,
-    },
+    Cable { uid: "busmix:b1", name: "Busmix B1", microphone: true },
+    Cable { uid: "busmix:b2", name: "Busmix B2", microphone: true },
+    Cable { uid: "busmix:b3", name: "Busmix B3", microphone: true },
+    Cable { uid: "busmix:in1", name: "Busmix In 1", microphone: false },
+    Cable { uid: "busmix:in2", name: "Busmix In 2", microphone: false },
+    Cable { uid: "busmix:in3", name: "Busmix In 3", microphone: false },
 ];
 
 static RINGS: [Ring; CABLES.len()] = [const { Ring::new() }; CABLES.len()];
@@ -82,18 +58,10 @@ impl Side {
         CABLES[self.cable].microphone != self.mixer
     }
     fn uid(self) -> String {
-        format!(
-            "{}{}",
-            CABLES[self.cable].uid,
-            if self.mixer { ":mixer" } else { "" }
-        )
+        format!("{}{}", CABLES[self.cable].uid, if self.mixer { ":mixer" } else { "" })
     }
     fn name(self) -> String {
-        format!(
-            "{}{}",
-            CABLES[self.cable].name,
-            if self.mixer { " (mixer)" } else { "" }
-        )
+        format!("{}{}", CABLES[self.cable].name, if self.mixer { " (mixer)" } else { "" })
     }
 }
 
@@ -106,11 +74,8 @@ fn object(id: AudioObjectID) -> Option<Object> {
         return Some(Object::PlugIn);
     }
     let index = (id.checked_sub(2)? / 2) as usize;
-    let side = Side {
-        cable: index / 2,
-        mixer: index % 2 == 1,
-    };
-    (side.cable < CABLES.len()).then_some(if id % 2 == 0 {
+    let side = Side { cable: index / 2, mixer: index % 2 == 1 };
+    (side.cable < CABLES.len()).then_some(if id.is_multiple_of(2) {
         Object::Device(side)
     } else {
         Object::Stream(side)
@@ -137,9 +102,7 @@ pub fn ring(id: AudioObjectID) -> &'static Ring {
 pub fn count_running(id: AudioObjectID, start: bool) -> bool {
     let Some(side) = device(id) else { return false };
     let count = &RUNNING[side.index()];
-    let _ = count.try_update(Relaxed, Relaxed, |n| {
-        Some(if start { n + 1 } else { n.saturating_sub(1) })
-    });
+    let _ = count.try_update(Relaxed, Relaxed, |n| Some(if start { n + 1 } else { n.saturating_sub(1) }));
     true
 }
 
@@ -205,12 +168,8 @@ pub enum Failure {
 }
 
 fn list<T: Copy>(items: &[T]) -> Value {
-    let bytes =
-        unsafe { std::slice::from_raw_parts(items.as_ptr().cast::<u8>(), size_of_val(items)) };
-    Value::Bytes {
-        bytes: bytes.to_vec(),
-        element: size_of::<T>(),
-    }
+    let bytes = unsafe { std::slice::from_raw_parts(items.as_ptr().cast::<u8>(), size_of_val(items)) };
+    Value::Bytes { bytes: bytes.to_vec(), element: size_of::<T>() }
 }
 fn one<T: Copy>(item: T) -> Value {
     list(&[item])
@@ -234,10 +193,7 @@ fn format() -> AudioStreamBasicDescription {
 }
 
 fn rates() -> AudioValueRange {
-    AudioValueRange {
-        mMinimum: RATE,
-        mMaximum: RATE,
-    }
+    AudioValueRange { mMinimum: RATE, mMaximum: RATE }
 }
 
 #[repr(C)]
@@ -267,26 +223,17 @@ fn layout() -> StereoLayout {
         tag: kAudioChannelLayoutTag_UseChannelDescriptions,
         bitmap: 0,
         count: 2,
-        channels: [
-            channel(kAudioChannelLabel_Left),
-            channel(kAudioChannelLabel_Right),
-        ],
+        channels: [channel(kAudioChannelLabel_Left), channel(kAudioChannelLabel_Right)],
     }
 }
 
 /// `uid` is only for translating one to a device.
-pub fn get(
-    id: AudioObjectID,
-    address: &AudioObjectPropertyAddress,
-    uid: Option<&str>,
-) -> Result<Value, Failure> {
+pub fn get(id: AudioObjectID, address: &AudioObjectPropertyAddress, uid: Option<&str>) -> Result<Value, Failure> {
     let object = object(id).ok_or(Failure::Object)?;
     let selector = address.mSelector;
     let common = match selector {
         kAudioObjectPropertyManufacturer => Some(text("Busmix")),
-        kAudioObjectPropertyCustomPropertyInfoList => {
-            Some(list::<AudioServerPlugInCustomPropertyInfo>(&[]))
-        }
+        kAudioObjectPropertyCustomPropertyInfoList => Some(list::<AudioServerPlugInCustomPropertyInfo>(&[])),
         _ => None,
     };
     if let Some(value) = common {
@@ -307,15 +254,11 @@ fn plug_in(selector: u32, uid: Option<&str>) -> Result<Value, Failure> {
         kAudioObjectPropertyOwner => one(kAudioObjectUnknown),
         kAudioObjectPropertyName => text("Busmix"),
         kAudioObjectPropertyOwnedObjects | kAudioPlugInPropertyDeviceList => devices(),
-        kAudioPlugInPropertyBoxList | kAudioPlugInPropertyClockDeviceList => {
-            list::<AudioObjectID>(&[])
-        }
+        kAudioPlugInPropertyBoxList | kAudioPlugInPropertyClockDeviceList => list::<AudioObjectID>(&[]),
         kAudioPlugInPropertyResourceBundle => text(""),
         kAudioPlugInPropertyTranslateUIDToDevice => {
             let uid = uid.ok_or(Failure::Qualifier)?;
-            one(sides()
-                .find(|s| s.uid() == uid)
-                .map_or(kAudioObjectUnknown, Side::device))
+            one(sides().find(|s| s.uid() == uid).map_or(kAudioObjectUnknown, Side::device))
         }
         _ => return Err(Failure::Property),
     })
@@ -325,11 +268,7 @@ fn device_property(side: Side, address: &AudioObjectPropertyAddress) -> Result<V
     // the scope whose stream this device has, or the global one
     let ours = address.mScope == kAudioObjectPropertyScopeGlobal
         || address.mScope
-            == if side.input() {
-                kAudioObjectPropertyScopeInput
-            } else {
-                kAudioObjectPropertyScopeOutput
-            };
+            == if side.input() { kAudioObjectPropertyScopeInput } else { kAudioObjectPropertyScopeOutput };
     let streams: &[u32] = if ours { &[side.device() + 1] } else { &[] };
     Ok(match address.mSelector {
         kAudioObjectPropertyBaseClass => one(kAudioObjectClassID),
@@ -337,11 +276,7 @@ fn device_property(side: Side, address: &AudioObjectPropertyAddress) -> Result<V
         kAudioObjectPropertyOwner => one(PLUG_IN),
         kAudioObjectPropertyName => text(side.name()),
         kAudioObjectPropertyElementName if address.mElement != MAIN => {
-            text(if address.mElement == 1 {
-                "Left"
-            } else {
-                "Right"
-            })
+            text(if address.mElement == 1 { "Left" } else { "Right" })
         }
         kAudioObjectPropertyOwnedObjects | kAudioDevicePropertyStreams => list(streams),
         kAudioObjectPropertyControlList => list::<AudioObjectID>(&[]),
@@ -352,13 +287,9 @@ fn device_property(side: Side, address: &AudioObjectPropertyAddress) -> Result<V
         // the same for all our devices: they run on one clock
         kAudioDevicePropertyClockDomain => one(0x6275_736d_u32),
         kAudioDevicePropertyDeviceIsAlive => one(1u32),
-        kAudioDevicePropertyDeviceIsRunning => {
-            one((RUNNING[side.index()].load(Relaxed) > 0) as u32)
-        }
+        kAudioDevicePropertyDeviceIsRunning => one((RUNNING[side.index()].load(Relaxed) > 0) as u32),
         kAudioDevicePropertyDeviceCanBeDefaultDevice => one((ours && !side.mixer) as u32),
-        kAudioDevicePropertyDeviceCanBeDefaultSystemDevice => {
-            one((ours && !side.mixer && !side.input()) as u32)
-        }
+        kAudioDevicePropertyDeviceCanBeDefaultSystemDevice => one((ours && !side.mixer && !side.input()) as u32),
         kAudioDevicePropertyLatency | kAudioDevicePropertySafetyOffset => one(0u32),
         kAudioDevicePropertyNominalSampleRate => one(RATE),
         kAudioDevicePropertyAvailableNominalSampleRates => one(rates()),
@@ -388,11 +319,9 @@ fn stream(side: Side, selector: u32) -> Option<Value> {
         kAudioStreamPropertyStartingChannel => one(1u32),
         kAudioDevicePropertyLatency => one(0u32),
         kAudioStreamPropertyVirtualFormat | kAudioStreamPropertyPhysicalFormat => one(format()),
-        kAudioStreamPropertyAvailableVirtualFormats
-        | kAudioStreamPropertyAvailablePhysicalFormats => one(AudioStreamRangedDescription {
-            format: format(),
-            rates: rates(),
-        }),
+        kAudioStreamPropertyAvailableVirtualFormats | kAudioStreamPropertyAvailablePhysicalFormats => {
+            one(AudioStreamRangedDescription { format: format(), rates: rates() })
+        }
         _ => return None,
     })
 }

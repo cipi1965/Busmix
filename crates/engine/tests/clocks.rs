@@ -57,19 +57,10 @@ fn run(s: Simulation) -> Outcome {
     let mut next_pull = pull_every * 0.37;
     let k = 2.0 * (s.hz / s.receiver.rate as f64 * TAU).cos();
     let (mut a, mut b) = (0f64, 0f64);
-    let mut outcome = Outcome {
-        stats,
-        glitches: 0,
-        largest_step: 0.0,
-        delay_ms: (f64::MAX, 0.0),
-        silent_at_end: true,
-    };
+    let mut outcome = Outcome { stats, glitches: 0, largest_step: 0.0, delay_ms: (f64::MAX, 0.0), silent_at_end: true };
     while next_pull < s.seconds {
         if next_send <= next_pull {
-            if !s
-                .pause
-                .is_some_and(|(from, to)| (from..to).contains(&next_send))
-            {
+            if !s.pause.is_some_and(|(from, to)| (from..to).contains(&next_send)) {
                 let first = sent;
                 let rate = s.sender.rate as u64;
                 tx.push(
@@ -106,81 +97,36 @@ fn run(s: Simulation) -> Outcome {
 }
 
 const fn device(rate: u32, ppm: f64, block: usize, jitter_ms: f64) -> Device {
-    Device {
-        rate,
-        ppm,
-        block,
-        jitter_ms,
-    }
+    Device { rate, ppm, block, jitter_ms }
 }
 
 const PAIRS: [(Device, Device); 8] = [
     (device(48_000, 0.0, 480, 0.0), device(48_000, 0.0, 480, 0.0)),
-    (
-        device(48_000, 100.0, 480, 1.0),
-        device(48_000, -100.0, 480, 1.0),
-    ),
-    (
-        device(48_000, -100.0, 480, 1.0),
-        device(48_000, 100.0, 480, 1.0),
-    ),
-    (
-        device(48_000, 30.0, 512, 1.5),
-        device(48_000, -20.0, 128, 0.5),
-    ),
-    (
-        device(44_100, -50.0, 441, 1.0),
-        device(48_000, 50.0, 512, 1.0),
-    ),
-    (
-        device(48_000, 50.0, 128, 1.0),
-        device(44_100, 0.0, 1024, 1.0),
-    ),
-    (
-        device(96_000, 20.0, 960, 1.0),
-        device(48_000, -80.0, 480, 1.0),
-    ),
-    (
-        device(16_000, -80.0, 320, 1.5),
-        device(48_000, 10.0, 480, 1.0),
-    ),
+    (device(48_000, 100.0, 480, 1.0), device(48_000, -100.0, 480, 1.0)),
+    (device(48_000, -100.0, 480, 1.0), device(48_000, 100.0, 480, 1.0)),
+    (device(48_000, 30.0, 512, 1.5), device(48_000, -20.0, 128, 0.5)),
+    (device(44_100, -50.0, 441, 1.0), device(48_000, 50.0, 512, 1.0)),
+    (device(48_000, 50.0, 128, 1.0), device(44_100, 0.0, 1024, 1.0)),
+    (device(96_000, 20.0, 960, 1.0), device(48_000, -80.0, 480, 1.0)),
+    (device(16_000, -80.0, 320, 1.5), device(48_000, 10.0, 480, 1.0)),
 ];
 
 fn each_pair(seconds: f64, quality: Quality, hz: f64) {
     std::thread::scope(|scope| {
         for (n, (sender, receiver)) in PAIRS.into_iter().enumerate() {
             // the draft filter can't triple a rate cleanly
-            let quality = if receiver.rate > 2 * sender.rate {
-                Quality::HIGH
-            } else {
-                quality
-            };
+            let quality = if receiver.rate > 2 * sender.rate { Quality::HIGH } else { quality };
             scope.spawn(move || {
-                let o = run(Simulation {
-                    sender,
-                    receiver,
-                    seconds,
-                    quality,
-                    hz,
-                    pause: None,
-                });
+                let o = run(Simulation { sender, receiver, seconds, quality, hz, pause: None });
                 let off = o.stats.drift_ppm() - (sender.ppm - receiver.ppm);
                 println!(
                     "pair {n}: delay {:.1} to {:.1} ms, drift off by {off:.1} ppm, {} glitches",
                     o.delay_ms.0, o.delay_ms.1, o.glitches
                 );
-                assert_eq!(
-                    (o.stats.underruns(), o.stats.resyncs(), o.stats.dropped()),
-                    (0, 0, 0),
-                    "pair {n}"
-                );
+                assert_eq!((o.stats.underruns(), o.stats.resyncs(), o.stats.dropped()), (0, 0, 0), "pair {n}");
                 assert_eq!(o.glitches, 0, "pair {n}");
                 assert!(off.abs() < 20.0, "pair {n}: drift off by {off} ppm");
-                assert!(
-                    o.delay_ms.1 - o.delay_ms.0 < 6.0,
-                    "pair {n}: delay wanders {:?} ms",
-                    o.delay_ms
-                );
+                assert!(o.delay_ms.1 - o.delay_ms.0 < 6.0, "pair {n}: delay wanders {:?} ms", o.delay_ms);
             });
         }
     });
@@ -201,51 +147,22 @@ fn different_clocks_never_glitch_for_a_day() {
 #[test]
 fn a_device_that_stops_and_returns_recovers_without_a_click() {
     let (sender, receiver) = PAIRS[1];
-    let sim = |seconds| Simulation {
-        sender,
-        receiver,
-        seconds,
-        quality: Quality::HIGH,
-        hz: 997.0,
-        pause: Some((5.0, 9.0)),
-    };
+    let sim =
+        |seconds| Simulation { sender, receiver, seconds, quality: Quality::HIGH, hz: 997.0, pause: Some((5.0, 9.0)) };
     let during = run(sim(8.0));
     assert!(during.silent_at_end);
     let after = run(sim(20.0));
     assert!(!after.silent_at_end);
     // the tone itself moves by up to 0.033 per sample
-    assert!(
-        after.largest_step < 0.04,
-        "a click of {}",
-        after.largest_step
-    );
-    assert!(
-        after.stats.underruns() <= 1,
-        "{} underruns",
-        after.stats.underruns()
-    );
+    assert!(after.largest_step < 0.04, "a click of {}", after.largest_step);
+    assert!(after.stats.underruns() <= 1, "{} underruns", after.stats.underruns());
 }
 
 #[test]
 fn very_late_callbacks_are_learned_from() {
     let (mut sender, receiver) = PAIRS[1];
     sender.jitter_ms = 9.0;
-    let o = run(Simulation {
-        sender,
-        receiver,
-        seconds: 300.0,
-        quality: Quality::DRAFT,
-        hz: 100.0,
-        pause: None,
-    });
-    println!(
-        "{} underruns, delay up to {:.1} ms",
-        o.stats.underruns(),
-        o.delay_ms.1
-    );
-    assert!(
-        o.stats.underruns() <= 5,
-        "{} underruns",
-        o.stats.underruns()
-    );
+    let o = run(Simulation { sender, receiver, seconds: 300.0, quality: Quality::DRAFT, hz: 100.0, pause: None });
+    println!("{} underruns, delay up to {:.1} ms", o.stats.underruns(), o.delay_ms.1);
+    assert!(o.stats.underruns() <= 5, "{} underruns", o.stats.underruns());
 }

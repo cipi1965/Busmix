@@ -9,10 +9,7 @@ pub struct Quality {
 }
 
 impl Quality {
-    pub const HIGH: Self = Self {
-        taps: 48,
-        phases: 512,
-    };
+    pub const HIGH: Self = Self { taps: 48, phases: 512 };
     /// Audibly poor. For simulating long runs quickly.
     pub const DRAFT: Self = Self { taps: 4, phases: 8 };
 }
@@ -51,27 +48,15 @@ impl Resampler {
             let raw: Vec<f64> = (0..taps)
                 .map(|t| {
                     let x = t as f64 - centre;
-                    let sinc = if x == 0.0 {
-                        cutoff
-                    } else {
-                        (PI * cutoff * x).sin() / (PI * x)
-                    };
+                    let sinc = if x == 0.0 { cutoff } else { (PI * cutoff * x).sin() / (PI * x) };
                     let w = (x / (taps / 2) as f64).clamp(-1.0, 1.0);
                     sinc * bessel_i0(9.0 * (1.0 - w * w).sqrt())
                 })
                 .collect();
             let sum: f64 = raw.iter().sum();
-            row.iter_mut()
-                .zip(raw)
-                .for_each(|(c, r)| *c = (r / sum) as f32);
+            row.iter_mut().zip(raw).for_each(|(c, r)| *c = (r / sum) as f32);
         }
-        Self {
-            taps,
-            phases,
-            table: table.into(),
-            history: vec![[0.0; 2]; taps * 2].into(),
-            at: 0,
-        }
+        Self { taps, phases, table: table.into(), history: vec![[0.0; 2]; taps * 2].into(), at: 0 }
     }
 
     /// Frames between a sample going in and coming out.
@@ -101,10 +86,8 @@ impl Resampler {
         let history = &self.history[self.at..self.at + self.taps];
         // four independent sums, so the compiler can use vector instructions
         let mut sums = [[0f32; 2]; 4];
-        for ((h, a), b) in history
-            .chunks_exact(4)
-            .zip(a.chunks_exact(4))
-            .zip(b.chunks_exact(4))
+        for ((h, a), b) in
+            history.as_chunks::<4>().0.iter().zip(a.as_chunks::<4>().0.iter()).zip(b.as_chunks::<4>().0.iter())
         {
             for i in 0..4 {
                 let c = a[i] + (b[i] - a[i]) * blend;

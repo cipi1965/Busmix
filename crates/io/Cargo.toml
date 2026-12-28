@@ -1,0 +1,38 @@
+[package]
+name = "busmix-io"
+description = "Connects the engine to audio devices, applications and virtual devices"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+busmix-engine = { path = "../engine" }
+serde = { version = "1", features = ["derive"] }
+toml = "1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+objc2 = "0.6"
+objc2-core-audio = "0.3"
+objc2-core-audio-types = "0.3"
+objc2-core-foundation = "0.3"
+objc2-foundation = "0.3"
+
+[target.'cfg(windows)'.dependencies]
+usbip-audio = { git = "https://github.com/network-audio/usbip-audio", rev = "226e91c26e3c8455a0f94515a44fe781af2de152" }
+windows-core = "0.58"
+windows = { version = "0.58", features = [
+    "implement",
+    "Win32_Devices_FunctionDiscovery",
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Media_KernelStreaming",
+    "Win32_Media_Multimedia",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Shell_PropertiesSystem",
+] }

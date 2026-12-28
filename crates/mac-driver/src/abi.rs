@@ -50,56 +50,21 @@ pub struct Interface {
     pub perform_configuration_change: extern "C" fn(Driver, u32, u64, *mut c_void) -> i32,
     pub abort_configuration_change: extern "C" fn(Driver, u32, u64, *mut c_void) -> i32,
     pub has_property: unsafe extern "C" fn(Driver, u32, libc::pid_t, Address) -> u8,
-    pub is_property_settable:
-        unsafe extern "C" fn(Driver, u32, libc::pid_t, Address, *mut u8) -> i32,
-    pub get_property_data_size: unsafe extern "C" fn(
-        Driver,
-        u32,
-        libc::pid_t,
-        Address,
-        u32,
-        *const c_void,
-        *mut u32,
-    ) -> i32,
-    pub get_property_data: unsafe extern "C" fn(
-        Driver,
-        u32,
-        libc::pid_t,
-        Address,
-        u32,
-        *const c_void,
-        u32,
-        *mut u32,
-        *mut c_void,
-    ) -> i32,
-    pub set_property_data: unsafe extern "C" fn(
-        Driver,
-        u32,
-        libc::pid_t,
-        Address,
-        u32,
-        *const c_void,
-        u32,
-        *const c_void,
-    ) -> i32,
+    pub is_property_settable: unsafe extern "C" fn(Driver, u32, libc::pid_t, Address, *mut u8) -> i32,
+    pub get_property_data_size:
+        unsafe extern "C" fn(Driver, u32, libc::pid_t, Address, u32, *const c_void, *mut u32) -> i32,
+    pub get_property_data:
+        unsafe extern "C" fn(Driver, u32, libc::pid_t, Address, u32, *const c_void, u32, *mut u32, *mut c_void) -> i32,
+    pub set_property_data:
+        unsafe extern "C" fn(Driver, u32, libc::pid_t, Address, u32, *const c_void, u32, *const c_void) -> i32,
     pub start_io: extern "C" fn(Driver, u32, u32) -> i32,
     pub stop_io: extern "C" fn(Driver, u32, u32) -> i32,
-    pub get_zero_time_stamp:
-        unsafe extern "C" fn(Driver, u32, u32, *mut f64, *mut u64, *mut u64) -> i32,
+    pub get_zero_time_stamp: unsafe extern "C" fn(Driver, u32, u32, *mut f64, *mut u64, *mut u64) -> i32,
     pub will_do_io_operation: unsafe extern "C" fn(Driver, u32, u32, u32, *mut u8, *mut u8) -> i32,
     pub begin_io_operation: extern "C" fn(Driver, u32, u32, u32, u32, *const CycleInfo) -> i32,
     #[allow(clippy::type_complexity)]
-    pub do_io_operation: unsafe extern "C" fn(
-        Driver,
-        u32,
-        u32,
-        u32,
-        u32,
-        u32,
-        *const CycleInfo,
-        *mut c_void,
-        *mut c_void,
-    ) -> i32,
+    pub do_io_operation:
+        unsafe extern "C" fn(Driver, u32, u32, u32, u32, u32, *const CycleInfo, *mut c_void, *mut c_void) -> i32,
     pub end_io_operation: extern "C" fn(Driver, u32, u32, u32, u32, *const CycleInfo) -> i32,
 }
 
@@ -143,10 +108,7 @@ fn driver() -> Driver {
 /// # Safety
 /// `type_id` must be null or a valid CFUUID.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn busmix_driver_factory(
-    _allocator: *const c_void,
-    type_id: *const c_void,
-) -> *const c_void {
+pub unsafe extern "C" fn busmix_driver_factory(_allocator: *const c_void, type_id: *const c_void) -> *const c_void {
     unsafe extern "C" {
         fn CFUUIDGetUUIDBytes(uuid: *const c_void) -> InterfaceId;
     }
@@ -205,22 +167,12 @@ extern "C" fn configuration_change(_: Driver, device: u32, _: u64, _: *mut c_voi
 }
 
 /// The value of a property, or the error to return.
-unsafe fn property(
-    object: u32,
-    address: Address,
-    size: u32,
-    qualifier: *const c_void,
-) -> Result<Value, i32> {
+unsafe fn property(object: u32, address: Address, size: u32, qualifier: *const c_void) -> Result<Value, i32> {
     let address = unsafe { address.as_ref() }.ok_or(ILLEGAL)?;
     let uid = (address.mSelector == kAudioPlugInPropertyTranslateUIDToDevice
         && size as usize == size_of::<*const CFString>()
         && !qualifier.is_null())
-    .then(|| unsafe {
-        qualifier
-            .cast::<*const CFString>()
-            .read_unaligned()
-            .as_ref()
-    })
+    .then(|| unsafe { qualifier.cast::<*const CFString>().read_unaligned().as_ref() })
     .flatten()
     .map(|s| s.to_string());
     objects::get(object, address, uid.as_deref()).map_err(|e| match e {
@@ -269,9 +221,7 @@ unsafe extern "C" fn get_property_data_size(
     match unsafe { property(object, address, qualifier_size, qualifier) } {
         Ok(value) => unsafe { *out = value.size() as u32 },
         // the answer's size doesn't depend on which UID it is
-        Err(kAudioHardwareBadPropertySizeError) => unsafe {
-            *out = size_of::<AudioObjectID>() as u32
-        },
+        Err(kAudioHardwareBadPropertySizeError) => unsafe { *out = size_of::<AudioObjectID>() as u32 },
         Err(e) => return e,
     }
     0
@@ -308,11 +258,7 @@ unsafe extern "C" fn get_property_data(
         }
         Value::Bytes { bytes, element } => {
             // lists may be cut short, single values may not
-            let fits = if bytes.is_empty() {
-                0
-            } else {
-                size.min(bytes.len()) / element * element
-            };
+            let fits = if bytes.is_empty() { 0 } else { size.min(bytes.len()) / element * element };
             if fits == 0 && !bytes.is_empty() {
                 return kAudioHardwareBadPropertySizeError;
             }
@@ -350,11 +296,7 @@ unsafe extern "C" fn set_property_data(
         return kAudioHardwareBadPropertySizeError;
     }
     let wanted = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), bytes.len()) };
-    if objects::accepts(selector, &bytes, wanted) {
-        0
-    } else {
-        kAudioDeviceUnsupportedFormatError
-    }
+    if objects::accepts(selector, &bytes, wanted) { 0 } else { kAudioDeviceUnsupportedFormatError }
 }
 
 extern "C" fn start_io(_: Driver, device: u32, _: u32) -> i32 {
@@ -410,14 +352,7 @@ unsafe extern "C" fn will_do_io_operation(
     0
 }
 
-extern "C" fn around_operation(
-    _: Driver,
-    device: u32,
-    _: u32,
-    _: u32,
-    _: u32,
-    _: *const CycleInfo,
-) -> i32 {
+extern "C" fn around_operation(_: Driver, device: u32, _: u32, _: u32, _: u32, _: *const CycleInfo) -> i32 {
     status(objects::is_device(device))
 }
 
@@ -444,8 +379,7 @@ unsafe extern "C" fn do_io_operation(
     let (Some(cycle), false) = (unsafe { cycle.as_ref() }, buffer.is_null()) else {
         return ILLEGAL;
     };
-    let audio =
-        unsafe { std::slice::from_raw_parts_mut(buffer.cast::<[f32; 2]>(), frames as usize) };
+    let audio = unsafe { std::slice::from_raw_parts_mut(buffer.cast::<[f32; 2]>(), frames as usize) };
     let ring = objects::ring(device);
     match operation {
         READ if input => ring.read(cycle.input.mSampleTime as i64, audio),

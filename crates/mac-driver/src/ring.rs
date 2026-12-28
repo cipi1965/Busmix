@@ -35,10 +35,7 @@ impl Ring {
             self.start.store(time, SeqCst);
         }
         for (i, f) in input.iter().enumerate() {
-            self.frame(time + i as i64).store(
-                (f[0].to_bits() as u64) << 32 | f[1].to_bits() as u64,
-                Relaxed,
-            );
+            self.frame(time + i as i64).store((f[0].to_bits() as u64) << 32 | f[1].to_bits() as u64, Relaxed);
         }
         let written = time + input.len() as i64;
         if written > self.end.load(Relaxed) {
@@ -52,15 +49,8 @@ impl Ring {
         let start = self.start.load(Acquire).max(end.saturating_sub(FRAMES));
         for (i, f) in output.iter_mut().enumerate() {
             let t = time + i as i64;
-            let word = if (start..end).contains(&t) {
-                self.frame(t).load(Relaxed)
-            } else {
-                0
-            };
-            *f = [
-                f32::from_bits((word >> 32) as u32),
-                f32::from_bits(word as u32),
-            ];
+            let word = if (start..end).contains(&t) { self.frame(t).load(Relaxed) } else { 0 };
+            *f = [f32::from_bits((word >> 32) as u32), f32::from_bits(word as u32)];
         }
     }
 }

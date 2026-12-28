@@ -1,0 +1,189 @@
+use busmix_io::engine::Level;
+use busmix_io::{Config, Result, Session, SlotStatus, bus_name, platform};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::time::{Duration, Instant};
+
+mod tone;
+
+const HELP: &str = "\
+busmix devices                    audio devices
+busmix apps                       applications that can be recorded
+busmix run <file> [options]       run a mixer; Ctrl-C ends it
+    --seconds <n>                 end after n seconds
+    --plain                       a line for each second instead of live meters
+
+For testing, a tone and a check that it arrives without gaps:
+busmix play <device> [--hz 997] [--db -20] [--wait 0] [--seconds <n>]
+busmix listen <device> [--hz 997] [--settle 3] [--seconds 10]
+busmix listen --app <application> ...
+A device is `default`, a name or an ID. See examples/ for configuration files.";
+
+static STOP: AtomicBool = AtomicBool::new(false);
+
+/// Waits; false once it's time to end.
+fn wait(time: Duration, end: Option<Instant>) -> bool {
+    let until = Instant::now() + time;
+    while Instant::now() < until {
+        if STOP.load(Relaxed) || end.is_some_and(|e| Instant::now() >= e) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    true
+}
+
+struct Args(Vec<String>);
+
+impl Args {
+    fn flag(&mut self, name: &str) -> bool {
+        let found = self.0.iter().position(|a| a == name);
+        found.map(|i| self.0.remove(i)).is_some()
+    }
+    fn text(&mut self, name: &str) -> Result<Option<String>> {
+        let Some(i) = self.0.iter().position(|a| a == name) else {
+            return Ok(None);
+        };
+        self.0.remove(i);
+        if i < self.0.len() { Ok(Some(self.0.remove(i))) } else { Err(format!("{name} needs a value")) }
+    }
+    fn number(&mut self, name: &str) -> Result<Option<f64>> {
+        let Some(text) = self.text(name)? else {
+            return Ok(None);
+        };
+        text.parse().map(Some).map_err(|_| format!("{name} needs a number, not {text:?}"))
+    }
+    fn next(&mut self, what: &str) -> Result<String> {
+        if self.0.is_empty() { Err(format!("missing {what}")) } else { Ok(self.0.remove(0)) }
+    }
+    fn done(self) -> Result<()> {
+        self.0.first().map_or(Ok(()), |a| Err(format!("unexpected {a:?}")))
+    }
+}
+
+fn main() {
+    if let Err(e) = command() {
+        eprintln!("busmix: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn command() -> Result<()> {
+    let mut args = Args(std::env::args().skip(1).collect());
+    let _ = ctrlc::set_handler(|| STOP.store(true, Relaxed));
+    match args.next("command").unwrap_or_default().as_str() {
+        "devices" => {
+            args.done()?;
+            for d in platform::devices()? {
+                let mut notes = vec![];
+                if d.inputs > 0 {
+                    notes.push(format!("{} in", d.inputs));
+                }
+                if d.outputs > 0 {
+                    notes.push(format!("{} out", d.outputs));
+                }
+                notes.push(format!("{} Hz", d.rate));
+                if d.default_input {
+                    notes.push("default input".into());
+                }
+                if d.default_output {
+                    notes.push("default output".into());
+                }
+                println!("{}\n    {}\n    ID: {}", d.name, notes.join(", "), d.id);
+            }
+        }
+        "apps" => {
+            args.done()?;
+            for a in platform::apps()? {
+                println!("{}{}", a.id, if a.playing { "    (playing)" } else { "" });
+            }
+        }
+        "run" => {
+            let (seconds, plain) = (args.number("--seconds")?, args.flag("--plain"));
+            let file = args.next("configuration file")?;
+            args.done()?;
+            let text = std::fs::read_to_string(&file).map_err(|e| format!("{file}: {e}"))?;
+            run(&Config::parse(&text).map_err(|e| format!("{file}: {e}"))?, seconds, plain)?;
+        }
+        "play" => {
+            let (hz, db) = (args.number("--hz")?.unwrap_or(997.0), args.number("--db")?.unwrap_or(-20.0));
+            let (delay, seconds) = (args.number("--wait")?.unwrap_or(0.0), args.number("--seconds")?);
+            let device = args.next("device")?;
+            args.done()?;
+            tone::play(&device, hz, db, delay, seconds)?;
+        }
+        "listen" => {
+            let hz = args.number("--hz")?.unwrap_or(997.0);
+            let settle = args.number("--settle")?.unwrap_or(3.0);
+            let seconds = args.number("--seconds")?.unwrap_or(10.0);
+            let app = args.text("--app")?;
+            let device = if app.is_none() { args.next("device")? } else { String::new() };
+            args.done()?;
+            tone::listen(&device, app.as_deref(), hz, settle, seconds)?;
+        }
+        _ => println!("{HELP}"),
+    }
+    Ok(())
+}
+
+fn db(peak: f32) -> f32 {
+    (20.0 * peak.log10()).max(-99.0)
+}
+
+fn meter(peaks: [f32; 2]) -> String {
+    const WIDTH: f32 = 24.0;
+    let peak = db(peaks[0].max(peaks[1]));
+    let full = ((peak - Level::MIN_DB) / -Level::MIN_DB * WIDTH).clamp(0.0, WIDTH) as usize;
+    format!("{:<24} {peak:>5.1} dB", "█".repeat(full))
+}
+
+fn describe(s: &SlotStatus, master: bool) -> String {
+    if let Some(problem) = &s.problem {
+        return format!("{} - {problem}", s.name);
+    }
+    let mut text = format!("{}, {} Hz", s.name, s.rate);
+    if master {
+        text += ", the clock";
+    } else {
+        text += &format!(", {:.0} ms, {:+.0} ppm", s.delay_ms, s.drift_ppm);
+    }
+    if s.glitches > 0 {
+        text += &format!(", {} glitches", s.glitches);
+    }
+    if s.opened > 1 {
+        text += &format!(", opened {} times", s.opened);
+    }
+    if s.silent {
+        text += ", only silence so far (is recording allowed?)";
+    }
+    text
+}
+
+fn run(config: &Config, seconds: Option<f64>, plain: bool) -> Result<()> {
+    let session = Session::start(config)?;
+    let end = seconds.map(|s| Instant::now() + Duration::from_secs_f64(s));
+    let started = Instant::now();
+    let mut lines = 0;
+    let every = Duration::from_millis(if plain { 1000 } else { 50 });
+    while wait(every, end) {
+        let status = session.status();
+        let controls = session.controls();
+        let mut text = String::new();
+        let inputs = status.inputs.iter().zip(&controls.inputs).enumerate();
+        let inputs = inputs.map(|(i, (s, c))| (format!("{}", i + 1), s, c.level.take_peaks(), false));
+        let buses = status.buses.iter().zip(&controls.buses).enumerate();
+        let buses = buses.map(|(b, (s, c))| (bus_name(b), s, c.level.take_peaks(), status.master == Some(b)));
+        for (label, s, peaks, master) in inputs.chain(buses).filter(|s| !s.1.unused) {
+            text += &format!("{label:>2} {}  {}\n", meter(peaks), describe(s, master));
+        }
+        if plain {
+            println!("{:.0} s\n{text}", started.elapsed().as_secs_f32());
+        } else {
+            // redraw over the last one
+            let up = if lines > 0 { format!("\x1b[{lines}A") } else { String::new() };
+            print!("{up}{}", text.lines().map(|l| format!("\x1b[2K{l}\n")).collect::<String>());
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+            lines = text.lines().count();
+        }
+    }
+    Ok(())
+}

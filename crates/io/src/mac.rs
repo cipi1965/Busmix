@@ -1,0 +1,520 @@
+//! Core Audio devices, and applications through process taps (macOS 14.2 and later).
+
+use crate::stream::{Activity, Backend, InputFn, OutputFn, Stream, scratch};
+use crate::{App, Cable, Device, Result};
+use busmix_engine::{Frame, MAX_BLOCK, now_ns};
+use objc2::AnyThread;
+use objc2::rc::{Retained, autoreleasepool};
+use objc2_core_audio::*;
+use objc2_core_audio_types::*;
+use objc2_core_foundation::*;
+use objc2_foundation::{NSArray, NSNumber, NSString};
+use std::ffi::{CStr, c_void};
+use std::ptr::{NonNull, null};
+use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
+
+const SYSTEM: AudioObjectID = kAudioObjectSystemObject as u32;
+const GLOBAL: u32 = kAudioObjectPropertyScopeGlobal;
+const INPUT: u32 = kAudioObjectPropertyScopeInput;
+const OUTPUT: u32 = kAudioObjectPropertyScopeOutput;
+/// 10 ms at 48 kHz
+const BLOCK: u32 = 480;
+
+fn check(status: i32, what: &str) -> Result<()> {
+    if status == 0 {
+        return Ok(());
+    }
+    let code = status.to_be_bytes();
+    let code = match std::str::from_utf8(&code) {
+        Ok(text) if code.iter().all(u8::is_ascii_graphic) => format!("'{text}'"),
+        _ => status.to_string(),
+    };
+    Err(format!("{what} failed: error {code}"))
+}
+
+fn address(selector: u32, scope: u32) -> AudioObjectPropertyAddress {
+    AudioObjectPropertyAddress { mSelector: selector, mScope: scope, mElement: kAudioObjectPropertyElementMain }
+}
+
+/// A property's value as words, so that any structure in it is aligned; and its size in bytes.
+fn raw(object: AudioObjectID, selector: u32, scope: u32) -> Option<(Vec<u64>, usize)> {
+    let a = address(selector, scope);
+    let mut size = 0u32;
+    unsafe {
+        if AudioObjectGetPropertyDataSize(object, NonNull::from(&a), 0, null(), NonNull::from(&mut size)) != 0 {
+            return None;
+        }
+        let mut data = vec![0u64; (size as usize).div_ceil(8) + 1];
+        let out = NonNull::new_unchecked(data.as_mut_ptr().cast());
+        let status = AudioObjectGetPropertyData(object, NonNull::from(&a), 0, null(), NonNull::from(&mut size), out);
+        (status == 0).then_some((data, size as usize))
+    }
+}
+
+/// `T` must be plain data.
+fn list<T: Copy>(object: AudioObjectID, selector: u32, scope: u32) -> Vec<T> {
+    let Some((data, size)) = raw(object, selector, scope) else { return vec![] };
+    unsafe { std::slice::from_raw_parts(data.as_ptr().cast::<T>(), size / size_of::<T>()) }.to_vec()
+}
+fn get<T: Copy>(object: AudioObjectID, selector: u32, scope: u32) -> Option<T> {
+    list(object, selector, scope).first().copied()
+}
+fn text(object: AudioObjectID, selector: u32) -> Option<String> {
+    let raw: *mut CFString = get(object, selector, GLOBAL)?;
+    Some(unsafe { CFRetained::from_raw(NonNull::new(raw)?) }.to_string())
+}
+fn set<T>(object: AudioObjectID, selector: u32, scope: u32, value: &T, size: usize) -> i32 {
+    let a = address(selector, scope);
+    unsafe {
+        AudioObjectSetPropertyData(object, NonNull::from(&a), 0, null(), size as u32, NonNull::from(value).cast())
+    }
+}
+
+fn channels(device: AudioObjectID, scope: u32) -> u32 {
+    list::<AudioObjectID>(device, kAudioDevicePropertyStreams, scope)
+        .into_iter()
+        .filter_map(|s| get::<AudioStreamBasicDescription>(s, kAudioStreamPropertyVirtualFormat, GLOBAL))
+        .map(|f| f.mChannelsPerFrame)
+        .sum()
+}
+
+pub fn devices() -> Result<Vec<Device>> {
+    let default = |selector| get::<AudioObjectID>(SYSTEM, selector, GLOBAL).unwrap_or(0);
+    let input = default(kAudioHardwarePropertyDefaultInputDevice);
+    let output = default(kAudioHardwarePropertyDefaultOutputDevice);
+    let all = list::<AudioObjectID>(SYSTEM, kAudioHardwarePropertyDevices, GLOBAL);
+    Ok(all
+        .into_iter()
+        // a device can vanish while it's being read
+        .filter_map(|id| {
+            let uid = text(id, kAudioDevicePropertyDeviceUID)?;
+            Some(Device {
+                own: uid.starts_with("busmix:"),
+                id: uid,
+                name: text(id, kAudioObjectPropertyName)?,
+                inputs: channels(id, INPUT),
+                outputs: channels(id, OUTPUT),
+                rate: get::<f64>(id, kAudioDevicePropertyNominalSampleRate, GLOBAL)? as u32,
+                default_input: id == input,
+                default_output: id == output,
+            })
+        })
+        .collect())
+}
+
+/// Also finds hidden devices, such as the mixer's side of our own.
+fn find(uid: &str) -> Option<AudioObjectID> {
+    let a = address(kAudioHardwarePropertyTranslateUIDToDevice, GLOBAL);
+    let uid = CFString::from_str(uid);
+    let qualifier: *const CFString = &*uid;
+    let (mut id, mut size) = (0u32, 4u32);
+    let status = unsafe {
+        AudioObjectGetPropertyData(
+            SYSTEM,
+            NonNull::from(&a),
+            size_of_val(&qualifier) as u32,
+            (&raw const qualifier).cast(),
+            NonNull::from(&mut size),
+            NonNull::from(&mut id).cast(),
+        )
+    };
+    (status == 0 && id != kAudioObjectUnknown).then_some(id)
+}
+
+struct Process {
+    object: AudioObjectID,
+    bundle: String,
+    playing: bool,
+}
+
+fn processes() -> Vec<Process> {
+    list::<AudioObjectID>(SYSTEM, kAudioHardwarePropertyProcessObjectList, GLOBAL)
+        .into_iter()
+        .filter_map(|object| {
+            let pid: i32 = get(object, kAudioProcessPropertyPID, GLOBAL)?;
+            let bundle = text(object, kAudioProcessPropertyBundleID).filter(|b| !b.is_empty());
+            let playing = get::<u32>(object, kAudioProcessPropertyIsRunningOutput, GLOBAL) == Some(1);
+            // command-line programs have no bundle
+            Some(Process { object, bundle: bundle.or_else(|| executable(pid))?, playing })
+        })
+        .collect()
+}
+
+fn executable(pid: i32) -> Option<String> {
+    let mut path = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    let len = unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
+    let path = std::str::from_utf8(path.get(..usize::try_from(len).ok()?)?).ok()?;
+    path.rsplit('/').next().filter(|n| !n.is_empty()).map(str::to_owned)
+}
+
+/// Whether a process belongs to an application. Browsers play from helpers named after them.
+fn belongs(bundle: &str, app: &str) -> bool {
+    let (bundle, app) = (bundle.to_lowercase(), app.to_lowercase());
+    bundle.strip_prefix(&app).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+}
+
+pub fn apps() -> Result<Vec<App>> {
+    let mut apps: Vec<App> = vec![];
+    for p in processes() {
+        let id = p.bundle.split(".helper").next().unwrap_or(&p.bundle).to_owned();
+        match apps.iter_mut().find(|a| a.id == id) {
+            Some(app) => app.playing |= p.playing,
+            None => apps.push(App { name: id.rsplit('.').next().unwrap_or(&id).to_owned(), id, playing: p.playing }),
+        }
+    }
+    apps.sort_by(|a, b| b.playing.cmp(&a.playing).then_with(|| a.id.cmp(&b.id)));
+    Ok(apps)
+}
+
+enum Direction {
+    Input(InputFn),
+    Output(OutputFn),
+}
+
+/// What the audio thread uses.
+struct Client {
+    direction: Direction,
+    activity: Arc<Activity>,
+    block: Box<[Frame]>,
+    /// The channels to use, counted from 0
+    stereo: [usize; 2],
+    /// Read only the last buffer: in an aggregate device, that's the tap's
+    last_only: bool,
+}
+
+/// Where a channel is: its first sample, the distance to the next one, and how many there are.
+unsafe fn channel(buffers: &[AudioBuffer], mut index: usize) -> Option<(*mut f32, usize, usize)> {
+    for b in buffers {
+        let n = b.mNumberChannels as usize;
+        if index < n {
+            let samples = b.mData.cast::<f32>();
+            return (!samples.is_null())
+                .then(|| (unsafe { samples.add(index) }, n, b.mDataByteSize as usize / size_of::<f32>() / n));
+        }
+        index -= n;
+    }
+    None
+}
+
+unsafe fn buffers<'a>(list: NonNull<AudioBufferList>) -> &'a [AudioBuffer] {
+    unsafe {
+        let first = (&raw const (*list.as_ptr()).mBuffers).cast::<AudioBuffer>();
+        std::slice::from_raw_parts(first, (*list.as_ptr()).mNumberBuffers as usize)
+    }
+}
+
+unsafe extern "C-unwind" fn callback(
+    _: AudioObjectID,
+    _: NonNull<AudioTimeStamp>,
+    input: NonNull<AudioBufferList>,
+    _: NonNull<AudioTimeStamp>,
+    output: NonNull<AudioBufferList>,
+    _: NonNull<AudioTimeStamp>,
+    client: *mut c_void,
+) -> i32 {
+    let now = now_ns();
+    let client = unsafe { &mut *client.cast::<Client>() };
+    let list = match client.direction {
+        Direction::Input(_) => unsafe { buffers(input) },
+        Direction::Output(_) => unsafe { buffers(output) },
+    };
+    let list = if client.last_only { &list[list.len().saturating_sub(1)..] } else { list };
+    let Some(left) = (unsafe { channel(list, client.stereo[0]) }) else { return 0 };
+    // mono: the same on both sides
+    let right = unsafe { channel(list, client.stereo[1]) };
+    let frames = left.2.min(MAX_BLOCK);
+    let block = &mut client.block[..frames];
+    unsafe {
+        match &mut client.direction {
+            Direction::Input(f) => {
+                let r = right.unwrap_or(left);
+                for (i, frame) in block.iter_mut().enumerate() {
+                    *frame = [*left.0.add(i * left.1), *r.0.add(i * r.1)];
+                }
+                client.activity.input(block);
+                f(block, now);
+            }
+            Direction::Output(f) => {
+                f(block, now);
+                for (i, [l, r]) in block.iter().enumerate() {
+                    match right {
+                        Some(right) => {
+                            *left.0.add(i * left.1) = *l;
+                            *right.0.add(i * right.1) = *r;
+                        }
+                        None => *left.0.add(i * left.1) = (l + r) * 0.5,
+                    }
+                }
+                client.activity.output(frames);
+            }
+        }
+    }
+    0
+}
+
+/// Removes a tap and its aggregate device.
+#[derive(Default)]
+struct Tap {
+    tap: AudioObjectID,
+    aggregate: AudioObjectID,
+}
+
+impl Drop for Tap {
+    fn drop(&mut self) {
+        unsafe {
+            if self.aggregate != 0 {
+                AudioHardwareDestroyAggregateDevice(self.aggregate);
+            }
+            if self.tap != 0 {
+                AudioHardwareDestroyProcessTap(self.tap);
+            }
+        }
+    }
+}
+
+struct Running {
+    device: AudioObjectID,
+    proc_id: AudioDeviceIOProcID,
+    client: *mut Client,
+    rate: f64,
+    /// For an application: its processes when the stream was opened, and the output it follows
+    app: Option<(String, Vec<AudioObjectID>, AudioObjectID)>,
+    _tap: Option<Tap>,
+}
+unsafe impl Send for Running {}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        unsafe {
+            // both wait for a running callback
+            AudioDeviceStop(self.device, self.proc_id);
+            AudioDeviceDestroyIOProcID(self.device, self.proc_id);
+            drop(Box::from_raw(self.client));
+        }
+    }
+}
+
+impl Backend for Running {
+    fn failure(&mut self) -> Option<String> {
+        if get::<u32>(self.device, kAudioDevicePropertyDeviceIsAlive, GLOBAL) != Some(1) {
+            return Some("the device was disconnected".into());
+        }
+        if get::<f64>(self.device, kAudioDevicePropertyNominalSampleRate, GLOBAL) != Some(self.rate) {
+            return Some("the sample rate changed".into());
+        }
+        let (app, processes, output) = self.app.as_ref()?;
+        if *processes != app_processes(app) {
+            return Some("the application started or ended a process".into());
+        }
+        (get(SYSTEM, kAudioHardwarePropertyDefaultOutputDevice, GLOBAL) != Some(*output))
+            .then(|| "the default output changed".into())
+    }
+}
+
+/// Turns off the streams the callback doesn't need. Otherwise, playing to a Bluetooth headset would also open its
+/// microphone, which makes it switch to telephone quality.
+fn use_streams(device: AudioObjectID, proc_id: AudioDeviceIOProcID, scope: u32, on: u32) {
+    let count = list::<AudioObjectID>(device, kAudioDevicePropertyStreams, scope).len();
+    let Some(proc_id) = proc_id.filter(|_| count > 0) else { return };
+    // AudioHardwareIOProcStreamUsage: a pointer, a count, and a flag for each stream
+    let mut usage = vec![0u32; 3 + count + 1];
+    let pointer = (proc_id as usize as u64).to_ne_bytes();
+    usage[0] = u32::from_ne_bytes(pointer[..4].try_into().unwrap());
+    usage[1] = u32::from_ne_bytes(pointer[4..].try_into().unwrap());
+    usage[2] = count as u32;
+    usage[3..3 + count].fill(on);
+    // only an optimisation: not all devices support it
+    set(device, kAudioDevicePropertyIOProcStreamUsage, scope, &usage[0], 12 + 4 * count);
+}
+
+fn start(
+    device: AudioObjectID,
+    make: impl FnOnce(u32) -> Direction,
+    input: bool,
+    tap: Option<Tap>,
+    app: Option<(String, Vec<AudioObjectID>, AudioObjectID)>,
+) -> Result<Stream> {
+    let scope = if input { INPUT } else { OUTPUT };
+    let streams = list::<AudioObjectID>(device, kAudioDevicePropertyStreams, scope);
+    if streams.is_empty() {
+        return Err(format!("the device has no {}", if input { "inputs" } else { "outputs" }));
+    }
+    for s in streams {
+        let f: AudioStreamBasicDescription =
+            get(s, kAudioStreamPropertyVirtualFormat, GLOBAL).ok_or("the device has no format")?;
+        if f.mFormatID != kAudioFormatLinearPCM
+            || f.mFormatFlags & kAudioFormatFlagIsFloat == 0
+            || f.mBitsPerChannel != 32
+        {
+            return Err("the device's format isn't supported".into());
+        }
+    }
+    let rate: f64 =
+        get(device, kAudioDevicePropertyNominalSampleRate, GLOBAL).ok_or("the device has no sample rate")?;
+    if !(8000.0..=384_000.0).contains(&rate) {
+        return Err(format!("a sample rate of {rate} Hz isn't supported"));
+    }
+    // affects only this program
+    let block = (BLOCK as f64 * rate / 48_000.0).round() as u32;
+    let limits: Option<AudioValueRange> = get(device, kAudioDevicePropertyBufferFrameSizeRange, GLOBAL);
+    let block = limits.map_or(block, |l| block.clamp(l.mMinimum as u32, l.mMaximum as u32));
+    set(device, kAudioDevicePropertyBufferFrameSize, GLOBAL, &block, 4);
+
+    let last_only = tap.is_some();
+    let stereo = get::<[u32; 2]>(device, kAudioDevicePropertyPreferredChannelsForStereo, scope)
+        .filter(|_| !last_only)
+        .map_or([0, 1], |s| s.map(|c| c.saturating_sub(1) as usize));
+    let activity = Arc::new(Activity::default());
+    let client = Box::into_raw(Box::new(Client {
+        direction: make(rate as u32),
+        activity: activity.clone(),
+        block: scratch(),
+        stereo,
+        last_only,
+    }));
+    let mut proc_id = None;
+    let status =
+        unsafe { AudioDeviceCreateIOProcID(device, Some(callback), client.cast(), NonNull::from(&mut proc_id)) };
+    if let Err(e) = check(status, "opening the device") {
+        drop(unsafe { Box::from_raw(client) });
+        return Err(e);
+    }
+    let running = Running { device, proc_id, client, rate, app, _tap: tap };
+    if !last_only {
+        use_streams(device, proc_id, if input { OUTPUT } else { INPUT }, 0);
+    }
+    check(unsafe { AudioDeviceStart(device, proc_id) }, "starting the device")?;
+    Ok(Stream::new(rate as u32, activity, Box::new(running)))
+}
+
+pub fn open_input(id: &str, make: impl FnOnce(u32) -> InputFn) -> Result<Stream> {
+    let device = find(id).ok_or("not connected")?;
+    start(device, |rate| Direction::Input(make(rate)), true, None, None)
+}
+
+pub fn open_output(id: &str, make: impl FnOnce(u32) -> OutputFn) -> Result<Stream> {
+    let device = find(id).ok_or("not connected")?;
+    start(device, |rate| Direction::Output(make(rate)), false, None, None)
+}
+
+fn app_processes(app: &str) -> Vec<AudioObjectID> {
+    let me = std::process::id() as i32;
+    let mut all: Vec<_> = processes()
+        .into_iter()
+        .filter(|p| belongs(&p.bundle, app) && get::<i32>(p.object, kAudioProcessPropertyPID, GLOBAL) != Some(me))
+        .map(|p| p.object)
+        .collect();
+    all.sort_unstable();
+    all
+}
+
+fn key(name: &'static CStr) -> CFRetained<CFString> {
+    CFString::from_str(name.to_str().unwrap_or_default())
+}
+
+fn dictionary(items: &[(&'static CStr, &CFType)]) -> CFRetained<CFDictionary<CFString, CFType>> {
+    let keys: Vec<_> = items.iter().map(|(k, _)| key(k)).collect();
+    let keys: Vec<&CFString> = keys.iter().map(|k| &**k).collect();
+    let values: Vec<&CFType> = items.iter().map(|(_, v)| *v).collect();
+    CFDictionary::from_slices(&keys, &values)
+}
+
+/// Records what an application plays. If `mute`, it's heard only through the mixer while the stream runs.
+pub fn open_app(app: &str, mute: bool, make: impl FnOnce(u32) -> InputFn) -> Result<Stream> {
+    let processes = app_processes(app);
+    if processes.is_empty() {
+        return Err("not running, or it hasn't used audio yet".into());
+    }
+    let output: AudioObjectID =
+        get(SYSTEM, kAudioHardwarePropertyDefaultOutputDevice, GLOBAL).ok_or("there is no default output")?;
+    let output_uid = text(output, kAudioDevicePropertyDeviceUID).ok_or("there is no default output")?;
+    let mut tap = Tap::default();
+    let tap_uid = autoreleasepool(|_| unsafe {
+        let numbers: Vec<Retained<NSNumber>> = processes.iter().map(|p| NSNumber::new_u32(*p)).collect();
+        let description = CATapDescription::initStereoMixdownOfProcesses(
+            CATapDescription::alloc(),
+            &NSArray::from_retained_slice(&numbers),
+        );
+        description.setName(&NSString::from_str("Busmix"));
+        description.setPrivate(true);
+        description.setMuteBehavior(if mute { CATapMuteBehavior::MutedWhenTapped } else { CATapMuteBehavior::Unmuted });
+        check(AudioHardwareCreateProcessTap(Some(&description), &mut tap.tap), "recording the application")?;
+        Ok::<_, String>(description.UUID().UUIDString().to_string())
+    })?;
+
+    let yes = CFBoolean::new(true);
+    let tap_uid = CFString::from_str(&tap_uid);
+    let output_uid = CFString::from_str(&output_uid);
+    let sub_tap = dictionary(&[(kAudioSubTapUIDKey, &tap_uid), (kAudioSubTapDriftCompensationKey, yes)]);
+    let sub_device = dictionary(&[(kAudioSubDeviceUIDKey, &output_uid)]);
+    let taps = CFArray::from_objects(&[&*sub_tap]);
+    let sub_devices = CFArray::from_objects(&[&*sub_device]);
+    static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = COUNT.fetch_add(1, Relaxed);
+    let uid = CFString::from_str(&format!("busmix:tap:{}:{n}", std::process::id()));
+    let name = CFString::from_str("Busmix application");
+    // the default output is only its clock
+    let description = dictionary(&[
+        (kAudioAggregateDeviceUIDKey, &uid),
+        (kAudioAggregateDeviceNameKey, &name),
+        (kAudioAggregateDeviceIsPrivateKey, yes),
+        (kAudioAggregateDeviceMainSubDeviceKey, &output_uid),
+        (kAudioAggregateDeviceSubDeviceListKey, &sub_devices),
+        (kAudioAggregateDeviceTapListKey, &taps),
+        (kAudioAggregateDeviceTapAutoStartKey, yes),
+    ]);
+    let status =
+        unsafe { AudioHardwareCreateAggregateDevice(description.as_opaque(), NonNull::from(&mut tap.aggregate)) };
+    check(status, "recording the application")?;
+    let device = tap.aggregate;
+    // the aggregate device takes a moment to get its streams
+    for _ in 0..50 {
+        if !list::<AudioObjectID>(device, kAudioDevicePropertyStreams, INPUT).is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    start(device, |rate| Direction::Input(make(rate)), true, Some(tap), Some((app.to_owned(), processes, output)))
+}
+
+fn cable_uid(cable: Cable) -> String {
+    match cable {
+        Cable::Microphone(n) => format!("busmix:b{}:mixer", n + 1),
+        Cable::Output(n) => format!("busmix:in{}:mixer", n + 1),
+    }
+}
+
+const NOT_INSTALLED: &str = "the Busmix driver isn't installed (see crates/mac-driver/install.sh)";
+
+/// Sends audio to one of our virtual microphones.
+pub fn open_virtual_microphone(n: usize, make: impl FnOnce(u32) -> OutputFn) -> Result<Stream> {
+    let device = find(&cable_uid(Cable::Microphone(n))).ok_or(NOT_INSTALLED)?;
+    start(device, |rate| Direction::Output(make(rate)), false, None, None)
+}
+
+/// Gets what applications play to one of our virtual outputs.
+pub fn open_virtual_output(n: usize, make: impl FnOnce(u32) -> InputFn) -> Result<Stream> {
+    let device = find(&cable_uid(Cable::Output(n))).ok_or(NOT_INSTALLED)?;
+    start(device, |rate| Direction::Input(make(rate)), true, None, None)
+}
+
+/// Gives the calling thread the priority for work due every `period_ns`.
+pub fn audio_thread(period_ns: u64) {
+    unsafe extern "C" {
+        fn mach_timebase_info(info: *mut [u32; 2]) -> i32;
+        fn mach_thread_self() -> u32;
+        fn thread_policy_set(thread: u32, flavor: u32, policy: *const u32, count: u32) -> i32;
+    }
+    const TIME_CONSTRAINT: u32 = 2;
+    let mut base = [1u32; 2];
+    unsafe { mach_timebase_info(&mut base) };
+    let ticks = |ns: u64| (ns * base[1] as u64 / base[0] as u64) as u32;
+    // period, computation, constraint, preemptible
+    let policy = [ticks(period_ns), ticks(period_ns / 10), ticks(period_ns / 2), 1];
+    unsafe { thread_policy_set(mach_thread_self(), TIME_CONSTRAINT, policy.as_ptr(), 4) };
+}
+
+pub fn sleep(time: std::time::Duration) {
+    std::thread::sleep(time);
+}

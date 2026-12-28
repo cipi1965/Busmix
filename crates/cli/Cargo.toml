@@ -1,0 +1,10 @@
+[package]
+name = "busmix"
+description = "Runs the mixer from a configuration file"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+busmix-io = { path = "../io" }
+ctrlc = "3"

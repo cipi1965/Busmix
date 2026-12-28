@@ -1,0 +1,14 @@
+#!/bin/sh
+# Cross-builds for 64-bit Windows on macOS, with the Windows SDK that cargo-xwin cached.
+#   ./build-windows.sh [cargo command and arguments, instead of: build --release]
+set -eu
+cd "$(dirname "$0")"
+sdk="${XWIN_DIR:-$HOME/Library/Caches/cargo-xwin/xwin}"
+[ -d "$sdk/crt/lib/x86_64" ] || { echo "No Windows SDK in $sdk (set XWIN_DIR)" >&2; exit 1; }
+export LIB="$sdk/crt/lib/x86_64;$sdk/sdk/lib/um/x86_64;$sdk/sdk/lib/ucrt/x86_64"
+export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link
+export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS="-C target-feature=+crt-static -C link-arg=/IGNORE:4099"
+[ $# -gt 0 ] || set -- build --release
+command=$1
+shift
+cargo "$command" --target x86_64-pc-windows-msvc --target-dir target/win "$@"

@@ -14,6 +14,7 @@ pub struct Strip {
     routes: AtomicU8,
 }
 
+#[derive(Default)]
 pub struct Bus {
     pub level: Level,
 }
@@ -27,29 +28,13 @@ pub struct Level {
 
 impl Default for Level {
     fn default() -> Self {
-        Self {
-            gain: AtomicU32::new(1f32.to_bits()),
-            mute: AtomicBool::new(false),
-            peaks: Default::default(),
-        }
+        Self { gain: AtomicU32::new(1f32.to_bits()), mute: AtomicBool::new(false), peaks: Default::default() }
     }
 }
 
 impl Default for Strip {
     fn default() -> Self {
-        Self {
-            level: Level::default(),
-            solo: AtomicBool::new(false),
-            routes: AtomicU8::new(0),
-        }
-    }
-}
-
-impl Default for Bus {
-    fn default() -> Self {
-        Self {
-            level: Level::default(),
-        }
+        Self { level: Level::default(), solo: AtomicBool::new(false), routes: AtomicU8::new(0) }
     }
 }
 
@@ -60,22 +45,14 @@ impl Level {
     pub const MIN_DB: f32 = -60.0;
 
     pub fn set_db(&self, db: f32) {
-        let gain = if db.is_nan() || db <= Self::MIN_DB {
-            0.0
-        } else {
-            10f32.powf(db.min(Self::MAX_DB) / 20.0)
-        };
+        let gain = if db.is_nan() || db <= Self::MIN_DB { 0.0 } else { 10f32.powf(db.min(Self::MAX_DB) / 20.0) };
         self.gain.store(gain.to_bits(), Relaxed);
     }
     pub fn db(&self) -> f32 {
         (20.0 * f32::from_bits(self.gain.load(Relaxed)).log10()).max(Self::MIN_DB)
     }
     pub(crate) fn target(&self) -> f32 {
-        if self.mute.load(Relaxed) {
-            0.0
-        } else {
-            f32::from_bits(self.gain.load(Relaxed))
-        }
+        if self.mute.load(Relaxed) { 0.0 } else { f32::from_bits(self.gain.load(Relaxed)) }
     }
     /// The highest left and right peaks since the last call (1.0 is full scale).
     pub fn take_peaks(&self) -> [f32; 2] {
