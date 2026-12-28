@@ -1,6 +1,6 @@
 //! Sessions with devices that come and go. Everything played is silent.
 
-use busmix_io::{Bus, Config, From, Input, Session, SlotStatus, Source, new_id};
+use busmix_io::{Bus, Config, From, Input, Session, SlotStatus, Sound, Source, new_id};
 use std::time::{Duration, Instant};
 
 fn until(session: &Session, what: &str, ready: impl Fn(&Session) -> bool) {
@@ -110,6 +110,38 @@ fn everything_can_change_while_it_runs() {
 }
 
 #[test]
+fn rate_and_buffer_change_while_it_runs() {
+    let session = Session::start(&setup(&[TONE, TONE], &["gain = -6.0206", "to = [\"b0\"]"]), None).unwrap();
+    session.remove_input(1);
+    until(&session, "the tone arrives", |s| near(peak(s, 0), LEVEL / 2.0));
+    for (rate, buffer) in [(96_000, 480), (44_100, 128), (44_100, 1024), (48_000, 256)] {
+        let sound = Sound { rate, buffer };
+        session.set_sound(sound).unwrap();
+        until(&session, "the source runs at the new rate", |s| s.status().sources[0].rate == rate);
+        // faders and routes are as before
+        until(&session, "the tone returns", |s| near(peak(s, 0), LEVEL / 2.0));
+        assert_eq!(session.config().sound, sound);
+        // added later
+        let second = session.add_source(0, &Source::new(From::Tone(1000.0))).unwrap();
+        until(&session, "so do new ones", |s| near(peak(s, 0), LEVEL));
+        assert_eq!(session.status().sources[second].rate, rate);
+        session.remove_source(second);
+        until(&session, "one is left", |s| near(peak(s, 0), LEVEL / 2.0));
+    }
+    for bad in [Sound { rate: 22_050, buffer: 480 }, Sound { rate: 48_000, buffer: 0 }] {
+        assert!(session.set_sound(bad).is_err());
+    }
+    // as fast as anyone can click
+    for n in 0..30 {
+        let sound = Sound { rate: Sound::RATES[n % 3], buffer: Sound::BUFFERS[n % 4] };
+        session.set_sound(sound).unwrap();
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    until(&session, "the last one counts", |s| s.status().sources[0].rate == Sound::RATES[29 % 3]);
+    until(&session, "and it still runs", |s| near(peak(s, 0), LEVEL / 2.0));
+}
+
+#[test]
 fn there_is_room_for_many() {
     let session = Session::start(&Config::default(), None).unwrap();
     let bus = |n: usize| Bus {
@@ -142,6 +174,7 @@ fn there_is_room_for_many() {
 fn a_saved_setup_comes_back_the_same() {
     let sources = format!("{TONE}, {{ from = {{ app = \"no-such-app\" }}, gain = -8.7, direct = true }}");
     let mut config = setup(&["", &sources], &["mute = true\nto = [\"b2\"]", "device = \"nothing\"", ""]);
+    config.sound = Sound { rate: 96_000, buffer: 256 };
     let input = &mut config.inputs[1];
     (input.gate.on, input.gate.threshold) = (true, -52.3);
     (input.equalizer.cutting, input.equalizer.cut, input.equalizer.high_gain) = (true, 120.0, -2.5);
@@ -239,6 +272,39 @@ mod unplugging {
         let after = session.status();
         for (b, a) in before.sources.iter().chain(&before.buses).zip(after.sources.iter().chain(&after.buses)) {
             assert_eq!(b.glitches, a.glitches, "{a:?}");
+        }
+    }
+
+    /// How each size does with the real default output, and one that follows it.
+    #[test]
+    #[ignore = "opens the Mac's default output (silently), for half a minute"]
+    fn every_buffer_and_rate_runs() {
+        let _one = Fake::plug_in("busmix-test-3");
+        let device = |d| format!("device = \"{d}\"\nmute = true");
+        let config = setup(&[TONE], &[&device("default"), &device("busmix-test-3")]);
+        let session = Session::start(&config, None).unwrap();
+        for rate in Sound::RATES {
+            for buffer in Sound::BUFFERS {
+                let sound = Sound { rate, buffer };
+                session.set_sound(sound).unwrap();
+                let started = Instant::now();
+                let right = |s: &SlotStatus| running(s) && s.block == sound.frames_at(s.rate);
+                until(&session, "both run with it", |s| s.status().buses[..2].iter().all(right));
+                let took = started.elapsed().as_millis();
+                std::thread::sleep(Duration::from_millis(500));
+                let before = session.status();
+                std::thread::sleep(Duration::from_millis(1500));
+                let after = session.status();
+                let glitches =
+                    |s: &busmix_io::Status| s.sources[0].glitches + s.buses[0].glitches + s.buses[1].glitches;
+                println!(
+                    "{rate} Hz, {buffer}: {} frames at {} Hz, ready in {took} ms, second output {:.1} ms later, {} glitches",
+                    after.buses[0].block,
+                    after.buses[0].rate,
+                    after.buses[1].delay_ms,
+                    glitches(&after) - glitches(&before)
+                );
+            }
         }
     }
 }

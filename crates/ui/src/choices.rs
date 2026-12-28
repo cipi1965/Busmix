@@ -1,7 +1,7 @@
 //! What the lists offer.
 
 use crate::mixer::Fader;
-use busmix_io::{App, BusPlace, Device, From, Goes, Layout, SourcePlace};
+use busmix_io::{App, BusPlace, Device, From, Goes, Layout, SlotStatus, Sound, SourcePlace, Status};
 
 /// What a click does.
 #[derive(Clone, Debug, PartialEq)]
@@ -16,13 +16,26 @@ pub enum Act {
     Direct(usize, bool),
     Duplicate,
     Remove,
+    Sound(Sound),
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Row {
     Title(&'static str),
     Line,
-    Item { text: String, detail: String, chosen: bool, act: Act },
+    Note(String),
+    Problem(String),
+    /// An item that can't be chosen now, and why
+    Off {
+        text: String,
+        detail: String,
+    },
+    Item {
+        text: String,
+        detail: String,
+        chosen: bool,
+        act: Act,
+    },
 }
 
 fn item(text: impl Into<String>, detail: impl Into<String>, chosen: bool, act: Act) -> Row {
@@ -113,6 +126,68 @@ pub fn outputs(bus: Option<&BusPlace>, devices: &[Device], label: impl FnOnce() 
     if let (Some(now), false) = (now, found) {
         rows.push(item(label(), "Not there now", true, Act::Device(index, now.into())));
     }
+    rows
+}
+
+fn kilohertz(rate: u32) -> String {
+    format!("{} kHz", rate as f32 / 1000.0)
+}
+
+/// The size of a block of the main output, in samples of the mixer's rate. Without an output, that's the wanted one.
+fn block(sound: Sound, slot: Option<&SlotStatus>) -> u32 {
+    let real = slot.filter(|s| s.block > 0 && s.rate > 0);
+    real.map_or(sound.buffer, |s| (s.block as f64 * sound.rate as f64 / s.rate as f64).round() as u32)
+}
+
+/// What's in use now, in a few words.
+pub fn sound_in_use(sound: Sound, status: &Status) -> String {
+    let main = status.master.map(|m| &status.buses[m]);
+    format!("{}, {} samples", kilohertz(sound.rate), block(sound, main))
+}
+
+/// The buffer sizes and sample rates. `main` is the main output's name.
+pub fn sound(sound: Sound, status: &Status, main: &str) -> Vec<Row> {
+    let mut rows = vec![Row::Title("Buffer")];
+    let slot = status.master.map(|m| &status.buses[m]);
+    let usual = Sound::default();
+    let mut limited = false;
+    for buffer in Sound::BUFFERS {
+        let new = Sound { buffer, ..sound };
+        let text = format!("{buffer} samples");
+        // a device may allow only some sizes, or steps between them: a fifth more or less is near enough
+        let allowed = slot.filter(|s| s.blocks[1] > 0).is_none_or(|s| {
+            let wanted = new.frames_at(s.rate);
+            wanted.abs_diff(wanted.clamp(s.blocks[0], s.blocks[1])) * 5 <= wanted
+        });
+        if !allowed {
+            limited = true;
+            rows.push(Row::Off { text, detail: format!("Not with {main}") });
+            continue;
+        }
+        let ms = buffer as f32 / sound.rate as f32 * 1000.0;
+        let ms = if ms < 9.95 { format!("{ms:.1} ms") } else { format!("{ms:.0} ms") };
+        let detail = if buffer == usual.buffer { format!("Usual, {ms}") } else { ms };
+        rows.push(item(text, detail, buffer == sound.buffer, Act::Sound(new)));
+    }
+    rows.push(Row::Note(if limited {
+        format!("{main} can't use the other sizes. It takes the nearest one it can.")
+    } else {
+        "Smaller means less delay, but sound may crackle if the computer is busy.".into()
+    }));
+    rows.push(Row::Line);
+    rows.push(Row::Title("Sample rate"));
+    for rate in Sound::RATES {
+        let detail = match rate {
+            r if r == usual.rate => "Usual",
+            r if r > usual.rate => "Uses more CPU",
+            _ => "",
+        };
+        rows.push(item(kilohertz(rate), detail, rate == sound.rate, Act::Sound(Sound { rate, ..sound })));
+    }
+    rows.push(match &status.cables {
+        Some(problem) if sound.rate != usual.rate => Row::Problem(problem.clone()),
+        _ => Row::Note("Changing it stops all sound for a moment.".into()),
+    });
     rows
 }
 
@@ -227,5 +302,45 @@ mod tests {
         let new = outputs(None, &devices, String::new);
         assert!(chosen(&new).is_empty());
         assert_eq!(find(&new, "Speakers")[0].2, Act::Device(None, "Speakers".into()));
+    }
+
+    #[test]
+    fn sound_settings_say_what_the_main_output_can_do() {
+        let mut status = Status { buses: vec![SlotStatus::default(); 2], ..Default::default() };
+        let usual = Sound::default();
+        assert_eq!(sound_in_use(usual, &status), "48 kHz, 480 samples");
+        let chosen = |rows: &[Row]| -> Vec<String> {
+            let on = |r: &Row| matches!(r, Row::Item { chosen: true, .. });
+            rows.iter()
+                .filter(|r| on(r))
+                .map(|r| if let Row::Item { text, .. } = r { text.clone() } else { "".into() })
+                .collect()
+        };
+        let rows = sound(usual, &status, "Speakers");
+        assert_eq!(chosen(&rows), ["480 samples", "48 kHz"]);
+        assert!(rows.contains(&item("128 samples", "2.7 ms", false, Act::Sound(Sound { buffer: 128, ..usual }))));
+        assert!(rows.contains(&item("480 samples", "Usual, 10 ms", true, Act::Sound(usual))));
+        let off = |rows: &[Row]| rows.iter().filter(|r| matches!(r, Row::Off { .. })).count();
+        assert_eq!(off(&rows), 0);
+
+        // one size only, as often on Windows
+        status.master = Some(1);
+        (status.buses[1].rate, status.buses[1].block, status.buses[1].blocks) = (48_000, 480, [480, 480]);
+        let rows = sound(usual, &status, "Speakers");
+        assert_eq!((off(&rows), chosen(&rows)), (3, vec!["480 samples".into(), "48 kHz".into()]));
+        assert!(rows.contains(&Row::Off { text: "128 samples".into(), detail: "Not with Speakers".into() }));
+        // the usual size is a little longer at 44.1 kHz, which mustn't take it away
+        let slow = Sound { rate: 44_100, buffer: 480 };
+        assert_eq!(off(&sound(slow, &status, "Speakers")), 3);
+        assert_eq!(sound_in_use(slow, &status), "44.1 kHz, 441 samples");
+        // steps of 48 from 144 on
+        (status.buses[1].block, status.buses[1].blocks) = (144, [144, 480]);
+        let small = Sound { buffer: 128, ..usual };
+        assert_eq!(off(&sound(small, &status, "Speakers")), 1);
+        assert_eq!(sound_in_use(small, &status), "48 kHz, 144 samples");
+
+        status.cables = Some("old driver".into());
+        assert!(!sound(usual, &status, "x").contains(&Row::Problem("old driver".into())));
+        assert!(sound(slow, &status, "x").contains(&Row::Problem("old driver".into())));
     }
 }

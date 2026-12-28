@@ -17,7 +17,7 @@ A virtual audio mixer for macOS and Windows. Inputs and buses are added, renamed
 | `crates/io` | Devices, applications and virtual devices on both systems; `Session` opens them and reopens what fails. |
 | `crates/mac-driver` | The virtual devices on macOS, an AudioServerPlugIn. Windows uses usbip-win2 instead. |
 | `crates/cli` | `busmix`, which runs a mixer from a file. See `examples/`. |
-| `crates/ui` | `busmix-ui`, the window, with GPUI. The design is `Busmix.figcraft`, pages "Version 2 - dynamic", "Mac app" and "Effects". `app` has what makes it a Mac app. |
+| `crates/ui` | `busmix-ui`, the window, with GPUI. The design is `Busmix.figcraft`, pages "Version 2 - dynamic", "Mac app", "Effects" and "Sound settings". `app` has what makes it a Mac app. |
 
 The first physical bus with a connected device is the clock: its audio callback runs the engine. Every other device is joined by a `link`,
 which resamples very slightly faster or slower to keep a constant delay. Nothing on an audio thread locks, allocates or
@@ -32,6 +32,10 @@ waits.
 
 The window keeps its setup in `~/Library/Application Support/Busmix` or `%APPDATA%\Busmix`. Only one mixer can run at a
 time. `busmix run` also reads files from before buses had names.
+
+The button at the bottom of the window sets the buffer and the sample rate (`[sound]` in the file: `rate = 48000`,
+`buffer = 480`). The buffer is in samples of that rate; a device that can't have it takes the nearest size it can. The
+virtual devices change their rate too, and real devices keep theirs and are converted.
 
 Applications know a virtual device by the ID in the setup, so it can get another name while they use it.
 

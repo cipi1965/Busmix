@@ -79,8 +79,8 @@ static INTERFACE: Interface = Interface {
     destroy_device,
     add_device_client: client,
     remove_device_client: client,
-    perform_configuration_change: configuration_change,
-    abort_configuration_change: configuration_change,
+    perform_configuration_change: change_rate,
+    abort_configuration_change: keep_rate,
     has_property,
     is_property_settable,
     get_property_data_size,
@@ -163,8 +163,11 @@ fn status(ok: bool) -> i32 {
 extern "C" fn client(_: Driver, device: u32, _: *const c_void) -> i32 {
     status(objects::is_device(device))
 }
-extern "C" fn configuration_change(_: Driver, device: u32, _: u64, _: *mut c_void) -> i32 {
-    // the driver never asks for one
+/// The only change there is: `action` is the new sample rate.
+extern "C" fn change_rate(_: Driver, device: u32, action: u64, _: *mut c_void) -> i32 {
+    status(objects::set_rate(device, action))
+}
+extern "C" fn keep_rate(_: Driver, device: u32, _: u64, _: *mut c_void) -> i32 {
     status(objects::is_device(device))
 }
 
@@ -272,7 +275,7 @@ unsafe extern "C" fn get_property_data(
     0
 }
 
-/// Besides the list of cables: there is one rate and one format, so setting succeeds only for what is already set.
+/// Besides the list of cables, which sets the rate too: a device has one rate and one format, so setting succeeds only for what is already set.
 unsafe extern "C" fn set_property_data(
     _: Driver,
     object: u32,
@@ -294,8 +297,8 @@ unsafe extern "C" fn set_property_data(
         }
         let text = unsafe { data.cast::<*const CFString>().read_unaligned().as_ref() };
         return match text.and_then(|t| objects::parse(&t.to_string())) {
-            Some(cables) => {
-                host::set(cables);
+            Some(setup) => {
+                host::set(setup);
                 0
             }
             None => ILLEGAL,
@@ -329,17 +332,16 @@ unsafe extern "C" fn get_zero_time_stamp(
     host: *mut u64,
     seed: *mut u64,
 ) -> i32 {
-    if !objects::is_device(device) {
+    let Some((s, h, n)) = objects::zero_time_stamp(device) else {
         return kAudioHardwareBadObjectError;
-    }
+    };
     if sample.is_null() || host.is_null() || seed.is_null() {
         return ILLEGAL;
     }
-    let (s, h) = objects::zero_time_stamp();
     unsafe {
         *sample = s;
         *host = h;
-        *seed = 1;
+        *seed = n;
     }
     0
 }

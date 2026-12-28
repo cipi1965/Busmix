@@ -1,9 +1,9 @@
 //! Runs a mixer: opens what the configuration names, and reopens whatever fails or comes back.
 
-use crate::config::{Bus, Config, From, Input, Source, check_name, new_id};
+use crate::config::{Bus, Config, From, Input, Sound, Source, check_name, new_id};
 use crate::files::{self, Only};
 use crate::stream::{InputFn, Stream};
-use crate::{Cable, Compressor, Device, Equalizer, Gate, RATE, Result, clock, platform};
+use crate::{Cable, Compressor, Device, Equalizer, Gate, Result, clock, platform};
 use busmix_engine::{BUSES, Controls, Engine, INPUTS, LinkStats, Master, Patch, SOURCES, engine, link};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -49,6 +49,7 @@ pub struct BusPlace {
 /// What there is, in the order it's shown. Levels and routes are in [`Controls`].
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Layout {
+    pub sound: Sound,
     pub inputs: Vec<InputPlace>,
     pub buses: Vec<BusPlace>,
     /// Goes up with each change
@@ -130,6 +131,9 @@ pub struct SlotStatus {
     /// Why it isn't running
     pub problem: Option<String>,
     pub rate: u32,
+    /// Frames in each block, and the fewest and most the device can have. 0 if it isn't the device's to say.
+    pub block: u32,
+    pub blocks: [u32; 2],
     pub frames: u64,
     /// Only digital silence came in so far
     pub silent: bool,
@@ -149,6 +153,8 @@ pub struct Status {
     pub buses: Vec<SlotStatus>,
     /// The bus whose device is the clock. Without one, the computer's own clock is used.
     pub master: Option<usize>,
+    /// Why the virtual devices aren't as they should be
+    pub cables: Option<String>,
 }
 
 struct Shared {
@@ -180,14 +186,15 @@ impl Session {
     pub fn start(config: &Config, only: Option<Only>) -> Result<Self> {
         config.check()?;
         let controls = Arc::new(Controls::default());
-        let (engine, patch) = engine(RATE, controls.clone());
+        let (engine, patch) = engine(config.sound.rate, controls.clone());
         let shared = Arc::new(Shared {
-            layout: Default::default(),
+            layout: Mutex::new(Layout { sound: config.sound, ..Default::default() }),
             changed: Condvar::new(),
             status: Mutex::new(Status {
                 sources: vec![SlotStatus::default(); SOURCES],
                 buses: vec![SlotStatus::default(); BUSES],
                 master: None,
+                cables: None,
             }),
             stop: AtomicBool::new(false),
             engine: Mutex::new(engine),
@@ -202,13 +209,10 @@ impl Session {
             session.send(from, &bus.to);
         }
         config.inputs.iter().try_for_each(|i| session.add_input(i).map(drop))?;
-        let run = shared.clone();
+        let (run, sound) = (shared, config.sound);
         let supervisor = std::thread::Builder::new().name("supervisor".into());
-        let supervisor = supervisor.spawn(move || Supervisor::new(run, patch, only).run());
+        let supervisor = supervisor.spawn(move || Supervisor::new(run, patch, sound, only).run());
         session.threads.push(supervisor.map_err(|e| e.to_string())?);
-        let timer = shared.clone();
-        let timer = std::thread::Builder::new().name("timer".into()).spawn(move || run_timer(&timer));
-        session.threads.push(timer.map_err(|e| e.to_string())?);
         Ok(session)
     }
 
@@ -229,6 +233,15 @@ impl Session {
         layout.version += 1;
         self.shared.changed.notify_all();
         result
+    }
+
+    /// Changes the sample rate or the buffer. The sound stops for a moment.
+    pub fn set_sound(&self, sound: Sound) -> Result<()> {
+        sound.check()?;
+        if sound != self.layout().sound {
+            self.edit(|l| l.sound = sound);
+        }
+        Ok(())
     }
 
     /// Adds an input with its sources at the end. Buses that aren't there are left out.
@@ -402,7 +415,11 @@ impl Session {
                 to: to(&|t| bus.routed(t)),
             }
         };
-        Config { inputs: layout.inputs.iter().map(input).collect(), buses: layout.buses.iter().map(bus).collect() }
+        Config {
+            sound: layout.sound,
+            inputs: layout.inputs.iter().map(input).collect(),
+            buses: layout.buses.iter().map(bus).collect(),
+        }
     }
 }
 
@@ -417,16 +434,34 @@ impl Drop for Session {
 }
 
 /// Keeps the mixer going while no output is connected, so that virtual microphones still work.
-fn run_timer(shared: &Shared) {
-    const FRAMES: usize = RATE as usize / 100;
-    let mut out = [[0.0; 2]; FRAMES];
-    clock::every_block(FRAMES, &shared.stop, |now| {
-        if shared.clock.load(Acquire) == 0
-            && let Ok(mut engine) = shared.engine.try_lock()
-        {
-            engine.render(None, &mut out, now);
+struct Timer(Arc<AtomicBool>, Option<JoinHandle<()>>);
+
+impl Timer {
+    fn start(shared: Arc<Shared>, rate: u32) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        let run = move || {
+            let frames = rate as usize / 100;
+            let mut out = vec![[0.0; 2]; frames];
+            clock::every_block(frames, rate, &stopped, |now| {
+                if shared.clock.load(Acquire) == 0
+                    && let Ok(mut engine) = shared.engine.try_lock()
+                {
+                    engine.render(None, &mut out, now);
+                }
+            });
+        };
+        // without it only the case it's for doesn't work
+        Self(stop, std::thread::Builder::new().name("timer".into()).spawn(run).ok())
+    }
+}
+impl Drop for Timer {
+    fn drop(&mut self) {
+        self.0.store(true, SeqCst);
+        if let Some(thread) = self.1.take() {
+            let _ = thread.join();
         }
-    });
+    }
 }
 
 #[derive(Default)]
@@ -454,6 +489,9 @@ impl Slot {
 struct Supervisor {
     shared: Arc<Shared>,
     patch: Patch,
+    timer: Option<Timer>,
+    /// What everything open was opened with
+    sound: Sound,
     /// Sources, then buses
     slots: Vec<Slot>,
     master: Option<usize>,
@@ -538,10 +576,12 @@ fn label(want: &Want, devices: &[Device]) -> String {
 }
 
 impl Supervisor {
-    fn new(shared: Arc<Shared>, patch: Patch, only: Option<Only>) -> Self {
+    fn new(shared: Arc<Shared>, patch: Patch, sound: Sound, only: Option<Only>) -> Self {
         Self {
+            timer: Some(Timer::start(shared.clone(), sound.rate)),
             shared,
             patch,
+            sound,
             slots: (0..SOURCES + BUSES).map(|_| Slot::default()).collect(),
             master: None,
             only,
@@ -568,13 +608,32 @@ impl Supervisor {
         if self.only.is_none() {
             return;
         }
-        let result = platform::set_cables(&layout.cables());
+        let result = platform::set_cables(&layout.cables(), self.sound.rate);
         self.cables = (result != Ok(true)).then(|| Instant::now() + CHECK);
         self.cable_problem = result.err();
     }
 
+    /// Ends everything that runs with the old settings. What follows opens it again.
+    fn set_sound(&mut self, sound: Sound) {
+        for i in 0..self.slots.len() {
+            self.close(i);
+            self.slots[i].retry = None;
+        }
+        if sound.rate != self.sound.rate {
+            // no audio thread is left that uses the engine
+            self.timer = None;
+            let (engine, patch) = engine(sound.rate, self.shared.controls.clone());
+            (*lock(&self.shared.engine), self.patch) = (engine, patch);
+            self.timer = Some(Timer::start(self.shared.clone(), sound.rate));
+        }
+        self.sound = sound;
+    }
+
     fn step(&mut self) {
         let layout = lock(&self.shared.layout).clone();
+        if layout.sound != self.sound {
+            self.set_sound(layout.sound);
+        }
         let wants = layout.wants();
         let mut devices = platform::devices().unwrap_or_default();
         let before = self.defaults.clone();
@@ -663,12 +722,13 @@ impl Supervisor {
     }
 
     fn open(&mut self, i: usize, want: &Want, devices: &[Device]) -> Result<()> {
+        let sound = self.sound;
         let busy = |e| format!("the mixer isn't running: {e:?}");
         match want {
             Want::Source(input, origin) => {
                 let mut receiver = None;
                 let make = |rate: u32| -> InputFn {
-                    let (mut sender, r) = link(rate, RATE);
+                    let (mut sender, r) = link(rate, sound.rate);
                     receiver = Some(r);
                     Box::new(move |frames, now| sender.push(frames.iter().copied(), now))
                 };
@@ -677,13 +737,13 @@ impl Supervisor {
                     Origin::Other(From::Device(d), _) => {
                         let d = resolve(devices, d, true)?;
                         device = Some(d.id.clone());
-                        (d.name.clone(), platform::open_input(&d.id, make)?)
+                        (d.name.clone(), platform::open_input(&d.id, sound, make)?)
                     }
                     Origin::Other(From::App(app), direct) => {
-                        (label(want, devices), platform::open_app(app, !direct, make)?)
+                        (label(want, devices), platform::open_app(app, !direct, sound, make)?)
                     }
-                    Origin::Other(From::Tone(hz), _) => (label(want, devices), clock::tone(*hz, make)),
-                    Origin::Apps(id) => (label(want, devices), platform::open_virtual_output(id, make)?),
+                    Origin::Other(From::Tone(hz), _) => (label(want, devices), clock::tone(*hz, sound.rate, make)),
+                    Origin::Apps(id) => (label(want, devices), platform::open_virtual_output(id, sound, make)?),
                     Origin::Other(From::Output, _) => return Err("it has no virtual device".into()),
                 };
                 let receiver = receiver.ok_or("the device didn't start")?;
@@ -698,8 +758,8 @@ impl Supervisor {
                 let stream = if self.master.is_none() {
                     self.generation += 1;
                     let (shared, generation) = (self.shared.clone(), self.generation);
-                    let stream = platform::open_output(&device.id, move |rate| {
-                        let mut master = Master::new(RATE, rate);
+                    let stream = platform::open_output(&device.id, sound, move |rate| {
+                        let mut master = Master::new(sound.rate, rate);
                         Box::new(move |out, now| {
                             // the timer stops when the device really runs
                             shared.clock.store(generation, Release);
@@ -714,13 +774,13 @@ impl Supervisor {
                     self.master = Some(i);
                     stream
                 } else {
-                    self.open_follower(i, |make| platform::open_output(&device.id, make))?
+                    self.open_follower(i, |make| platform::open_output(&device.id, sound, make))?
                 };
                 let slot = &mut self.slots[i];
                 (slot.name, slot.device, slot.stream) = (device.name.clone(), Some(device.id.clone()), Some(stream));
             }
             Want::Microphone(id) => {
-                let stream = self.open_follower(i, |make| platform::open_virtual_microphone(id, make))?;
+                let stream = self.open_follower(i, |make| platform::open_virtual_microphone(id, sound, make))?;
                 let slot = &mut self.slots[i];
                 slot.stream = Some(stream);
             }
@@ -735,8 +795,9 @@ impl Supervisor {
         open: impl FnOnce(Box<dyn FnOnce(u32) -> crate::OutputFn + '_>) -> Result<Stream>,
     ) -> Result<Stream> {
         let mut sender = None;
+        let engine_rate = self.sound.rate;
         let stream = open(Box::new(|rate| {
-            let (s, mut receiver) = link(RATE, rate);
+            let (s, mut receiver) = link(engine_rate, rate);
             sender = Some(s);
             Box::new(move |out, now| receiver.pull(out, now))
         }))?;
@@ -752,12 +813,14 @@ impl Supervisor {
             let slot = &self.slots[i];
             let (stream, link) = (slot.stream.as_ref(), slot.link.as_ref());
             let rate = stream.map_or(0, |s| s.rate);
-            let link_rate = if i < SOURCES { rate } else { RATE };
+            let link_rate = if i < SOURCES { rate } else { self.sound.rate };
             SlotStatus {
                 unused: slot.want.is_none(),
                 name: slot.name.clone(),
                 problem: slot.problem.clone(),
                 rate,
+                block: stream.map_or(0, |s| s.block),
+                blocks: stream.map_or([0; 2], |s| s.blocks),
                 frames: stream.map_or(0, |s| s.activity.frames.load(Relaxed)),
                 silent: i < SOURCES && stream.is_some_and(|s| !s.activity.heard.load(Relaxed)),
                 glitches: slot.glitches + slot.glitches_now(),
@@ -770,6 +833,7 @@ impl Supervisor {
             sources: (0..SOURCES).map(one).collect(),
             buses: (SOURCES..SOURCES + BUSES).map(one).collect(),
             master: self.master.map(|m| m - SOURCES),
+            cables: self.cable_problem.clone(),
         };
     }
 }
@@ -784,7 +848,7 @@ mod tests {
             name: format!("{id} name"),
             inputs: 0,
             outputs: 2,
-            rate: RATE,
+            rate: 48_000,
             default_input: false,
             default_output: default,
             own,

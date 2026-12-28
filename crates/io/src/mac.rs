@@ -1,7 +1,7 @@
 //! Core Audio devices, and applications through process taps (macOS 14.2 and later).
 
 use crate::stream::{Activity, Backend, InputFn, OutputFn, Stream, scratch};
-use crate::{App, Cable, Device, Result};
+use crate::{App, Cable, Device, Result, Sound};
 use busmix_engine::{Frame, MAX_BLOCK, now_ns};
 use objc2::AnyThread;
 use objc2::rc::{Retained, autoreleasepool};
@@ -19,8 +19,6 @@ const SYSTEM: AudioObjectID = kAudioObjectSystemObject as u32;
 const GLOBAL: u32 = kAudioObjectPropertyScopeGlobal;
 const INPUT: u32 = kAudioObjectPropertyScopeInput;
 const OUTPUT: u32 = kAudioObjectPropertyScopeOutput;
-/// 10 ms at 48 kHz
-const BLOCK: u32 = 480;
 
 fn check(status: i32, what: &str) -> Result<()> {
     if status == 0 {
@@ -359,6 +357,7 @@ fn use_streams(device: AudioObjectID, proc_id: AudioDeviceIOProcID, scope: u32, 
 
 fn start(
     device: AudioObjectID,
+    sound: Sound,
     make: impl FnOnce(u32) -> Direction,
     input: bool,
     tap: Option<Tap>,
@@ -385,10 +384,12 @@ fn start(
         return Err(format!("a sample rate of {rate} Hz isn't supported"));
     }
     // affects only this program
-    let block = (BLOCK as f64 * rate / 48_000.0).round() as u32;
     let limits: Option<AudioValueRange> = get(device, kAudioDevicePropertyBufferFrameSizeRange, GLOBAL);
-    let block = limits.map_or(block, |l| block.clamp(l.mMinimum as u32, l.mMaximum as u32));
+    let most = limits.map_or(MAX_BLOCK as u32, |l| (l.mMaximum as u32).min(MAX_BLOCK as u32));
+    let least = limits.map_or(1, |l| l.mMinimum as u32).min(most);
+    let block = sound.frames_at(rate as u32).clamp(least, most);
     set(device, kAudioDevicePropertyBufferFrameSize, GLOBAL, &block, 4);
+    let block = get(device, kAudioDevicePropertyBufferFrameSize, GLOBAL).unwrap_or(block);
 
     let last_only = tap.is_some();
     let stereo = get::<[u32; 2]>(device, kAudioDevicePropertyPreferredChannelsForStereo, scope)
@@ -414,17 +415,17 @@ fn start(
         use_streams(device, proc_id, if input { OUTPUT } else { INPUT }, 0);
     }
     check(unsafe { AudioDeviceStart(device, proc_id) }, "starting the device")?;
-    Ok(Stream::new(rate as u32, activity, Box::new(running)))
+    Ok(Stream::new(rate as u32, activity, Box::new(running)).blocks(block, least, most))
 }
 
-pub fn open_input(id: &str, make: impl FnOnce(u32) -> InputFn) -> Result<Stream> {
+pub fn open_input(id: &str, sound: Sound, make: impl FnOnce(u32) -> InputFn) -> Result<Stream> {
     let device = find(id).ok_or("not connected")?;
-    start(device, |rate| Direction::Input(make(rate)), true, None, None)
+    start(device, sound, |rate| Direction::Input(make(rate)), true, None, None)
 }
 
-pub fn open_output(id: &str, make: impl FnOnce(u32) -> OutputFn) -> Result<Stream> {
+pub fn open_output(id: &str, sound: Sound, make: impl FnOnce(u32) -> OutputFn) -> Result<Stream> {
     let device = find(id).ok_or("not connected")?;
-    start(device, |rate| Direction::Output(make(rate)), false, None, None)
+    start(device, sound, |rate| Direction::Output(make(rate)), false, None, None)
 }
 
 fn app_processes(app: &str) -> Vec<AudioObjectID> {
@@ -450,7 +451,7 @@ fn dictionary(items: &[(&'static CStr, &CFType)]) -> CFRetained<CFDictionary<CFS
 }
 
 /// Records what an application plays. If `mute`, it's heard only through the mixer while the stream runs.
-pub fn open_app(app: &str, mute: bool, make: impl FnOnce(u32) -> InputFn) -> Result<Stream> {
+pub fn open_app(app: &str, mute: bool, sound: Sound, make: impl FnOnce(u32) -> InputFn) -> Result<Stream> {
     let processes = app_processes(app);
     if processes.is_empty() {
         return Err("not running, or it hasn't used audio yet".into());
@@ -504,28 +505,55 @@ pub fn open_app(app: &str, mute: bool, make: impl FnOnce(u32) -> InputFn) -> Res
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    start(device, |rate| Direction::Input(make(rate)), true, Some(tap), Some((app.to_owned(), processes, output)))
+    start(
+        device,
+        sound,
+        |rate| Direction::Input(make(rate)),
+        true,
+        Some(tap),
+        Some((app.to_owned(), processes, output)),
+    )
 }
 
 const NOT_INSTALLED: &str = "the Busmix driver isn't installed (see crates/mac-driver/install.sh)";
+const OLD_RATE: &str = "The virtual devices stay at 48 kHz until the new Busmix driver is installed";
 /// The driver's property with the list of its devices
 const LIST: u32 = u32::from_be_bytes(*b"bmxl");
 
-/// Makes the driver have exactly these devices. Those that stay aren't interrupted.
-/// The answer is false if some take longer to appear.
-pub fn set_cables(cables: &[Cable]) -> Result<bool> {
+/// Makes the driver have exactly these devices, all with this rate. Those that stay aren't interrupted, unless the
+/// rate changes. The answer is false if some take longer to appear or change.
+pub fn set_cables(cables: &[Cable], rate: u32) -> Result<bool> {
     let bundle = CFString::from_str("dev.busmix.driver");
     let driver = translate(kAudioHardwarePropertyTranslateBundleIDToPlugIn, &bundle).ok_or(NOT_INSTALLED)?;
     let line = |c: &Cable| format!("{}\t{}\t{}\n", if c.microphone { "mic" } else { "out" }, c.id, c.name);
-    let wanted: String = cables.iter().map(line).collect();
+    let plain: String = cables.iter().map(line).collect();
+    // a driver from before there was a choice knows only this rate, and lists without it
+    let usual = rate == Sound::default().rate;
+    let wanted = if usual { plain.clone() } else { format!("rate\t{rate}\n{plain}") };
     let now = text(driver, LIST).ok_or("the installed Busmix driver is too old (see crates/mac-driver/install.sh)")?;
-    let ready = || cables.iter().all(|c| find(&mixer_uid(&c.id)).is_some());
+    let right = |device| get::<f64>(device, kAudioDevicePropertyNominalSampleRate, GLOBAL) == Some(rate as f64);
+    let ready = || {
+        let sides = |c: &Cable| [mixer_uid(&c.id), format!("busmix:{}", c.id)];
+        cables.iter().flat_map(sides).all(|uid| find(&uid).is_some_and(right))
+    };
     if now == wanted {
         return Ok(ready());
     }
-    let wanted = CFString::from_str(&wanted);
-    let data: *const CFString = &*wanted;
-    check(set(driver, LIST, GLOBAL, &data, size_of_val(&data)), "changing the virtual devices")?;
+    let send = |text: &str| {
+        let text = CFString::from_str(text);
+        let data: *const CFString = &*text;
+        check(set(driver, LIST, GLOBAL, &data, size_of_val(&data)), "changing the virtual devices")
+    };
+    if let Err(e) = send(&wanted) {
+        if usual {
+            return Err(e);
+        }
+        // the devices themselves still work, and are converted
+        if now != plain {
+            send(&plain)?;
+        }
+        return Err(OLD_RATE.into());
+    }
     // others hear about new devices a moment later
     let started = std::time::Instant::now();
     while !ready() && started.elapsed() < std::time::Duration::from_secs(1) {
@@ -541,15 +569,15 @@ fn mixer_uid(id: &str) -> String {
 const NO_CABLE: &str = "the virtual device isn't there";
 
 /// Sends audio to one of our virtual microphones.
-pub fn open_virtual_microphone(id: &str, make: impl FnOnce(u32) -> OutputFn) -> Result<Stream> {
+pub fn open_virtual_microphone(id: &str, sound: Sound, make: impl FnOnce(u32) -> OutputFn) -> Result<Stream> {
     let device = find(&mixer_uid(id)).ok_or(NO_CABLE)?;
-    start(device, |rate| Direction::Output(make(rate)), false, None, None)
+    start(device, sound, |rate| Direction::Output(make(rate)), false, None, None)
 }
 
 /// Gets what applications play to one of our virtual outputs.
-pub fn open_virtual_output(id: &str, make: impl FnOnce(u32) -> InputFn) -> Result<Stream> {
+pub fn open_virtual_output(id: &str, sound: Sound, make: impl FnOnce(u32) -> InputFn) -> Result<Stream> {
     let device = find(&mixer_uid(id)).ok_or(NO_CABLE)?;
-    start(device, |rate| Direction::Input(make(rate)), true, None, None)
+    start(device, sound, |rate| Direction::Input(make(rate)), true, None, None)
 }
 
 /// Gives the calling thread the priority for work due every `period_ns`.

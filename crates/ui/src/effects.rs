@@ -3,7 +3,6 @@
 use crate::look::*;
 use crate::mixer::{Held, List, Mixer};
 use crate::strips::icon;
-use busmix_io::RATE;
 use busmix_io::engine::{Effects, Equalizer, Param};
 use gpui::{
     AccessibleAction, AnyElement, Bounds, Context, Div, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent,
@@ -183,11 +182,11 @@ impl Band {
             Band::High => (&e.high, Some(&e.high_gain)),
         }
     }
-    fn place(self, e: &Equalizer) -> [f32; 2] {
+    fn place(self, e: &Equalizer, rate: u32) -> [f32; 2] {
         let (hz, gain) = self.params(e);
         let db = match gain {
             Some(gain) => gain.get(),
-            None if e.cutting.load(Relaxed) => e.response(hz.get(), RATE as f32).clamp(-18.0, 18.0),
+            None if e.cutting.load(Relaxed) => e.response(hz.get(), rate as f32).clamp(-18.0, 18.0),
             None => 0.0,
         };
         [across(hz.get()), up(db)]
@@ -412,8 +411,8 @@ impl Mixer {
         let [width, height] = GRAPH;
         let equalizer = &self.effects(input).equalizer;
         let on = equalizer.on.load(Relaxed);
-        let curve: Vec<f32> =
-            (0..=170).map(|i| up(equalizer.response(frequency(i as f32 / 170.0), RATE as f32))).collect();
+        let rate = self.layout.sound.rate as f32;
+        let curve: Vec<f32> = (0..=170).map(|i| up(equalizer.response(frequency(i as f32 / 170.0), rate))).collect();
         let draw = move |bounds: Bounds<gpui::Pixels>, (), window: &mut Window, _: &mut gpui::App| {
             let mut path = PathBuilder::stroke(px(2.));
             for (i, y) in curve.iter().enumerate() {
@@ -461,7 +460,7 @@ impl Mixer {
 
     fn point(&self, input: usize, band: Band, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let equalizer = &self.effects(input).equalizer;
-        let [x, y] = band.place(equalizer);
+        let [x, y] = band.place(equalizer, self.layout.sound.rate);
         let [hz, what] = band.text(equalizer);
         let off = band == Band::Cut && !equalizer.cutting.load(Relaxed);
         let colour = match band {
@@ -499,7 +498,7 @@ impl Mixer {
                         this.change(input, cx, |e| band.reset(&e.equalizer));
                         return;
                     }
-                    let place = band.place(&this.effects(input).equalizer);
+                    let place = band.place(&this.effects(input).equalizer, this.layout.sound.rate);
                     this.hold(Held::Point(input, band), e.position, place, GRAPH);
                     cx.notify();
                 }),

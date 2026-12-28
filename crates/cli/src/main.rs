@@ -154,6 +154,9 @@ fn describe(s: &SlotStatus, master: bool) -> String {
         return format!("{} - {problem}", s.name);
     }
     let mut text = format!("{}, {} Hz", s.name, s.rate);
+    if s.block > 0 {
+        text += &format!(", {} samples", s.block);
+    }
     if master {
         text += ", the clock";
     } else {

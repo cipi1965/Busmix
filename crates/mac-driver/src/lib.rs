@@ -1,7 +1,8 @@
 //! Virtual audio devices for macOS.
 //!
 //! A cable is two devices that share a clock and a buffer: one that applications see, and a hidden one with the
-//! opposite direction that the mixer opens by its UID. Both run at 48 kHz stereo.
+//! opposite direction that the mixer opens by its UID. Both are stereo and
+//! run at the rate the mixer sets, usually 48 kHz.
 //!
 //! | cable | applications see | the mixer opens |
 //! |---|---|---|

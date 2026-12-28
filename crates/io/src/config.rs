@@ -107,10 +107,45 @@ pub struct Bus {
     pub to: Vec<String>,
 }
 
+/// How the mixer runs.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Sound {
+    /// What the engine mixes at, and the rate of the virtual devices. Real ones keep their own.
+    pub rate: u32,
+    /// Frames of that rate in each block. Devices that can't have that many take the nearest they can.
+    pub buffer: u32,
+}
+
+impl Default for Sound {
+    fn default() -> Self {
+        Self { rate: 48_000, buffer: 480 }
+    }
+}
+
+impl Sound {
+    pub const RATES: [u32; 3] = [44_100, 48_000, 96_000];
+    pub const BUFFERS: [u32; 4] = [128, 256, 480, 1024];
+
+    pub fn check(self) -> Result<()> {
+        if !Self::RATES.contains(&self.rate) {
+            return Err(format!("the sample rate can be {:?}, not {}", Self::RATES, self.rate));
+        }
+        let buffers = 32..=2048;
+        if buffers.contains(&self.buffer) { Ok(()) } else { Err(format!("the buffer can have {buffers:?} samples")) }
+    }
+    /// The size of a block that's as long at another rate
+    pub fn frames_at(self, rate: u32) -> u32 {
+        (self.buffer as f64 * rate as f64 / self.rate as f64).round() as u32
+    }
+}
+
 /// A mixer setup, as in the configuration file.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub sound: Sound,
     #[serde(default, rename = "input", skip_serializing_if = "Vec::is_empty")]
     pub inputs: Vec<Input>,
     /// The first one with a connected device is the clock for all others
@@ -141,6 +176,7 @@ impl Config {
     }
 
     pub fn check(&self) -> Result<()> {
+        self.sound.check()?;
         let sources: usize = self.inputs.iter().map(|i| i.sources.len()).sum();
         for (n, most, what) in
             [(self.inputs.len(), INPUTS, "inputs"), (self.buses.len(), BUSES, "buses"), (sources, SOURCES, "sources")]

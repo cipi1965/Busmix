@@ -84,3 +84,13 @@ fn old_files_still_work() {
     assert!(config.inputs[0].sources[0].direct);
     assert!(Config::parse("[[input]]\nsource = { tone = 440.0 }\nvolume = 3").unwrap_err().contains("volume"));
 }
+
+#[test]
+fn sound_settings_are_optional_and_checked() {
+    let of = |text: &str| Config::parse(text).map(|c| c.sound);
+    assert_eq!(of(""), Ok(busmix_io::Sound { rate: 48_000, buffer: 480 }));
+    assert_eq!(of("[sound]\nrate = 96000"), Ok(busmix_io::Sound { rate: 96_000, buffer: 480 }));
+    assert!(of("[sound]\nrate = 12345").unwrap_err().contains("44100"));
+    assert!(of("[sound]\nbuffer = 5").is_err() && of("[sound]\nbufer = 5").is_err());
+    assert_eq!(toml::to_string(&Config::default()).unwrap(), "");
+}

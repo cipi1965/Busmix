@@ -16,15 +16,12 @@ pub mod platform;
 pub mod platform;
 
 pub use busmix_engine as engine;
-pub use config::{Bus, Config, From, Input, Source, new_id};
+pub use config::{Bus, Config, From, Input, Sound, Source, new_id};
 pub use effects::{Compressor, Equalizer, Gate};
 pub use session::{BusPlace, Goes, InputPlace, Layout, Session, SlotStatus, SourcePlace, Status};
 pub use stream::{Activity, InputFn, OutputFn, Stream};
 
 pub type Result<T> = std::result::Result<T, String>;
-
-/// The rate the engine mixes at, whatever the devices use.
-pub const RATE: u32 = 48_000;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Device {

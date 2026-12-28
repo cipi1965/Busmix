@@ -1,7 +1,7 @@
 //! Real virtual devices, seen from an application. These replace the ones there are, so no mixer may run, and the next
 //! one brings its own back. Nothing is audible.
 
-use busmix_io::{Bus, Config, Device, From, Goes, Input, Session, Source, files, platform};
+use busmix_io::{Bus, Config, Device, From, Goes, Input, Session, Sound, Source, files, platform};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
@@ -36,7 +36,7 @@ impl App {
     fn new(device: &str) -> Self {
         let wrong = Arc::new(AtomicU64::new(0));
         let count = wrong.clone();
-        let stream = platform::open_input(device, |rate| {
+        let stream = platform::open_input(device, Sound::default(), |rate| {
             // each sample of a tone follows from the two before
             let k = 2.0 * (HZ as f64 / rate as f64 * std::f64::consts::TAU).cos();
             let (mut a, mut b, mut n) = (0f64, 0f64, 0u64);
@@ -76,7 +76,8 @@ fn devices_follow_the_setup_while_in_use() {
         sources: vec![Source::new(From::Tone(HZ))],
         ..Input::new("test-out".into(), "Test Out".into())
     };
-    let config = Config { inputs: vec![input], buses: vec![microphone("test-mic", "Test Mic")] };
+    let config =
+        Config { sound: Sound::default(), inputs: vec![input], buses: vec![microphone("test-mic", "Test Mic")] };
     let session = Session::start(&config, Some(files::only_one().unwrap())).unwrap();
     let first = until("the microphone appears", 15, || named("Test Mic"));
     let mut app = App::new(&first.id);
@@ -106,4 +107,32 @@ fn devices_follow_the_setup_while_in_use() {
     assert_eq!(app.state(), (0, None), "others disturbed it");
     session.remove_bus(0);
     until("all are gone", 15, || ours().is_empty().then_some(()));
+}
+
+#[test]
+#[ignore = "replaces the virtual devices of this computer"]
+fn devices_follow_the_sample_rate() {
+    let text = format!(
+        "[[input]]\nid = \"test-out\"\nname = \"Test Out\"\nto = [\"test-mic\"]\n\
+         source = [{{ from = {{ tone = {HZ:.1} }} }}, {{ from = \"output\" }}]\n\
+         [[bus]]\nid = \"test-mic\"\nname = \"Test Mic\"\nmicrophone = true\n"
+    );
+    let session = Session::start(&Config::parse(&text).unwrap(), Some(files::only_one().unwrap())).unwrap();
+    let first = until("the microphone appears", 15, || named("Test Mic"));
+    for rate in [48_000, 96_000, 44_100, 48_000] {
+        session.set_sound(Sound { rate, buffer: 256 }).unwrap();
+        let both = || named("Test Mic").filter(|d| d.rate == rate && named("Test Out").is_some_and(|d| d.rate == rate));
+        let now = until(&format!("{rate} Hz"), 15, || {
+            let problem = session.status().cables;
+            assert_eq!(problem, None);
+            both()
+        });
+        assert_eq!(now.id, first.id, "applications would lose it");
+        assert_eq!(session.status().cables, None);
+        let mut app = App::new(&first.id);
+        std::thread::sleep(Duration::from_secs(4));
+        assert_eq!(app.stream.rate, rate);
+        assert!(app.stream.activity.heard.load(Relaxed), "only silence");
+        assert_eq!(app.state(), (0, None), "at {rate} Hz");
+    }
 }

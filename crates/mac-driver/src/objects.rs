@@ -7,7 +7,10 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
 use std::sync::{Mutex, MutexGuard};
 
-pub const RATE: f64 = 48_000.0;
+/// What the devices run at unless the list says otherwise
+pub const RATE: u32 = 48_000;
+/// What they can run at
+const RATES: [u32; 3] = [44_100, RATE, 96_000];
 /// Frames between the clock's reference points. At least 10923.
 const PERIOD: u32 = 16_384;
 pub const PLUG_IN: AudioObjectID = 1;
@@ -29,8 +32,16 @@ pub struct Cable {
     pub microphone: bool,
 }
 
-/// One line for each cable: `mic` or `out`, its ID and its name, with tabs in between. None if anything is wrong.
-pub fn parse(text: &str) -> Option<Vec<Cable>> {
+/// The rate of all devices, and the cables.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Setup {
+    pub rate: u32,
+    pub cables: Vec<Cable>,
+}
+
+/// One line for each cable: `mic` or `out`, its ID and its name, with tabs in between. Before them there can be one
+/// with `rate` and the sample rate, if it isn't the usual one. None if anything is wrong.
+pub fn parse(text: &str) -> Option<Setup> {
     let mut ids = HashSet::new();
     let cable = |line: &str| {
         let mut parts = line.split('\t');
@@ -53,8 +64,15 @@ pub fn parse(text: &str) -> Option<Vec<Cable>> {
     if text.len() > MAX * 400 {
         return None;
     }
+    let (rate, text) = match text.strip_prefix("rate\t") {
+        Some(rest) => {
+            let (rate, cables) = rest.split_once('\n').unwrap_or((rest, ""));
+            (rate.parse().ok().filter(|r| RATES.contains(r))?, cables)
+        }
+        None => (RATE, text),
+    };
     let cables: Option<Vec<_>> = text.lines().map(cable).collect();
-    cables.filter(|c| c.len() <= MAX)
+    cables.filter(|c| c.len() <= MAX).map(|cables| Setup { rate, cables })
 }
 
 /// Where a cable's audio is. Audio threads read only this, never the names.
@@ -62,10 +80,19 @@ struct Slot {
     /// 0 if free, otherwise its number (see `Side`) times 2, plus 1 for a microphone
     state: AtomicU32,
     running: [AtomicU32; 2],
+    /// Of both sides. While Core Audio changes one after the other they differ, and the sample times are so far apart
+    /// that nothing of one is heard on the other.
+    rates: [AtomicU32; 2],
     ring: Ring,
 }
-static SLOTS: [Slot; MAX] =
-    [const { Slot { state: AtomicU32::new(0), running: [const { AtomicU32::new(0) }; 2], ring: Ring::new() } }; MAX];
+static SLOTS: [Slot; MAX] = [const {
+    Slot {
+        state: AtomicU32::new(0),
+        running: [const { AtomicU32::new(0) }; 2],
+        rates: [const { AtomicU32::new(RATE) }; 2],
+        ring: Ring::new(),
+    }
+}; MAX];
 static CLOCK_START: AtomicU64 = AtomicU64::new(0);
 
 /// The cables there are, in the order of the list.
@@ -73,8 +100,10 @@ struct Cables {
     all: Vec<(u32, Cable)>,
     /// How many there ever were
     count: u32,
+    /// What all are to run at
+    rate: u32,
 }
-static CABLES: Mutex<Cables> = Mutex::new(Cables { all: vec![], count: 0 });
+static CABLES: Mutex<Cables> = Mutex::new(Cables { all: vec![], count: 0, rate: RATE });
 
 fn cables() -> MutexGuard<'static, Cables> {
     CABLES.lock().unwrap_or_else(|e| e.into_inner())
@@ -82,7 +111,9 @@ fn cables() -> MutexGuard<'static, Cables> {
 
 pub fn list_text() -> String {
     let line = |(_, c): &(u32, Cable)| format!("{}\t{}\t{}\n", if c.microphone { "mic" } else { "out" }, c.id, c.name);
-    cables().all.iter().map(line).collect()
+    let cables = cables();
+    let rate = if cables.rate == RATE { String::new() } else { format!("rate\t{}\n", cables.rate) };
+    rate + &cables.all.iter().map(line).collect::<String>()
 }
 
 /// What Core Audio has to hear about after a change.
@@ -91,11 +122,14 @@ pub struct Changes {
     pub devices: bool,
     /// The devices and streams with another name
     pub renamed: Vec<AudioObjectID>,
+    /// The devices that need another rate, and which. That happens only when Core Audio has stopped them.
+    pub rates: Vec<(AudioObjectID, u32)>,
 }
 
 /// Makes the cables those of a list. Cables with the same ID and kind stay, and so does all audio in them.
-pub fn set(list: Vec<Cable>) -> Changes {
+pub fn set(Setup { rate, cables: list }: Setup) -> Changes {
     let mut now = cables();
+    let new_rate = std::mem::replace(&mut now.rate, rate) != rate;
     let mut changes = Changes::default();
     let mut old = std::mem::take(&mut now.all);
     let before: Vec<u32> = old.iter().map(|(n, _)| *n).collect();
@@ -104,8 +138,11 @@ pub fn set(list: Vec<Cable>) -> Changes {
         let same = old.iter().position(|(_, c)| c.id == cable.id && c.microphone == cable.microphone);
         let number = same.map(|i| {
             let (number, was) = old.swap_remove(i);
+            let sides = [false, true].map(|mixer| Side { number, mixer, microphone: cable.microphone });
+            if new_rate {
+                changes.rates.extend(sides.iter().map(|s| (s.device(), rate)));
+            }
             if was.name != cable.name {
-                let sides = [false, true].map(|mixer| Side { number, mixer, microphone: cable.microphone });
                 changes.renamed.extend(sides.iter().flat_map(|s| [s.device(), s.device() + 1]));
             }
             number
@@ -123,6 +160,7 @@ pub fn set(list: Vec<Cable>) -> Changes {
             now.count = next;
             let slot = &SLOTS[next as usize % MAX];
             slot.running.iter().for_each(|r| r.store(0, SeqCst));
+            slot.rates.iter().for_each(|r| r.store(rate, SeqCst));
             slot.ring.clear();
             slot.state.store(next * 2 + cable.microphone as u32, SeqCst);
             Some(next)
@@ -156,6 +194,9 @@ impl Side {
     }
     fn slot(self) -> &'static Slot {
         &SLOTS[self.number as usize % MAX]
+    }
+    fn rate(self) -> f64 {
+        self.slot().rates[self.mixer as usize].load(Acquire) as f64
     }
     fn input(self) -> bool {
         self.microphone != self.mixer
@@ -206,6 +247,15 @@ fn device(id: AudioObjectID) -> Option<Side> {
     }
 }
 
+/// Core Audio has stopped the device, so that its rate can change.
+pub fn set_rate(id: AudioObjectID, rate: u64) -> bool {
+    let Some(side) = device(id) else { return false };
+    if let Some(rate) = RATES.into_iter().find(|r| *r as u64 == rate) {
+        side.slot().rates[side.mixer as usize].store(rate, Release);
+    }
+    true
+}
+
 pub fn is_device(id: AudioObjectID) -> bool {
     device(id).is_some()
 }
@@ -226,7 +276,8 @@ unsafe extern "C" {
     fn mach_timebase_info(info: *mut [u32; 2]) -> i32;
 }
 
-fn ticks_per_period() -> f64 {
+/// Of the host's clock
+fn ticks_per_second() -> f64 {
     static TICKS: AtomicU64 = AtomicU64::new(0);
     let known = TICKS.load(Relaxed);
     if known != 0 {
@@ -235,7 +286,7 @@ fn ticks_per_period() -> f64 {
     let mut base = [1u32; 2];
     unsafe { mach_timebase_info(&mut base) };
     let [numerator, denominator] = base.map(f64::from);
-    let ticks = 1e9 / RATE * PERIOD as f64 * denominator / numerator;
+    let ticks = 1e9 * denominator / numerator;
     TICKS.store(ticks.to_bits(), Relaxed);
     ticks
 }
@@ -244,17 +295,20 @@ fn host_time() -> u64 {
     unsafe { mach_absolute_time() }
 }
 
-/// All devices share one clock, which never restarts: the two ends of a cable must agree on the time.
+/// All devices share one clock, which never restarts: the two ends of a cable must agree on the time. Sample times
+/// count from its start, whatever the rate.
 pub fn start_clock() {
-    ticks_per_period();
+    ticks_per_second();
     let _ = CLOCK_START.compare_exchange(0, host_time(), Relaxed, Relaxed);
 }
 
-/// The last multiple of `PERIOD` that has passed: its sample time and host time.
-pub fn zero_time_stamp() -> (f64, u64) {
-    let (start, ticks) = (CLOCK_START.load(Relaxed), ticks_per_period());
+/// The last multiple of `PERIOD` that has passed: its sample time and host time. And the rate, as with another one the
+/// times before mean nothing.
+pub fn zero_time_stamp(id: AudioObjectID) -> Option<(f64, u64, u64)> {
+    let rate = device(id)?.rate();
+    let (start, ticks) = (CLOCK_START.load(Relaxed), ticks_per_second() / rate * PERIOD as f64);
     let periods = (host_time().saturating_sub(start) as f64 / ticks).floor();
-    (periods * PERIOD as f64, start + (periods * ticks) as u64)
+    Some((periods * PERIOD as f64, start + (periods * ticks) as u64, rate as u64))
 }
 
 pub enum Value {
@@ -292,9 +346,9 @@ fn text(s: impl Into<String>) -> Value {
     Value::Text(s.into())
 }
 
-fn format() -> AudioStreamBasicDescription {
+fn format(rate: f64) -> AudioStreamBasicDescription {
     AudioStreamBasicDescription {
-        mSampleRate: RATE,
+        mSampleRate: rate,
         mFormatID: kAudioFormatLinearPCM,
         mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
         mBytesPerPacket: 8,
@@ -306,8 +360,9 @@ fn format() -> AudioStreamBasicDescription {
     }
 }
 
-fn rates() -> AudioValueRange {
-    AudioValueRange { mMinimum: RATE, mMaximum: RATE }
+/// Only the mixer chooses the rate.
+fn rates(rate: f64) -> AudioValueRange {
+    AudioValueRange { mMinimum: rate, mMaximum: rate }
 }
 
 #[repr(C)]
@@ -405,8 +460,8 @@ fn device_property(side: Side, address: &AudioObjectPropertyAddress) -> Result<V
         kAudioDevicePropertyDeviceCanBeDefaultDevice => one((ours && !side.mixer) as u32),
         kAudioDevicePropertyDeviceCanBeDefaultSystemDevice => one((ours && !side.mixer && !side.input()) as u32),
         kAudioDevicePropertyLatency | kAudioDevicePropertySafetyOffset => one(0u32),
-        kAudioDevicePropertyNominalSampleRate => one(RATE),
-        kAudioDevicePropertyAvailableNominalSampleRates => one(rates()),
+        kAudioDevicePropertyNominalSampleRate => one(side.rate()),
+        kAudioDevicePropertyAvailableNominalSampleRates => one(rates(side.rate())),
         kAudioDevicePropertyIsHidden => one(side.mixer as u32),
         kAudioDevicePropertyPreferredChannelsForStereo => one([1u32, 2]),
         kAudioDevicePropertyPreferredChannelLayout => one(layout()),
@@ -432,9 +487,9 @@ fn stream(side: Side, selector: u32) -> Result<Value, Failure> {
         }),
         kAudioStreamPropertyStartingChannel => one(1u32),
         kAudioDevicePropertyLatency => one(0u32),
-        kAudioStreamPropertyVirtualFormat | kAudioStreamPropertyPhysicalFormat => one(format()),
+        kAudioStreamPropertyVirtualFormat | kAudioStreamPropertyPhysicalFormat => one(format(side.rate())),
         kAudioStreamPropertyAvailableVirtualFormats | kAudioStreamPropertyAvailablePhysicalFormats => {
-            one(AudioStreamRangedDescription { format: format(), rates: rates() })
+            one(AudioStreamRangedDescription { format: format(side.rate()), rates: rates(side.rate()) })
         }
         _ => return Err(Failure::Property),
     })

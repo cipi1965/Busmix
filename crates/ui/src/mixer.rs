@@ -74,6 +74,8 @@ pub enum List {
     Sources(usize),
     /// Of a physical bus, or for a new one
     Outputs(Option<usize>),
+    /// Buffer and sample rate
+    Sound,
     /// Not a list, but it opens and closes like one
     Effects(usize),
 }
@@ -219,6 +221,10 @@ impl Mixer {
         window.focus(&focus, cx);
         self.menu = Some(Menu { list, found: None, focus, before });
         self.problem = None;
+        if list == List::Sound {
+            cx.notify();
+            return;
+        }
         if let List::Effects(input) = list {
             self.shown = Shown::default();
             self.shown.update(&self.session.controls().inputs[input].effects, 0.0);
@@ -370,6 +376,12 @@ impl Mixer {
         if let (Act::Source(from), List::Sources(input)) = (&act, list) {
             // several can be chosen, so the list stays open
             self.problem = self.toggle_source(input, from.clone(), text).err();
+            cx.notify();
+            return;
+        }
+        if let Act::Sound(sound) = act {
+            // to try several while listening
+            self.problem = self.session.set_sound(sound).err();
             cx.notify();
             return;
         }
@@ -711,6 +723,25 @@ mod tests {
         // the panel is gone, and its places are free again
         click(cx, "effects-equalizer-0");
         click(cx, "effects-close");
+        assert!(read(&view, cx, |m| m.menu.is_none()));
+    }
+
+    #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "GPUI knows where things are only in debug builds")]
+    fn sound_settings_can_be_tried_one_after_the_other(cx: &mut TestAppContext) {
+        let (view, cx) = open(None, cx);
+        click(cx, "sound");
+        for (choice, rate, buffer) in [
+            ("choice-128 samples", 48_000, 128),
+            ("choice-96 kHz", 96_000, 128),
+            ("choice-44.1 kHz", 44_100, 128),
+            ("choice-1024 samples", 44_100, 1024),
+        ] {
+            click(cx, choice);
+            assert_eq!(config(&view, cx).sound, busmix_io::Sound { rate, buffer });
+            assert!(read(&view, cx, |m| m.menu.is_some()), "it stays open");
+        }
+        cx.simulate_keystrokes("escape");
         assert!(read(&view, cx, |m| m.menu.is_none()));
     }
 

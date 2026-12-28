@@ -2,7 +2,7 @@
 
 use super::wasapi;
 use crate::stream::{Activity, Backend, InputFn, OutputFn, Stream, scratch};
-use crate::{Cable, RATE, Result};
+use crate::{Cable, Result, Sound};
 use busmix_engine::{Frame, MAX_BLOCK, now_ns};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -29,15 +29,20 @@ pub fn is_own(path: &str) -> bool {
     path.to_ascii_uppercase().contains(&format!("VID_{VENDOR:04X}&PID_{PRODUCT:04X}"))
 }
 
-/// Gives the devices their names. They come and go with their streams, and Windows takes a moment to set up a new one:
-/// until then the answer is false.
-pub fn set_cables(cables: &[Cable]) -> Result<bool> {
+/// Gives the devices their names, and tells Windows their rate, as it remembers the one a device had before. They come
+/// and go with their streams, and Windows takes a moment to set up a new one: until then the answer is false.
+pub fn set_cables(cables: &[Cable], rate: u32) -> Result<bool> {
     let endpoints = wasapi::own_endpoints()?;
     let mut all = true;
     for cable in cables {
         // Windows' own spelling of the USB device's path is in capitals
         let end = format!("\\{}", serial(&cable.id)).to_ascii_uppercase();
         match endpoints.iter().find(|e| e.usb_device.to_ascii_uppercase().ends_with(&end)) {
+            Some(endpoint) if endpoint.rate != rate => {
+                // or it's still the device from before the change
+                wasapi::set_rate(&endpoint.id, rate)?;
+                all = false;
+            }
             Some(endpoint) if endpoint.name != cable.name => wasapi::rename(&endpoint.id, &cable.name)?,
             Some(_) => {}
             None => all = false,
@@ -177,7 +182,7 @@ impl Drop for Attached {
     }
 }
 
-fn config(id: &str, microphone: bool) -> Uac2Config {
+fn config(id: &str, microphone: bool, rate: u32) -> Uac2Config {
     Uac2Config {
         vendor_id: VENDOR,
         product_id: PRODUCT,
@@ -187,7 +192,7 @@ fn config(id: &str, microphone: bool) -> Uac2Config {
         serial: serial(id),
         // Windows shows it in brackets after the name, and never changes it
         product: "Busmix".into(),
-        sample_rate: RATE,
+        sample_rate: rate,
         playback_channels: if microphone { 0 } else { 2 },
         capture_channels: if microphone { 2 } else { 0 },
         playback_name: None,
@@ -197,7 +202,7 @@ fn config(id: &str, microphone: bool) -> Uac2Config {
     }
 }
 
-fn open(id: &str, microphone: bool, callback: Callback) -> Result<Stream> {
+fn open(id: &str, microphone: bool, rate: u32, callback: Callback) -> Result<Stream> {
     let exe = usbip_exe::find().ok_or("usbip-win2 isn't installed")?;
     let last = removed().get(id).copied();
     if let Some(left) = last.and_then(|t| PAUSE.checked_sub(t.elapsed())) {
@@ -209,20 +214,20 @@ fn open(id: &str, microphone: bool, callback: Callback) -> Result<Stream> {
     // never the same again, so that nothing left of an earlier device is in the way
     static COUNT: AtomicU32 = AtomicU32::new(1);
     let bus_id = format!("1-{}", COUNT.fetch_add(1, Relaxed));
-    server.add(&bus_id, Arc::new(Line(Uac2Device::new(config(id, microphone), streams)?)));
+    server.add(&bus_id, Arc::new(Line(Uac2Device::new(config(id, microphone, rate), streams)?)));
     let port = usbip_exe::attach(&exe, server.port(), &bus_id).inspect_err(|_| server.remove(&bus_id))?;
     let attached = Attached { exe, port, bus_id, id: id.into() };
     // Windows transfers audio only while an application uses the device
-    Ok(Stream::new(RATE, activity, Box::new(attached)).may_idle())
+    Ok(Stream::new(rate, activity, Box::new(attached)).may_idle())
 }
 
 /// Sends audio to one of our virtual microphones.
-pub fn open_virtual_microphone(id: &str, make: impl FnOnce(u32) -> OutputFn) -> Result<Stream> {
-    open(id, true, Callback::Output(make(RATE)))
+pub fn open_virtual_microphone(id: &str, sound: Sound, make: impl FnOnce(u32) -> OutputFn) -> Result<Stream> {
+    open(id, true, sound.rate, Callback::Output(make(sound.rate)))
 }
 /// Gets what applications play to one of our virtual outputs.
-pub fn open_virtual_output(id: &str, make: impl FnOnce(u32) -> InputFn) -> Result<Stream> {
-    open(id, false, Callback::Input(make(RATE)))
+pub fn open_virtual_output(id: &str, sound: Sound, make: impl FnOnce(u32) -> InputFn) -> Result<Stream> {
+    open(id, false, sound.rate, Callback::Input(make(sound.rate)))
 }
 
 #[cfg(test)]
@@ -234,7 +239,7 @@ mod tests {
         for microphone in [true, false] {
             let callback = Mutex::new((Callback::Input(Box::new(|_, _| ())), scratch()));
             let streams = Streams { callback, activity: Default::default() };
-            let config = config("test", microphone);
+            let config = config("test", microphone, 96_000);
             let device = Uac2Device::new(config, streams).unwrap();
             let before = device.configuration_descriptor();
             let after = Line(device).configuration_descriptor();

@@ -1,7 +1,7 @@
 //! Plays a tone, and checks one for gaps. Run as separate programs, they stand in for the applications around the mixer.
 
 use crate::wait;
-use busmix_io::{Result, Stream, platform};
+use busmix_io::{Result, Sound, Stream, platform};
 use std::f64::consts::TAU;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -37,7 +37,7 @@ fn follow(stream: &mut Stream, end: Option<Instant>) -> Result<()> {
 
 pub fn play(name: &str, hz: f64, db: f64, delay: f64, seconds: Option<f64>) -> Result<()> {
     let level = 10f64.powf(db / 20.0);
-    let mut stream = platform::open_output(&device(name, false)?, |rate| {
+    let mut stream = platform::open_output(&device(name, false)?, Sound::default(), |rate| {
         let (step, mut position) = (hz / rate as f64, 0u64);
         let silent = (delay * rate as f64) as u64;
         Box::new(move |out, _| {
@@ -103,8 +103,8 @@ pub fn listen(name: &str, app: Option<&str>, hz: f64, db: f64, settle: f64, seco
         })
     };
     let mut stream = match app {
-        Some(app) => platform::open_app(app, true, make)?,
-        None => platform::open_input(&device(name, true)?, make)?,
+        Some(app) => platform::open_app(app, true, Sound::default(), make)?,
+        None => platform::open_input(&device(name, true)?, Sound::default(), make)?,
     };
     follow(&mut stream, end(Some(settle + seconds)))?;
     let (peak, glitches) = (f64::from_bits(heard.peak.load(Relaxed)), heard.glitches.load(Relaxed));

@@ -2,7 +2,7 @@
 # Runs the mixer with the installed driver, and separate programs that play and check tones. Nothing is audible: the
 # physical output is muted, and the players only play to virtual outputs. The terminal needs microphone permission.
 # The virtual devices are replaced by the test's, until your own mixer runs again.
-#   tools/test-mac.sh [seconds]
+#   tools/test-mac.sh [seconds] [sample rate] [buffer]
 cd "$(dirname "$0")/.." || exit 1
 seconds=${1:-20}
 exe=${EXE:-target/release/busmix}
@@ -10,7 +10,8 @@ dir=$(mktemp -d)
 trap 'kill $(jobs -p) 2>/dev/null; rm -rf "$dir"' EXIT
 cp $exe "$dir/busmix-player"
 cp $exe "$dir/busmix-idle"
-cat > "$dir/test.toml" <<'T'
+printf '[sound]\nrate = %s\nbuffer = %s\n' "${2:-48000}" "${3:-480}" > "$dir/test.toml"
+cat >> "$dir/test.toml" <<'T'
 [[input]]
 id = "tone"
 name = "Tone"

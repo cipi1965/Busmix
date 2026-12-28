@@ -44,6 +44,9 @@ pub(crate) trait Backend: Send {
 /// A running stream.
 pub struct Stream {
     pub rate: u32,
+    /// Frames in each block, and the fewest and most the device can have. 0 if that isn't the device's to say.
+    pub block: u32,
+    pub blocks: [u32; 2],
     pub activity: Arc<Activity>,
     backend: Box<dyn Backend>,
     last: (u64, Instant),
@@ -52,7 +55,11 @@ pub struct Stream {
 
 impl Stream {
     pub(crate) fn new(rate: u32, activity: Arc<Activity>, backend: Box<dyn Backend>) -> Self {
-        Self { rate, activity, backend, last: (0, Instant::now()), may_idle: false }
+        Self { rate, block: 0, blocks: [0; 2], activity, backend, last: (0, Instant::now()), may_idle: false }
+    }
+    pub(crate) fn blocks(mut self, block: u32, least: u32, most: u32) -> Self {
+        (self.block, self.blocks) = (block, [least, most]);
+        self
     }
     /// For a stream that gets no blocks while nobody uses the other side.
     #[cfg_attr(not(windows), allow(dead_code))]

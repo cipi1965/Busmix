@@ -2,7 +2,7 @@
 
 use super::{Handle, at, audio_thread, com};
 use crate::stream::{Activity, Backend, InputFn, OutputFn, Stream, scratch};
-use crate::{Device, RATE, Result};
+use crate::{Device, Result, Sound};
 use busmix_engine::{Frame, MAX_BLOCK, now_ns};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -114,6 +114,7 @@ pub struct Endpoint {
     pub name: String,
     /// The path of the whole USB device, which ends with its serial number
     pub usb_device: String,
+    pub rate: u32,
 }
 
 pub fn own_endpoints() -> Result<Vec<Endpoint>> {
@@ -126,7 +127,9 @@ pub fn own_endpoints() -> Result<Vec<Endpoint>> {
         let path = text(&DEVICE_PATH).filter(|p| super::virtual_usb::is_own(p))?;
         // after `{1}.`
         let path = path.split_once('.').map_or(path.as_str(), |(_, p)| p);
-        Some(Endpoint { id: id(&device)?, name: text(&PKEY_Device_DeviceDesc)?, usb_device: parent(path)? })
+        let format = unsafe { store.GetValue(&DEVICE_FORMAT) }.ok()?;
+        let rate = device_format(&format).map_or(0, |(_, rate)| rate);
+        Some(Endpoint { id: id(&device)?, name: text(&PKEY_Device_DeviceDesc)?, usb_device: parent(path)?, rate })
     };
     let count = unsafe { list.GetCount() }.map_err(at("GetCount"))?;
     Ok((0..count).filter_map(endpoint).collect())
@@ -143,14 +146,14 @@ fn parent(path: &str) -> Option<String> {
     }
 }
 
-/// What Windows' own sound settings use to rename a device. Microsoft doesn't document it; it has been the same since
+/// What Windows' own sound settings use to rename a device or to choose its format. Microsoft doesn't document it; it has been the same since
 /// Windows 7.
 #[interface("f8679f50-850a-41cf-9c72-430f290290c8")]
 unsafe trait IPolicyConfig: IUnknown {
     fn get_mix_format(&self) -> HRESULT;
     fn get_device_format(&self) -> HRESULT;
     fn reset_device_format(&self) -> HRESULT;
-    fn set_device_format(&self) -> HRESULT;
+    fn set_device_format(&self, id: PCWSTR, device: *const WAVEFORMATEX, mix: *const WAVEFORMATEX) -> HRESULT;
     fn get_processing_period(&self) -> HRESULT;
     fn set_processing_period(&self) -> HRESULT;
     fn get_share_mode(&self) -> HRESULT;
@@ -171,6 +174,35 @@ pub fn rename(id: &str, name: &str) -> Result<()> {
         let result =
             config.set_property_value(PCWSTR(id.as_ptr()), 0, &PKEY_Device_DeviceDesc, (&raw const value).cast());
         result.ok().map_err(at("renaming the device"))
+    }
+}
+
+/// Changes the rate Windows runs a device at. It also remembers this for the next time.
+pub fn set_rate(id: &str, rate: u32) -> Result<()> {
+    unsafe {
+        let device = enumerator()?.GetDevice(&HSTRING::from(id)).map_err(|_| "not connected")?;
+        let store = device.OpenPropertyStore(STGM_READ).map_err(at("OpenPropertyStore"))?;
+        let now = store.GetValue(&DEVICE_FORMAT).map_err(at("the device's format"))?;
+        let blob = &*(&raw const now).cast::<Blob>();
+        let mut format: WAVEFORMATEXTENSIBLE = std::mem::zeroed();
+        if blob.kind != VT_BLOB || blob.data.is_null() || blob.size as usize != size_of_val(&format) {
+            return Err("the device's format isn't known".into());
+        }
+        // all but the rate stays
+        std::ptr::copy_nonoverlapping(blob.data, (&raw mut format).cast(), size_of_val(&format));
+        format.Format.nSamplesPerSec = rate;
+        format.Format.nAvgBytesPerSec = rate * format.Format.nBlockAlign as u32;
+        // Windows mixes in floating point
+        let mut mix = format;
+        mix.Format.wBitsPerSample = 32;
+        mix.Format.nBlockAlign = 4 * format.Format.nChannels;
+        mix.Format.nAvgBytesPerSec = rate * mix.Format.nBlockAlign as u32;
+        mix.Samples.wValidBitsPerSample = 32;
+        mix.SubFormat = FLOAT;
+        let config: IPolicyConfig = CoCreateInstance(&POLICY_CONFIG, None, CLSCTX_ALL).map_err(at("PolicyConfig"))?;
+        let id = HSTRING::from(id);
+        let (format, mix) = ((&raw const format).cast(), (&raw const mix).cast());
+        config.set_device_format(PCWSTR(id.as_ptr()), format, mix).ok().map_err(at("changing the sample rate"))
     }
 }
 
@@ -236,19 +268,19 @@ impl Drop for Running {
     }
 }
 
-fn open(device: &str, what: What, make: impl FnOnce(u32) -> Callback) -> Result<Stream> {
+fn open(device: &str, what: What, sound: Sound, make: impl FnOnce(u32) -> Callback) -> Result<Stream> {
     let (stop, activity) = (Arc::new(AtomicBool::new(false)), Arc::new(Activity::default()));
-    let (send_rate, rate) = channel();
+    let (send_opened, opened) = channel();
     let (send_callback, callback) = channel();
     let (send_started, started) = channel();
     let thread = std::thread::Builder::new().name("audio".into()).spawn({
         let (device, stop, activity) = (device.to_owned(), stop.clone(), activity.clone());
-        move || run(&device, what, &stop, &activity, send_rate, callback, send_started)
+        move || run(&device, (what, sound), &stop, &activity, send_opened, callback, send_started)
     });
     let mut running = Running { stop, thread: Some(thread.map_err(|e| e.to_string())?), process: None };
     // the thread ends early only with an error
     let failed = |mut r: Running| r.finish().err().unwrap_or("the device didn't start".into());
-    let Ok(rate) = rate.recv() else { return Err(failed(running)) };
+    let Ok((rate, [block, least, most])) = opened.recv() else { return Err(failed(running)) };
     let _ = send_callback.send(make(rate));
     if started.recv().is_err() {
         return Err(failed(running));
@@ -256,22 +288,22 @@ fn open(device: &str, what: What, make: impl FnOnce(u32) -> Callback) -> Result<
     if let What::App(process) = what {
         running.process = super::apps::watch(process);
     }
-    let stream = Stream::new(rate, activity, Box::new(running));
+    let stream = Stream::new(rate, activity, Box::new(running)).blocks(block, least, most);
     // Windows sends nothing while the application plays nothing
     Ok(if matches!(what, What::App(_)) { stream.may_idle() } else { stream })
 }
 
-pub fn open_input(id: &str, make: impl FnOnce(u32) -> InputFn) -> Result<Stream> {
-    open(id, What::Input, |rate| Callback::Input(make(rate)))
+pub fn open_input(id: &str, sound: Sound, make: impl FnOnce(u32) -> InputFn) -> Result<Stream> {
+    open(id, What::Input, sound, |rate| Callback::Input(make(rate)))
 }
-pub fn open_output(id: &str, make: impl FnOnce(u32) -> OutputFn) -> Result<Stream> {
-    open(id, What::Output, |rate| Callback::Output(make(rate)))
+pub fn open_output(id: &str, sound: Sound, make: impl FnOnce(u32) -> OutputFn) -> Result<Stream> {
+    open(id, What::Output, sound, |rate| Callback::Output(make(rate)))
 }
 /// Records what an application plays. Windows can't mute the original, so `mute` changes nothing: to hear an
 /// application only through the mixer, let it play to one of the virtual outputs.
-pub fn open_app(app: &str, _mute: bool, make: impl FnOnce(u32) -> InputFn) -> Result<Stream> {
+pub fn open_app(app: &str, _mute: bool, sound: Sound, make: impl FnOnce(u32) -> InputFn) -> Result<Stream> {
     let process = super::apps::find(app).ok_or("not running")?;
-    open("", What::App(process), |rate| Callback::Input(make(rate)))
+    open("", What::App(process), sound, |rate| Callback::Input(make(rate)))
 }
 
 #[implement(IActivateAudioInterfaceCompletionHandler)]
@@ -317,18 +349,26 @@ fn activate_app(process: u32) -> Result<IAudioClient> {
 struct Layout {
     channels: usize,
     rate: u32,
+    /// Frames in each block, and the fewest and most there can be
+    blocks: [u32; 3],
 }
 
-/// Opens a device in the format and with the block size Windows mixes at.
-unsafe fn initialize(device: &str, what: What) -> Result<(IAudioClient, Layout)> {
+/// The allowed block size nearest to this one: a multiple of `step` within the limits.
+fn nearest(block: u32, step: u32, least: u32, most: u32) -> Option<u32> {
+    let steps = (block + step / 2).checked_div(step)?;
+    (least <= most).then(|| (steps * step).clamp(least, most))
+}
+
+/// Opens a device in the format Windows mixes at, with a block size as near to the wanted one as it allows.
+unsafe fn initialize(device: &str, what: What, sound: Sound) -> Result<(IAudioClient, Layout)> {
     unsafe {
         if let What::App(process) = what {
             let client = activate_app(process)?;
             let format = WAVEFORMATEX {
                 wFormatTag: WAVE_FORMAT_IEEE_FLOAT as u16,
                 nChannels: 2,
-                nSamplesPerSec: RATE,
-                nAvgBytesPerSec: RATE * 8,
+                nSamplesPerSec: sound.rate,
+                nAvgBytesPerSec: sound.rate * 8,
                 nBlockAlign: 8,
                 wBitsPerSample: 32,
                 cbSize: 0,
@@ -337,7 +377,7 @@ unsafe fn initialize(device: &str, what: What) -> Result<(IAudioClient, Layout)>
             client
                 .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 200_000, 0, &format, None)
                 .map_err(at("recording an application"))?;
-            return Ok((client, Layout { channels: 2, rate: RATE }));
+            return Ok((client, Layout { channels: 2, rate: sound.rate, blocks: [0; 3] }));
         }
         let device = enumerator()?.GetDevice(&HSTRING::from(device)).map_err(|_| "not connected")?;
         let client: IAudioClient3 = device.Activate(CLSCTX_ALL, None).map_err(at("Activate"))?;
@@ -355,13 +395,15 @@ unsafe fn initialize(device: &str, what: What) -> Result<(IAudioClient, Layout)>
         let f = format.read_unaligned();
         let extended = || (&raw const (*format.cast::<WAVEFORMATEXTENSIBLE>()).SubFormat).read_unaligned();
         let float = f.wFormatTag == WAVE_FORMAT_IEEE_FLOAT as u16 || f.wFormatTag == 0xfffe && extended() == FLOAT;
-        let layout = Layout { channels: f.nChannels as usize, rate: f.nSamplesPerSec };
+        let mut layout = Layout { channels: f.nChannels as usize, rate: f.nSamplesPerSec, blocks: [0; 3] };
         let (mut default, mut step, mut least, mut most) = (0, 0, 0, 0);
         let started = if float && f.wBitsPerSample == 32 && layout.channels > 0 {
             client
                 .GetSharedModeEnginePeriod(format, &mut default, &mut step, &mut least, &mut most)
                 .and_then(|()| {
-                    client.InitializeSharedAudioStream(AUDCLNT_STREAMFLAGS_EVENTCALLBACK, default, format, None)
+                    let block = nearest(sound.frames_at(layout.rate), step, least, most).unwrap_or(default);
+                    layout.blocks = [block, least, most];
+                    client.InitializeSharedAudioStream(AUDCLNT_STREAMFLAGS_EVENTCALLBACK, block, format, None)
                 })
                 .map_err(at("opening the device"))
         } else {
@@ -375,20 +417,20 @@ unsafe fn initialize(device: &str, what: What) -> Result<(IAudioClient, Layout)>
 
 fn run(
     device: &str,
-    what: What,
+    (what, sound): (What, Sound),
     stop: &AtomicBool,
     activity: &Activity,
-    rate: Sender<u32>,
+    opened: Sender<(u32, [u32; 3])>,
     callback: Receiver<Callback>,
     started: Sender<()>,
 ) -> Result<()> {
     com();
     audio_thread(0);
     unsafe {
-        let (client, layout) = initialize(device, what)?;
+        let (client, layout) = initialize(device, what, sound)?;
         let event = Handle(CreateEventW(None, false, false, None).map_err(at("CreateEvent"))?);
         client.SetEventHandle(event.0).map_err(at("SetEventHandle"))?;
-        let _ = rate.send(layout.rate);
+        let _ = opened.send((layout.rate, layout.blocks));
         let mut block = scratch();
         match callback.recv().map_err(|_| "cancelled")? {
             Callback::Input(mut f) => {
@@ -497,5 +539,19 @@ unsafe fn play(
         }
         activity.output(frames);
         render.ReleaseBuffer(frames as u32, 0).map_err(at("ReleaseBuffer"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::nearest;
+
+    #[test]
+    fn blocks_are_what_the_device_allows() {
+        assert_eq!(nearest(128, 48, 144, 480), Some(144));
+        assert_eq!(nearest(256, 48, 144, 480), Some(240));
+        assert_eq!(nearest(1024, 48, 144, 480), Some(480));
+        assert_eq!(nearest(128, 480, 480, 480), Some(480));
+        assert_eq!(nearest(128, 0, 0, 0), None);
     }
 }

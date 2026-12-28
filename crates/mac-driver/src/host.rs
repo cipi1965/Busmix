@@ -1,6 +1,6 @@
 //! What the plug-in asks of Core Audio: telling everyone about changes, and keeping the list of cables.
 
-use crate::objects::{self, Cable, Changes};
+use crate::objects::{self, Changes, Setup};
 use objc2_core_audio::*;
 use objc2_core_foundation::{CFRetained, CFString, CFType};
 use std::ptr::NonNull;
@@ -36,18 +36,18 @@ pub unsafe fn start(host: *const Host) {
     let Some(stored) = NonNull::new(stored.cast_mut()) else { return };
     let stored = unsafe { CFRetained::from_raw(stored) };
     let text = stored.downcast_ref::<CFString>().map(|t| t.to_string());
-    if let Some(cables) = text.and_then(|t| objects::parse(&t)) {
-        objects::set(cables);
+    if let Some(setup) = text.and_then(|t| objects::parse(&t)) {
+        objects::set(setup);
     }
 }
 
 /// Changes, and the list after each
 type News = mpsc::Sender<(Changes, String)>;
 
-pub fn set(cables: Vec<Cable>) {
+pub fn set(setup: Setup) {
     static NEWS: Mutex<Option<News>> = Mutex::new(None);
     let mut news = NEWS.lock().unwrap_or_else(|e| e.into_inner());
-    let changes = objects::set(cables);
+    let changes = objects::set(setup);
     if changes == Changes::default() {
         return;
     }
@@ -82,4 +82,8 @@ fn tell(changes: Changes, list: &str) {
     changed(objects::PLUG_IN, &[objects::LIST]);
     let (key, text) = (CFString::from_str(KEY), CFString::from_str(list));
     unsafe { (interface.write_to_storage)(host, &*key, (&raw const *text).cast()) };
+    for (id, rate) in changes.rates {
+        // it stops the device, calls `perform_configuration_change` and starts it again
+        unsafe { (interface.request_configuration_change)(host, id, rate as u64, std::ptr::null_mut()) };
+    }
 }

@@ -5,7 +5,7 @@
 
 use busmix_mac_driver::abi::*;
 use busmix_mac_driver::host::Host;
-use busmix_mac_driver::{LIST, MAX, RATE};
+use busmix_mac_driver::{LIST, MAX};
 use objc2_core_audio::*;
 use objc2_core_audio_types::*;
 use objc2_core_foundation::{CFRetained, CFString, CFType};
@@ -15,6 +15,8 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 type Driver = *const *const Interface;
+
+const RATE: f64 = busmix_mac_driver::RATE as f64;
 
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
@@ -83,9 +85,12 @@ unsafe extern "C" fn write_to_storage(_: *const Host, key: *const CFString, valu
 unsafe extern "C" fn delete_from_storage(_: *const Host, _: *const CFString) -> i32 {
     panic!("nothing is deleted")
 }
-unsafe extern "C" fn request_configuration_change(_: *const Host, _: u32, _: u64, _: *mut c_void) -> i32 {
-    panic!("no device changes its configuration")
+unsafe extern "C" fn request_configuration_change(_: *const Host, id: u32, action: u64, _: *mut c_void) -> i32 {
+    // Core Audio does it later, on a thread of its own
+    ASKED.lock().unwrap().push((id, action));
+    0
 }
+static ASKED: Mutex<Vec<(u32, u64)>> = Mutex::new(vec![]);
 static HOST: Host =
     Host { properties_changed, copy_from_storage, write_to_storage, delete_from_storage, request_configuration_change };
 
@@ -413,6 +418,69 @@ fn a_device_runs_while_anyone_uses_it() {
     assert_eq!(running(), 0);
 }
 
+#[test]
+fn all_devices_change_their_rate_and_stay() {
+    let _lease = lease();
+    let (d, i) = driver();
+    let ids = || -> Vec<u32> { values(1, kAudioPlugInPropertyDeviceList, GLOBAL) };
+    let rate = |id| value::<f64>(id, kAudioDevicePropertyNominalSampleRate);
+    let seed = |id| unsafe {
+        let (mut sample, mut host, mut seed) = (0.0, 0, 0);
+        assert_eq!((i.get_zero_time_stamp)(d, id, 0, &mut sample, &mut host, &mut seed), 0);
+        seed
+    };
+    let asked = |count: usize| {
+        let started = Instant::now();
+        while ASKED.lock().unwrap().len() < count {
+            assert!(started.elapsed() < Duration::from_secs(5), "{:?}", ASKED.lock().unwrap());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::mem::take(&mut *ASKED.lock().unwrap())
+    };
+    let before = ids();
+    ASKED.lock().unwrap().clear();
+    let (mic, mixer) = (device("busmix:b1"), device("busmix:b1:mixer"));
+    let old = seed(mic);
+    for (new, line) in [(96_000.0, "rate\t96000\n"), (44_100.0, "rate\t44100\n"), (RATE, "")] {
+        let text = format!("{line}{}", text_of(&CABLES));
+        let was = rate(mic);
+        assert_eq!(set_text(&text), 0);
+        assert_eq!(string(1, LIST), text);
+        stored(&text);
+        let mut all = asked(before.len());
+        assert!(before.iter().all(|id| rate(*id) == was), "not before Core Audio is ready");
+        // one side first: nothing gets through, and nothing breaks
+        all.sort_by_key(|(id, _)| *id != mixer);
+        for (n, (id, action)) in all.iter().enumerate() {
+            assert_eq!((i.perform_configuration_change)(d, *id, *action, null_mut()), 0);
+            if n == 0 {
+                assert_eq!((rate(mixer), rate(mic)), (new, was));
+            }
+        }
+        assert_eq!(ids(), before, "applications would lose their devices");
+        for id in &before {
+            assert_eq!(rate(*id), new);
+            let format: AudioStreamBasicDescription = value(*id + 1, kAudioStreamPropertyVirtualFormat);
+            assert_eq!(format.mSampleRate, new);
+            let range: AudioValueRange = value(*id, kAudioDevicePropertyAvailableNominalSampleRates);
+            assert_eq!((range.mMinimum, range.mMaximum), (new, new));
+        }
+        assert_eq!(seed(mic) == old, new == RATE, "the clock counts differently");
+        // audio passes as before
+        assert_eq!(io(mixer, WRITE, 5e6 + new, &mut [[0.5; 2]; 64]), 0);
+        let mut heard = [[0.0; 2]; 64];
+        assert_eq!(io(mic, READ, 5e6 + new, &mut heard), 0);
+        assert_eq!(heard, [[0.5; 2]; 64]);
+    }
+    // a new one has the rate at once, and nobody is asked for it
+    assert_eq!(set_text("rate\t96000\nmic\tfast\tFast\n"), 0);
+    assert_eq!(rate(device("busmix:fast")), 96_000.0);
+    stored("rate\t96000\nmic\tfast\tFast\n");
+    assert_eq!(*ASKED.lock().unwrap(), []);
+    let gone = (i.perform_configuration_change)(d, mic, 96_000, null_mut());
+    assert_eq!(gone, kAudioHardwareBadObjectError);
+}
+
 fn told(what: &str, ready: impl Fn(&[(u32, u32)]) -> bool) -> Vec<(u32, u32)> {
     let started = Instant::now();
     loop {
@@ -505,6 +573,10 @@ fn bad_lists_change_nothing() {
         "mic",
         "mic\ta",
         "mic\ta\t",
+        "rate\t",
+        "rate\t12345\nmic\ta\tName",
+        "rate\t48000Hz\n",
+        "mic\ta\tName\nrate\t96000",
         "mic\t\tName",
         "mic\ta\tName\tmore",
         "speaker\ta\tName",

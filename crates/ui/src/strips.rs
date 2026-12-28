@@ -6,7 +6,7 @@ use crate::mixer::{Fader, List, Menu, Mixer, is_waiting, position};
 use busmix_io::engine::Level;
 use busmix_io::{From, Goes, SourcePlace};
 use gpui::{
-    AccessibleAction, AnyElement, Bounds, Context, DispatchPhase, Div, IntoElement, KeyDownEvent, MouseButton,
+    AccessibleAction, Anchor, AnyElement, Bounds, Context, DispatchPhase, Div, IntoElement, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Render, Role, ScrollEvent, SharedString, Stateful,
     Toggled, Window, anchored, canvas, deferred, div, fill, point, prelude::*, px, rgb, size,
 };
@@ -496,6 +496,11 @@ impl Mixer {
         let found = menu.found.as_ref();
         let (title, rows, width) = match menu.list {
             List::Strip(fader) => ("What to do", Some(choices::strip(&self.layout, fader, label)), 300.),
+            List::Sound => {
+                let main = self.status.master.and_then(|b| self.layout.bus(b));
+                let main = main.map_or("the main output", |b| &b.name);
+                ("Buffer and sample rate", Some(choices::sound(self.layout.sound, &self.status, main)), 300.)
+            }
             List::Sources(input) => {
                 let rows = found.map(|(devices, apps)| choices::sources(&self.layout, input, devices, apps, label));
                 ("Sources", rows, 320.)
@@ -540,7 +545,10 @@ impl Mixer {
             .text_size(px(13.))
             .child(div().id("rows").max_h(px(400.)).min_h_0().overflow_y_scroll().flex().flex_col().children(items))
             .children(below);
-        deferred(anchored().snap_to_window_with_margin(px(8.)).child(list)).with_priority(2).into_any_element()
+        // at the bottom of the window it opens upwards
+        let corner = if menu.list == List::Sound { Anchor::BottomLeft } else { Anchor::TopLeft };
+        let list = anchored().anchor(corner).snap_to_window_with_margin(px(8.)).child(list);
+        deferred(list).with_priority(2).into_any_element()
     }
 
     fn row(&self, row: Row, cx: &mut Context<Self>) -> AnyElement {
@@ -553,6 +561,20 @@ impl Mixer {
                 .text_size(px(11.))
                 .text_color(rgb(SECONDARY))
                 .child(text)
+                .into_any_element(),
+            Row::Note(text) => note(text, SECONDARY).into_any_element(),
+            Row::Problem(text) => note(text, PROBLEM).into_any_element(),
+            Row::Off { text, detail } => div()
+                .flex_none()
+                .h(px(28.))
+                .pl(px(28.))
+                .pr(px(8.))
+                .flex()
+                .items_center()
+                .justify_between()
+                .text_color(rgb(OFF))
+                .child(text)
+                .child(div().text_size(px(11.)).max_w(px(140.)).truncate().child(detail))
                 .into_any_element(),
             Row::Line => div().flex_none().h(px(1.)).my(px(1.)).bg(rgb(POPUP_BORDER)).into_any_element(),
             Row::Item { text, detail, chosen, act } => {
@@ -594,9 +616,31 @@ impl Mixer {
     }
 
     /// A line under the strips: what needs attention, or that all is well.
-    fn footer(&self) -> impl IntoElement {
+    fn footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let main = self.status.master.and_then(|b| self.layout.bus(b));
         let main = main.map_or("No output connected".into(), |b| format!("Main output: {}", b.name));
+        let in_use = choices::sound_in_use(self.layout.sound, &self.status);
+        let label = format!("{in_use}: buffer and sample rate");
+        let open = |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+            this.open_menu(List::Sound, window, cx);
+        };
+        let list = self.menu.as_ref().filter(|m| m.list == List::Sound).map(|menu| self.list(menu, cx));
+        let button = self
+            .pressable("sound".into(), Role::Button, label, open, cx)
+            .h(px(21.))
+            .px(px(6.))
+            .flex()
+            .items_center()
+            .rounded(px(4.))
+            .bg(rgb(BUTTON))
+            .hover(|s| s.bg(rgb(HIGHLIGHT)))
+            .focus_visible(|s| s.bg(rgb(HIGHLIGHT)))
+            .text_color(rgb(TEXT))
+            .child(in_use);
+        let sound = div()
+            .relative()
+            .child(button)
+            .children(list.map(|list| div().absolute().top(px(-6.)).left_0().child(list)));
         let (saving, wrong) = match (&self.problem, &self.save_problem, &self.file) {
             (Some(problem), _, _) => (problem.clone(), true),
             (_, Some(problem), _) => (format!("Changes aren't saved: {problem}"), true),
@@ -612,7 +656,7 @@ impl Mixer {
             .justify_between()
             .text_size(px(11.))
             .text_color(rgb(SECONDARY))
-            .child(main)
+            .child(div().flex().items_center().gap(px(12.)).child(main).child(sound))
             .child(div().when(wrong, |d| d.text_color(rgb(PROBLEM))).child(saving))
     }
 
@@ -634,6 +678,11 @@ impl Mixer {
         };
         canvas(|_, _, _| (), listen).absolute().size_0()
     }
+}
+
+fn note(text: String, colour: u32) -> Div {
+    let note = div().flex_none().w_full().pl(px(28.)).pr(px(12.)).pt(px(3.)).pb(px(8.));
+    note.text_size(px(11.)).line_height(px(14.)).text_color(rgb(colour)).child(text)
 }
 
 /// Drawn by us, so that it's dark whatever the system's colours are. The buttons in it are the Mac's.
@@ -718,7 +767,7 @@ impl Render for Mixer {
                     .child(section("Physical buses", PHYSICAL.0, physical))
                     .child(section("Virtual buses", VIRTUAL.0, virtual_)),
             )
-            .child(self.footer())
+            .child(self.footer(cx))
             // under an open list: a click anywhere else only closes it
             .children(self.menu.is_some().then(|| {
                 let close = cx.listener(|this, _: &MouseDownEvent, window, cx| this.close_menu(window, cx));
