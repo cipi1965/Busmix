@@ -4,13 +4,15 @@
 #![cfg(target_os = "macos")]
 
 use busmix_mac_driver::abi::*;
-use busmix_mac_driver::{CABLES, RATE};
+use busmix_mac_driver::host::Host;
+use busmix_mac_driver::{LIST, MAX, RATE};
 use objc2_core_audio::*;
 use objc2_core_audio_types::*;
-use objc2_core_foundation::{CFRetained, CFString};
+use objc2_core_foundation::{CFRetained, CFString, CFType};
 use std::ffi::c_void;
 use std::ptr::{NonNull, null, null_mut};
-use std::sync::OnceLock;
+use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
 type Driver = *const *const Interface;
 
@@ -31,8 +33,70 @@ fn uuid(bytes: Uuid) -> *const c_void {
     unsafe { CFUUIDCreateFromUUIDBytes(null(), InterfaceId(bytes)) }
 }
 
+/// The cables all tests start with: ID, name, microphone.
+const CABLES: [(&str, &str, bool); 4] =
+    [("b1", "Call mic", true), ("b2", "Recording", true), ("in1", "Music", false), ("in2", "Giochi é 🎮", false)];
+
+fn text_of(cables: &[(&str, &str, bool)]) -> String {
+    cables.iter().map(|(id, name, mic)| format!("{}\t{id}\t{name}\n", if *mic { "mic" } else { "out" })).collect()
+}
+
+/// What the plug-in told its host: (object, selector) and the stored list.
+static TOLD: Mutex<Vec<(u32, u32)>> = Mutex::new(vec![]);
+static STORED: Mutex<String> = Mutex::new(String::new());
+
+unsafe extern "C" fn properties_changed(
+    _: *const Host,
+    object: u32,
+    n: u32,
+    addresses: *const AudioObjectPropertyAddress,
+) -> i32 {
+    let addresses = unsafe { std::slice::from_raw_parts(addresses, n as usize) };
+    // like Core Audio, ask for the new value from within
+    addresses.iter().for_each(|a| drop(read(object, a.mSelector, a.mScope)));
+    TOLD.lock().unwrap().extend(addresses.iter().map(|a| (object, a.mSelector)));
+    0
+}
+unsafe extern "C" fn copy_from_storage(_: *const Host, key: *const CFString, out: *mut *const CFType) -> i32 {
+    assert_eq!(unsafe { &*key }.to_string(), "cables");
+    // the first start finds what an earlier one left
+    let text = CFString::from_str(&text_of(&CABLES[..1]));
+    unsafe { *out = CFRetained::into_raw(text).as_ptr().cast() };
+    0
+}
+unsafe extern "C" fn write_to_storage(_: *const Host, key: *const CFString, value: *const CFType) -> i32 {
+    assert_eq!(unsafe { &*key }.to_string(), "cables");
+    *STORED.lock().unwrap() = unsafe { &*value }.downcast_ref::<CFString>().unwrap().to_string();
+    0
+}
+unsafe extern "C" fn delete_from_storage(_: *const Host, _: *const CFString) -> i32 {
+    panic!("nothing is deleted")
+}
+unsafe extern "C" fn request_configuration_change(_: *const Host, _: u32, _: u64, _: *mut c_void) -> i32 {
+    panic!("no device changes its configuration")
+}
+static HOST: Host =
+    Host { properties_changed, copy_from_storage, write_to_storage, delete_from_storage, request_configuration_change };
+
+fn set_text(text: &str) -> i32 {
+    let (d, i) = driver();
+    let text = CFString::from_str(text);
+    let data: *const CFString = &*text;
+    let a = address(LIST, GLOBAL);
+    unsafe { (i.set_property_data)(d, 1, 0, &a, 0, null(), 8, (&raw const data).cast()) }
+}
+
+/// The plug-in for one test at a time, with the usual cables.
+struct Lease(#[allow(dead_code)] MutexGuard<'static, ()>);
+fn lease() -> Lease {
+    static ONE: Mutex<()> = Mutex::new(());
+    let guard = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(set_text(&text_of(&CABLES)), 0);
+    Lease(guard)
+}
+
 /// The plug-in, initialised once like in Core Audio.
-fn plug_in() -> (Driver, &'static Interface) {
+fn driver() -> (Driver, &'static Interface) {
     static DRIVER: OnceLock<usize> = OnceLock::new();
     let driver = *DRIVER.get_or_init(|| unsafe {
         let kind = uuid(TYPE_ID);
@@ -51,7 +115,13 @@ fn plug_in() -> (Driver, &'static Interface) {
         let mut driver: Driver = null();
         assert_eq!(((**unknown).query_interface)(unknown, InterfaceId(DRIVER_ID), &mut driver), 0);
         ((**unknown).release)(unknown);
-        assert_eq!(((**driver).initialize)(driver, null()), 0);
+        assert_eq!(((**driver).initialize)(driver, &HOST), 0);
+        let (mut size, mut left) = (0, null::<c_void>());
+        let a = address(LIST, GLOBAL);
+        let e = ((**driver).get_property_data)(driver, 1, 0, &a, 0, null(), 8, &mut size, (&raw mut left).cast());
+        assert_eq!((e, size), (0, 8));
+        let left = CFRetained::from_raw(NonNull::new(left.cast_mut().cast::<CFString>()).unwrap());
+        assert_eq!(left.to_string(), text_of(&CABLES[..1]), "cables from before");
         driver as usize
     }) as Driver;
     (driver, unsafe { &**driver })
@@ -66,7 +136,7 @@ const OUTPUT: u32 = kAudioObjectPropertyScopeOutput;
 
 /// Reads a property like the host: its size first, then the data.
 fn read(object: u32, selector: u32, scope: u32) -> Result<Vec<u8>, i32> {
-    let (d, i) = plug_in();
+    let (d, i) = driver();
     let a = address(selector, scope);
     unsafe {
         let mut size = 0;
@@ -103,7 +173,7 @@ fn string(object: u32, selector: u32) -> String {
     unsafe { CFRetained::from_raw(NonNull::new(raw).unwrap()) }.to_string()
 }
 fn device(uid: &str) -> u32 {
-    let (d, i) = plug_in();
+    let (d, i) = driver();
     let text = CFString::from_str(uid);
     let qualifier: *const CFString = &*text;
     let (mut id, mut used) = (0u32, 0);
@@ -117,6 +187,7 @@ fn device(uid: &str) -> u32 {
 
 #[test]
 fn every_device_is_described_completely() {
+    let _lease = lease();
     let devices: Vec<u32> = values(1, kAudioPlugInPropertyDeviceList, GLOBAL);
     assert_eq!(devices.len(), CABLES.len() * 2);
     assert_eq!(value::<u32>(1, kAudioObjectPropertyClass), kAudioPlugInClassID);
@@ -126,8 +197,10 @@ fn every_device_is_described_completely() {
         assert_eq!(device(&uid), id);
         let hidden = uid.ends_with(":mixer");
         let input = uid.starts_with("busmix:b") != hidden;
+        let cable = CABLES.iter().find(|c| uid.split(':').nth(1) == Some(c.0)).unwrap();
+        let suffix = if hidden { " (mixer)" } else { "" };
+        assert_eq!(string(id, kAudioObjectPropertyName), format!("{}{suffix}", cable.1));
         assert_eq!(value::<u32>(id, kAudioDevicePropertyIsHidden), hidden as u32, "{uid}");
-        assert!(!string(id, kAudioObjectPropertyName).is_empty());
         for (scope, ours) in [(INPUT, input), (OUTPUT, !input)] {
             let streams: Vec<u32> = values(id, kAudioDevicePropertyStreams, scope);
             assert_eq!(streams.len(), ours as usize, "{uid}");
@@ -187,7 +260,8 @@ fn every_device_is_described_completely() {
 
 #[test]
 fn only_the_one_format_can_be_set() {
-    let (d, i) = plug_in();
+    let _lease = lease();
+    let (d, i) = driver();
     let id = device("busmix:b1");
     let set = |rate: f64, size: u32| unsafe {
         let a = address(kAudioDevicePropertyNominalSampleRate, GLOBAL);
@@ -202,14 +276,15 @@ fn only_the_one_format_can_be_set() {
 
 #[test]
 fn bad_calls_are_refused() {
-    let (d, i) = plug_in();
+    let _lease = lease();
+    let (d, i) = driver();
     let mut unknown: Driver = d;
     unsafe {
         assert_ne!((i.query_interface)(d, InterfaceId([7; 16]), &mut unknown), 0);
         assert!(unknown.is_null());
         assert!(busmix_driver_factory(null(), uuid([7; 16])).is_null());
         let name = address(kAudioObjectPropertyName, GLOBAL);
-        for id in [0, 26, 27, 1000, u32::MAX] {
+        for id in [0, 2, 3, 4, 5, 100_000, u32::MAX] {
             assert_eq!((i.has_property)(d, id, 0, &name), 0);
             assert_eq!(read(id, kAudioObjectPropertyName, GLOBAL), Err(kAudioHardwareBadObjectError));
             assert_eq!((i.start_io)(d, id, 0), kAudioHardwareBadObjectError);
@@ -227,19 +302,21 @@ fn bad_calls_are_refused() {
         let mut two = [0u32; 2];
         let list = address(kAudioPlugInPropertyDeviceList, GLOBAL);
         assert_eq!((i.get_property_data)(d, 1, 0, &list, 0, null(), 9, &mut used, two.as_mut_ptr().cast()), 0);
-        assert_eq!((used, two), (8, [2, 4]));
+        assert_eq!(used, 8);
+        assert_eq!(two, [device("busmix:b1"), device("busmix:b1:mixer")]);
     }
 }
 
 #[test]
 fn the_clock_runs_at_48_khz() {
-    let (d, i) = plug_in();
+    let _lease = lease();
+    let (d, i) = driver();
     let stamp = |id| unsafe {
         let (mut sample, mut host, mut seed) = (0.0, 0, 0);
         assert_eq!((i.get_zero_time_stamp)(d, id, 0, &mut sample, &mut host, &mut seed), 0);
         (sample, host, seed)
     };
-    let (a, b) = (device("busmix:b1"), device("busmix:in3:mixer"));
+    let (a, b) = (device("busmix:b1"), device("busmix:in2:mixer"));
     let first = stamp(a);
     std::thread::sleep(std::time::Duration::from_millis(1100));
     let last = stamp(a);
@@ -255,7 +332,7 @@ fn the_clock_runs_at_48_khz() {
 
 /// One IO operation at a sample time.
 fn io(id: u32, operation: u32, time: f64, audio: &mut [[f32; 2]]) -> i32 {
-    let (d, i) = plug_in();
+    let (d, i) = driver();
     let mut cycle: CycleInfo = unsafe { std::mem::zeroed() };
     cycle.input.mSampleTime = time;
     cycle.output.mSampleTime = time;
@@ -273,9 +350,10 @@ fn io(id: u32, operation: u32, time: f64, audio: &mut [[f32; 2]]) -> i32 {
 
 #[test]
 fn audio_passes_through_every_cable_in_one_direction() {
-    for (n, cable) in CABLES.iter().enumerate() {
-        let (theirs, ours) = (device(cable.uid), device(&format!("{}:mixer", cable.uid)));
-        let (from, to) = if cable.microphone { (ours, theirs) } else { (theirs, ours) };
+    let _lease = lease();
+    for (n, (id, _, microphone)) in CABLES.into_iter().enumerate() {
+        let (theirs, ours) = (device(&format!("busmix:{id}")), device(&format!("busmix:{id}:mixer")));
+        let (from, to) = if microphone { (ours, theirs) } else { (theirs, ours) };
         let mut wrong = [[0.0; 2]; 8];
         assert_ne!(io(from, READ, 0.0, &mut wrong), 0);
         assert_ne!(io(to, WRITE, 0.0, &mut wrong), 0);
@@ -290,13 +368,13 @@ fn audio_passes_through_every_cable_in_one_direction() {
             }
             let mut block = [[9.0; 2]; 512];
             assert_eq!(io(to, READ, 1e6 + heard as f64, &mut block), 0);
-            assert!(block.iter().enumerate().all(|(i, f)| *f == sample(heard + i)), "{} at {heard}", cable.uid);
+            assert!(block.iter().enumerate().all(|(i, f)| *f == sample(heard + i)), "{} at {heard}", id);
             heard += 512;
         }
         // nobody writes any more: silence, not the old audio again
         let mut block = [[9.0; 2]; 512];
         io(to, READ, 1e6 + (written + 16_384) as f64, &mut block);
-        assert!(block.iter().all(|f| *f == [0.0; 2]), "{} repeats itself", cable.uid);
+        assert!(block.iter().all(|f| *f == [0.0; 2]), "{} repeats itself", id);
         // the writer returns much later: only what it writes now
         io(from, WRITE, 2e6, &mut [[0.5; 2]; 256]);
         io(to, READ, 2e6 - 256.0, &mut block);
@@ -310,7 +388,8 @@ fn audio_passes_through_every_cable_in_one_direction() {
 
 #[test]
 fn a_device_runs_while_anyone_uses_it() {
-    let (d, i) = plug_in();
+    let _lease = lease();
+    let (d, i) = driver();
     let id = device("busmix:in2");
     let running = || value::<u32>(id, kAudioDevicePropertyDeviceIsRunning);
     assert_eq!(running(), 0);
@@ -321,4 +400,174 @@ fn a_device_runs_while_anyone_uses_it() {
     (i.stop_io)(d, id, 2);
     (i.stop_io)(d, id, 2);
     assert_eq!(running(), 0);
+}
+
+fn told(what: &str, ready: impl Fn(&[(u32, u32)]) -> bool) -> Vec<(u32, u32)> {
+    let started = Instant::now();
+    loop {
+        let told = TOLD.lock().unwrap().clone();
+        if ready(&told) {
+            return told;
+        }
+        assert!(started.elapsed() < Duration::from_secs(5), "{what}: {told:x?}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+fn stored(text: &str) {
+    let started = Instant::now();
+    while *STORED.lock().unwrap() != text {
+        assert!(started.elapsed() < Duration::from_secs(5), "not stored: {text:?}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn cables_come_go_and_change_names_while_others_run() {
+    let _lease = lease();
+    // wait for what earlier tests caused
+    let marker = [("marker", "x", true)];
+    assert_eq!(set_text(&text_of(&marker)), 0);
+    stored(&text_of(&marker));
+    assert_eq!(set_text(&text_of(&CABLES)), 0);
+    stored(&text_of(&CABLES));
+    assert_eq!(string(1, LIST), text_of(&CABLES));
+    let ids = || -> Vec<u32> { values(1, kAudioPlugInPropertyDeviceList, GLOBAL) };
+    let (before, b1) = (ids(), device("busmix:b1"));
+    let (d, i) = driver();
+    (i.start_io)(d, b1, 1);
+
+    // another name: the same device, and everyone hears of it
+    TOLD.lock().unwrap().clear();
+    let mut cables = CABLES;
+    cables[0].1 = "Team calls";
+    assert_eq!(set_text(&text_of(&cables)), 0);
+    assert_eq!((ids(), device("busmix:b1")), (before.clone(), b1));
+    assert_eq!(string(b1, kAudioObjectPropertyName), "Team calls");
+    let all = told("the name", |t| t.contains(&(b1, kAudioObjectPropertyName)) && t.contains(&(1, LIST)));
+    assert!(!all.contains(&(1, kAudioPlugInPropertyDeviceList)), "the list is the same");
+    assert!(all.contains(&(b1 + 3, kAudioObjectPropertyName)), "the mixer's side too");
+    stored(&text_of(&cables));
+
+    // one goes, one comes
+    TOLD.lock().unwrap().clear();
+    let gone = device("busmix:b2");
+    cables[1] = ("new", "Stream", true);
+    assert_eq!(set_text(&text_of(&cables)), 0);
+    told("the devices", |t| t.contains(&(1, kAudioPlugInPropertyDeviceList)));
+    assert_eq!(device("busmix:b2"), kAudioObjectUnknown);
+    assert_eq!(read(gone, kAudioObjectPropertyName, GLOBAL), Err(kAudioHardwareBadObjectError));
+    assert_eq!((i.stop_io)(d, gone, 1), kAudioHardwareBadObjectError);
+    let new = device("busmix:new");
+    assert!(new != kAudioObjectUnknown && !before.contains(&new), "IDs are never used again");
+    assert_eq!(device("busmix:b1"), b1);
+    assert_eq!(value::<u32>(b1, kAudioDevicePropertyDeviceIsRunning), 1);
+    (i.stop_io)(d, b1, 1);
+
+    // the same ID as an output is another device
+    cables[1].2 = false;
+    assert_eq!(set_text(&text_of(&cables)), 0);
+    let other = device("busmix:new");
+    assert_ne!(other, new);
+    assert_eq!(values::<u32>(other, kAudioDevicePropertyStreams, OUTPUT).len(), 1);
+
+    // many times over, more than there are places
+    for n in 0..300 {
+        let id = format!("n{n}");
+        assert_eq!(set_text(&text_of(&[CABLES[0], (&id, "x", false)])), 0);
+        assert_ne!(device(&format!("busmix:{id}")), kAudioObjectUnknown);
+        assert_eq!((ids().len(), device("busmix:b1")), (4, b1));
+    }
+    let many: Vec<String> = (0..MAX).map(|n| format!("m{n}")).collect();
+    let many: Vec<_> = many.iter().map(|id| (id.as_str(), "x", true)).collect();
+    assert_eq!(set_text(&text_of(&many)), 0);
+    assert_eq!(ids().len(), 2 * MAX);
+    assert_eq!(set_text(""), 0);
+    assert!(ids().is_empty());
+}
+
+#[test]
+fn bad_lists_change_nothing() {
+    let _lease = lease();
+    let long = "x".repeat(65);
+    let many: String = (0..=MAX).map(|n| format!("mic\tm{n}\tx\n")).collect();
+    for bad in [
+        "mic",
+        "mic\ta",
+        "mic\ta\t",
+        "mic\t\tName",
+        "mic\ta\tName\tmore",
+        "speaker\ta\tName",
+        "mic\ta:mixer\tName",
+        "mic\ta b\tName",
+        "mic\ta\tNa\u{7}me",
+        "mic\ta\tOne\nout\ta\tTwo",
+        "mic\ta\tName\n\nmic\tb\tName",
+        &format!("mic\ta\t{long}"),
+        &format!("mic\t{long}\tName"),
+        &many,
+        &"\0".repeat(1_000_000),
+    ] {
+        assert_ne!(set_text(bad), 0, "{:?}", &bad[..bad.len().min(40)]);
+        assert_eq!(string(1, LIST), text_of(&CABLES));
+    }
+    let (d, i) = driver();
+    let a = address(LIST, GLOBAL);
+    let nothing: *const CFString = null();
+    unsafe {
+        assert_ne!((i.set_property_data)(d, 1, 0, &a, 0, null(), 8, null()), 0);
+        assert_ne!((i.set_property_data)(d, 1, 0, &a, 0, null(), 4, (&raw const nothing).cast()), 0);
+        assert_ne!((i.set_property_data)(d, 1, 0, &a, 0, null(), 8, (&raw const nothing).cast()), 0);
+        // only the plug-in has the list
+        assert_ne!((i.set_property_data)(d, device("busmix:b1"), 0, &a, 0, null(), 8, null()), 0);
+        let mut can = 0;
+        assert_eq!((i.is_property_settable)(d, 1, 0, &a, &mut can), 0);
+        assert_eq!(can, 1);
+    }
+    let info: Vec<[u32; 3]> = values(1, kAudioObjectPropertyCustomPropertyInfoList, GLOBAL);
+    assert_eq!(info, [[LIST, u32::from_be_bytes(*b"cfst"), 0]]);
+}
+
+/// Audio and questions on some threads while another keeps changing the cables.
+#[test]
+fn changes_during_audio_are_safe() {
+    let _lease = lease();
+    let until = Instant::now() + Duration::from_secs(2);
+    std::thread::scope(|s| {
+        for _ in 0..3 {
+            s.spawn(|| {
+                let (d, i) = driver();
+                let mut time = 0.0;
+                while Instant::now() < until {
+                    let mut ids = [0u32; 2 * MAX];
+                    let (a, mut used) = (address(kAudioPlugInPropertyDeviceList, GLOBAL), 0);
+                    let size = size_of_val(&ids) as u32;
+                    unsafe { (i.get_property_data)(d, 1, 0, &a, 0, null(), size, &mut used, ids.as_mut_ptr().cast()) };
+                    for id in ids.into_iter().filter(|id| *id != 0) {
+                        // any of these may be gone by now
+                        let mut block = [[0.5f32; 2]; 64];
+                        let mut cycle: CycleInfo = unsafe { std::mem::zeroed() };
+                        cycle.input.mSampleTime = time;
+                        cycle.output.mSampleTime = time;
+                        for operation in [READ, WRITE] {
+                            let block = block.as_mut_ptr().cast();
+                            unsafe { (i.do_io_operation)(d, id, id + 1, 0, operation, 64, &cycle, block, null_mut()) };
+                        }
+                        let (name, mut text) = (address(kAudioObjectPropertyName, GLOBAL), null_mut::<CFString>());
+                        let out = (&raw mut text).cast();
+                        let e = unsafe { (i.get_property_data)(d, id, 0, &name, 0, null(), 8, &mut used, out) };
+                        assert_eq!(e == 0, !text.is_null());
+                        drop(NonNull::new(text).map(|t| unsafe { CFRetained::from_raw(t) }));
+                    }
+                    time += 64.0;
+                }
+            });
+        }
+        let mut n = 0;
+        while Instant::now() < until {
+            n += 1;
+            let (id, name) = (format!("n{}", n % 7), format!("Name {n}"));
+            assert_eq!(set_text(&text_of(&[CABLES[0], (&id, &name, n % 2 == 0), ("b2", &name, true)])), 0);
+        }
+        assert!(n > 100, "{n} changes");
+    });
 }

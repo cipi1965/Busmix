@@ -35,11 +35,12 @@ struct Rig {
 impl Rig {
     fn new(levels: &[f32]) -> Self {
         let controls = Arc::new(Controls::default());
+        (0..8).for_each(|b| controls.open_bus(b));
         let (engine, patch) = engine(RATE, controls.clone());
         let mut rig = Self { engine, patch, controls, inputs: vec![], blocks: 0 };
         for (i, &level) in levels.iter().enumerate() {
             let (tx, rx) = link(RATE, RATE);
-            rig.patch.input(i, Some(rx)).unwrap();
+            rig.patch.source(i, Some((i, rx))).unwrap();
             rig.inputs.push((tx, level));
         }
         rig
@@ -79,6 +80,76 @@ fn routes_sum_into_buses() {
     near(r.settled(3), 0.0);
     r.controls.inputs[0].route(0, false);
     near(r.settled(0), 0.2);
+}
+
+#[test]
+fn sources_are_mixed_into_one_input() {
+    let mut r = Rig::new(&[0.1, 0.2]);
+    let (tx, rx) = link(RATE, RATE);
+    r.patch.source(100, Some((0, rx))).unwrap();
+    r.inputs.push((tx, 0.4));
+    r.controls.inputs[0].route(0, true);
+    near(r.settled(0), 0.5);
+    r.controls.sources[100].set_db(-6.0206);
+    near(r.settled(0), 0.3);
+    r.controls.sources[0].mute.store(true, Relaxed);
+    near(r.settled(0), 0.2);
+    r.controls.inputs[0].level.set_db(-6.0206);
+    near(r.settled(0), 0.1);
+    // moved to another input
+    let (tx, rx) = link(RATE, RATE);
+    r.patch.source(100, Some((1, rx))).unwrap();
+    r.inputs[2].0 = tx;
+    r.controls.inputs[1].route(1, true);
+    near(r.settled(0), 0.0);
+    near(r.settled(1), 0.4);
+}
+
+#[test]
+fn buses_go_to_buses() {
+    let mut r = Rig::new(&[0.1, 0.2]);
+    let c = r.controls.clone();
+    // against their order: 6 to 3 to 0, and 6 straight to 0
+    c.inputs[0].route(6, true);
+    c.inputs[1].route(3, true);
+    assert!(c.send_bus(6, 3, true) && c.send_bus(3, 0, true) && c.send_bus(6, 0, true));
+    near(r.settled(3), 0.3);
+    near(r.settled(0), 0.4);
+    c.buses[3].level.set_db(-6.0206);
+    near(r.settled(0), 0.25);
+    c.buses[6].level.mute.store(true, Relaxed);
+    near(r.settled(0), 0.1);
+    c.buses[6].level.mute.store(false, Relaxed);
+    c.close_bus(3);
+    near(r.settled(0), 0.1);
+    assert!(!c.is_open(3) && !c.buses[6].routed(3) && !c.inputs[1].routed(3));
+    // used again: it starts empty
+    c.open_bus(3);
+    near(r.settled(3), 0.0);
+}
+
+#[test]
+fn loops_are_refused_and_turning_around_never_howls() {
+    let mut r = Rig::new(&[0.1]);
+    let c = r.controls.clone();
+    c.inputs[0].route(0, true);
+    assert!(!c.send_bus(4, 4, true));
+    assert!(c.send_bus(0, 1, true) && c.send_bus(1, 2, true));
+    assert!(!c.send_bus(2, 0, true) && !c.send_bus(1, 0, true) && !c.buses[2].routed(0));
+    assert!(c.send_bus(0, 2, true), "two ways to one bus are no loop");
+    c.send_bus(0, 2, false);
+    near(r.settled(2), 0.1);
+    // faster than the fades
+    c.inputs[0].route(1, true);
+    for n in 0..40 {
+        let (from, to) = if n % 2 == 0 { (1, 0) } else { (0, 1) };
+        assert!(c.send_bus(to, from, false) && c.send_bus(from, to, true));
+        let loudest = r.run(1, Some(n % 2)).iter().map(|f| f[0].abs()).fold(0.0, f32::max);
+        assert!(loudest < 0.21, "{loudest}");
+    }
+    // the last one was 0 to 1
+    near(r.settled(1), 0.2);
+    near(r.settled(0), 0.1);
 }
 
 #[test]
@@ -153,16 +224,19 @@ fn unplugging_goes_silent_and_hands_the_link_back() {
     let mut r = Rig::new(&[0.3]);
     r.controls.inputs[0].route(0, true);
     near(r.settled(0), 0.3);
-    r.patch.input(0, None).unwrap();
+    r.patch.source(0, None).unwrap();
     near(r.settled(0), 0.0);
     assert!(r.patch.collect().is_some());
-    assert_eq!(r.patch.input(INPUTS, None), Err(PatchError::NoSuchSlot));
-    assert_eq!((0..200).filter_map(|_| r.patch.input(0, None).err()).next(), Some(PatchError::Busy));
+    assert_eq!(r.patch.source(SOURCES, None), Err(PatchError::NoSuchSlot));
+    assert_eq!((0..2000).filter_map(|_| r.patch.source(0, None).err()).next(), Some(PatchError::Busy));
 }
 
 #[test]
 fn the_audio_thread_never_allocates() {
     let mut r = Rig::new(&[0.1; INPUTS]);
+    (0..BUSES).for_each(|b| r.controls.open_bus(b));
+    // each bus to all after it, the most there can be without a loop
+    (0..BUSES).for_each(|b| (b + 1..BUSES).for_each(|to| assert!(r.controls.send_bus(b, to, true))));
     r.controls.inputs.iter().for_each(|s| (0..BUSES).for_each(|b| s.route(b, true)));
     let mut receivers = vec![];
     for b in 1..BUSES {
@@ -181,6 +255,10 @@ fn the_audio_thread_never_allocates() {
                 tx.push(std::iter::repeat_n([*level; 2], BLOCK), now);
             }
         }
+        if n == 100 {
+            r.controls.buses[3].level.mute.store(true, Relaxed);
+            r.controls.close_bus(5);
+        }
         r.engine.render(Some(0), &mut out, now);
         receivers.iter_mut().for_each(|rx| rx.pull(&mut pulled, now + 1_000_000));
     }
@@ -193,7 +271,8 @@ fn a_master_of_another_rate_gets_the_same_tone() {
         let controls = Arc::new(Controls::default());
         let (mut engine, mut patch) = engine(RATE, controls.clone());
         let (mut tx, rx) = link(RATE, RATE);
-        patch.input(0, Some(rx)).unwrap();
+        patch.source(0, Some((0, rx))).unwrap();
+        controls.open_bus(0);
         controls.inputs[0].route(0, true);
         let mut master = Master::new(RATE, rate);
         let (mut out, mut sent, mut n) = (vec![], 0usize, 0u64);

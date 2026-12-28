@@ -1,0 +1,85 @@
+//! What the plug-in asks of Core Audio: telling everyone about changes, and keeping the list of cables.
+
+use crate::objects::{self, Cable, Changes};
+use objc2_core_audio::*;
+use objc2_core_foundation::{CFRetained, CFString, CFType};
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicPtr, Ordering::*};
+use std::sync::{Mutex, mpsc};
+
+/// `AudioServerPlugInHostInterface`
+#[repr(C)]
+pub struct Host {
+    pub properties_changed: unsafe extern "C" fn(*const Host, u32, u32, *const AudioObjectPropertyAddress) -> i32,
+    /// The caller releases what it gets
+    pub copy_from_storage: unsafe extern "C" fn(*const Host, *const CFString, *mut *const CFType) -> i32,
+    pub write_to_storage: unsafe extern "C" fn(*const Host, *const CFString, *const CFType) -> i32,
+    pub delete_from_storage: unsafe extern "C" fn(*const Host, *const CFString) -> i32,
+    pub request_configuration_change: unsafe extern "C" fn(*const Host, u32, u64, *mut std::ffi::c_void) -> i32,
+}
+
+static HOST: AtomicPtr<Host> = AtomicPtr::new(std::ptr::null_mut());
+const KEY: &str = "cables";
+
+/// Remembers Core Audio's interface and brings back the cables of the last time.
+///
+/// # Safety
+/// `host` must be null or stay valid.
+pub unsafe fn start(host: *const Host) {
+    HOST.store(host.cast_mut(), Release);
+    let Some(interface) = (unsafe { host.as_ref() }) else { return };
+    let mut stored = std::ptr::null();
+    let key = CFString::from_str(KEY);
+    if unsafe { (interface.copy_from_storage)(host, &*key, &mut stored) } != 0 {
+        return;
+    }
+    let Some(stored) = NonNull::new(stored.cast_mut()) else { return };
+    let stored = unsafe { CFRetained::from_raw(stored) };
+    let text = stored.downcast_ref::<CFString>().map(|t| t.to_string());
+    if let Some(cables) = text.and_then(|t| objects::parse(&t)) {
+        objects::set(cables);
+    }
+}
+
+/// Changes, and the list after each
+type News = mpsc::Sender<(Changes, String)>;
+
+pub fn set(cables: Vec<Cable>) {
+    static NEWS: Mutex<Option<News>> = Mutex::new(None);
+    let mut news = NEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let changes = objects::set(cables);
+    if changes == Changes::default() {
+        return;
+    }
+    // Core Audio may be holding a lock while it sets a property, and telling it may need the same one. One thread
+    // does it all, so that what's stored last is what was set last.
+    let news = news.get_or_insert_with(|| {
+        let (news, all) = mpsc::channel::<(Changes, String)>();
+        std::thread::spawn(move || all.iter().for_each(|(changes, list)| tell(changes, &list)));
+        news
+    });
+    let _ = news.send((changes, objects::list_text()));
+}
+
+fn tell(changes: Changes, list: &str) {
+    let host = HOST.load(Acquire).cast_const();
+    let Some(interface) = (unsafe { host.as_ref() }) else { return };
+    let changed = |object: u32, selectors: &[u32]| {
+        let address = |s: &u32| AudioObjectPropertyAddress {
+            mSelector: *s,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain,
+        };
+        let addresses: Vec<_> = selectors.iter().map(address).collect();
+        unsafe { (interface.properties_changed)(host, object, addresses.len() as u32, addresses.as_ptr()) };
+    };
+    if changes.devices {
+        changed(objects::PLUG_IN, &[kAudioPlugInPropertyDeviceList, kAudioObjectPropertyOwnedObjects]);
+    }
+    for id in changes.renamed {
+        changed(id, &[kAudioObjectPropertyName]);
+    }
+    changed(objects::PLUG_IN, &[objects::LIST]);
+    let (key, text) = (CFString::from_str(KEY), CFString::from_str(list));
+    unsafe { (interface.write_to_storage)(host, &*key, (&raw const *text).cast()) };
+}

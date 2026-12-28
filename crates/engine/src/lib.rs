@@ -1,4 +1,4 @@
-//! The mixer: 8 stereo inputs, 8 stereo outputs (buses), any input to any bus.
+//! The mixer: stereo inputs, each a mix of any number of sources, and buses. Inputs and buses go to any bus.
 //!
 //! One device, the master, calls [`Engine::render`] from its audio callback. Every other device has its own clock
 //! and is joined to the engine by a [`link`], which resamples continuously so that neither side runs dry.
@@ -17,8 +17,10 @@ pub use link::{LinkStats, Receiver, Sender, State, link, link_with};
 pub use master::Master;
 pub use resample::Quality;
 
-pub const INPUTS: usize = 8;
-pub const BUSES: usize = 8;
+/// The most there can be of each. Unused ones cost next to nothing.
+pub const INPUTS: usize = 64;
+pub const BUSES: usize = 64;
+pub const SOURCES: usize = 128;
 
 /// A stereo sample pair.
 pub type Frame = [f32; 2];

@@ -1,4 +1,5 @@
-//! The audio in a cable, addressed by sample time. One thread writes; any number read.
+//! The audio in a cable, addressed by sample time. One thread writes; any number read. Should two write for a moment,
+//! when a cable has just taken the place of another, the audio may be wrong but nothing worse happens.
 
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::*};
 
@@ -24,12 +25,20 @@ impl Ring {
         &self.frames[time.rem_euclid(FRAMES) as usize]
     }
 
+    /// Forgets everything, for another cable.
+    pub fn clear(&self) {
+        self.end.store(i64::MIN, SeqCst);
+        self.start.store(i64::MIN, SeqCst);
+    }
+
     pub fn write(&self, time: i64, input: &[[f32; 2]]) {
         let end = self.end.load(Relaxed);
-        if time > end && time - end < FRAMES / 2 {
+        // `end` may be the lowest number there is, so nothing here may overflow
+        let ahead = time.saturating_sub(end);
+        if (1..FRAMES / 2).contains(&ahead) {
             // the host skipped a little
             (end..time).for_each(|t| self.frame(t).store(0, Relaxed));
-        } else if time > end || time < end - FRAMES / 2 {
+        } else if !(-FRAMES / 2..=0).contains(&ahead) {
             // a new beginning: nothing from before may be heard again
             self.end.store(i64::MIN, SeqCst);
             self.start.store(time, SeqCst);

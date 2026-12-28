@@ -1,5 +1,6 @@
 //! The C interface between Core Audio and the plug-in (CoreAudio/AudioServerPlugIn.h).
 
+use crate::host::{self, Host};
 use crate::objects::{self, Failure, Value};
 use objc2_core_audio::*;
 use objc2_core_audio_types::AudioTimeStamp;
@@ -42,7 +43,7 @@ pub struct Interface {
     pub query_interface: unsafe extern "C" fn(Driver, InterfaceId, *mut Driver) -> i32,
     pub add_ref: extern "C" fn(Driver) -> u32,
     pub release: extern "C" fn(Driver) -> u32,
-    pub initialize: extern "C" fn(Driver, *const c_void) -> i32,
+    pub initialize: unsafe extern "C" fn(Driver, *const Host) -> i32,
     pub create_device: extern "C" fn(Driver, *const c_void, *const c_void, *mut u32) -> i32,
     pub destroy_device: extern "C" fn(Driver, u32) -> i32,
     pub add_device_client: extern "C" fn(Driver, u32, *const c_void) -> i32,
@@ -142,8 +143,9 @@ extern "C" fn release(_: Driver) -> u32 {
     count.unwrap_or(0).saturating_sub(1)
 }
 
-extern "C" fn initialize(_: Driver, _host: *const c_void) -> i32 {
+unsafe extern "C" fn initialize(_: Driver, host: *const Host) -> i32 {
     objects::start_clock();
+    unsafe { host::start(host) };
     0
 }
 
@@ -270,7 +272,7 @@ unsafe extern "C" fn get_property_data(
     0
 }
 
-/// There is one rate and one format, so setting succeeds only for what is already set.
+/// Besides the list of cables: there is one rate and one format, so setting succeeds only for what is already set.
 unsafe extern "C" fn set_property_data(
     _: Driver,
     object: u32,
@@ -286,6 +288,19 @@ unsafe extern "C" fn set_property_data(
         Err(e) => return e,
     };
     let selector = unsafe { (*address).mSelector };
+    if (object, selector) == (objects::PLUG_IN, objects::LIST) {
+        if data.is_null() || size as usize != size_of::<*const CFString>() {
+            return kAudioHardwareBadPropertySizeError;
+        }
+        let text = unsafe { data.cast::<*const CFString>().read_unaligned().as_ref() };
+        return match text.and_then(|t| objects::parse(&t.to_string())) {
+            Some(cables) => {
+                host::set(cables);
+                0
+            }
+            None => ILLEGAL,
+        };
+    }
     let Value::Bytes { bytes, .. } = value else {
         return UNSUPPORTED;
     };
@@ -337,7 +352,7 @@ unsafe extern "C" fn will_do_io_operation(
     will: *mut u8,
     in_place: *mut u8,
 ) -> i32 {
-    let Some(input) = objects::is_input(device) else {
+    let Some((input, _)) = objects::audio(device) else {
         return kAudioHardwareBadObjectError;
     };
     let does = operation == if input { READ } else { WRITE };
@@ -370,7 +385,7 @@ unsafe extern "C" fn do_io_operation(
     buffer: *mut c_void,
     _: *mut c_void,
 ) -> i32 {
-    let Some(input) = objects::is_input(device) else {
+    let Some((input, ring)) = objects::audio(device) else {
         return kAudioHardwareBadObjectError;
     };
     if stream != device + 1 {
@@ -380,7 +395,6 @@ unsafe extern "C" fn do_io_operation(
         return ILLEGAL;
     };
     let audio = unsafe { std::slice::from_raw_parts_mut(buffer.cast::<[f32; 2]>(), frames as usize) };
-    let ring = objects::ring(device);
     match operation {
         READ if input => ring.read(cycle.input.mSampleTime as i64, audio),
         WRITE if !input => ring.write(cycle.output.mSampleTime as i64, audio),

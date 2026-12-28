@@ -3,36 +3,137 @@
 use crate::ring::Ring;
 use objc2_core_audio::*;
 use objc2_core_audio_types::*;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
+use std::sync::{Mutex, MutexGuard};
 
 pub const RATE: f64 = 48_000.0;
 /// Frames between the clock's reference points. At least 10923.
 const PERIOD: u32 = 16_384;
-const PLUG_IN: AudioObjectID = 1;
+pub const PLUG_IN: AudioObjectID = 1;
 const MAIN: u32 = kAudioObjectPropertyElementMain;
+/// The most cables there can be
+pub const MAX: usize = 64;
 
+/// A property of the plug-in: the list of cables, as text. Setting it adds, removes and renames devices.
+pub const LIST: u32 = u32::from_be_bytes(*b"bmxl");
+const CF_STRING: u32 = u32::from_be_bytes(*b"cfst");
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct Cable {
-    /// The UID of the device applications see. The mixer's side has `:mixer` after it.
-    pub uid: &'static str,
-    pub name: &'static str,
+    /// Never changes, so that applications recognise the device under a new name. The UID of the device they see is
+    /// `busmix:` and this; the mixer's side has `:mixer` after it.
+    pub id: String,
+    pub name: String,
     /// Applications record from it, rather than play to it
     pub microphone: bool,
 }
 
-pub const CABLES: [Cable; 6] = [
-    Cable { uid: "busmix:b1", name: "Busmix B1", microphone: true },
-    Cable { uid: "busmix:b2", name: "Busmix B2", microphone: true },
-    Cable { uid: "busmix:b3", name: "Busmix B3", microphone: true },
-    Cable { uid: "busmix:in1", name: "Busmix In 1", microphone: false },
-    Cable { uid: "busmix:in2", name: "Busmix In 2", microphone: false },
-    Cable { uid: "busmix:in3", name: "Busmix In 3", microphone: false },
-];
+/// One line for each cable: `mic` or `out`, its ID and its name, with tabs in between. None if anything is wrong.
+pub fn parse(text: &str) -> Option<Vec<Cable>> {
+    let mut ids = HashSet::new();
+    let cable = |line: &str| {
+        let mut parts = line.split('\t');
+        let (kind, id, name) = (parts.next()?, parts.next()?, parts.next()?);
+        let microphone = match kind {
+            "mic" => true,
+            "out" => false,
+            _ => return None,
+        };
+        let known = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+        let valid = parts.next().is_none()
+            && (1..=64).contains(&id.len())
+            && id.chars().all(known)
+            && (1..=64).contains(&name.chars().count())
+            && !name.chars().any(char::is_control)
+            && ids.insert(id.to_owned());
+        valid.then(|| Cable { id: id.into(), name: name.into(), microphone })
+    };
+    // more than any valid list needs
+    if text.len() > MAX * 400 {
+        return None;
+    }
+    let cables: Option<Vec<_>> = text.lines().map(cable).collect();
+    cables.filter(|c| c.len() <= MAX)
+}
 
-static RINGS: [Ring; CABLES.len()] = [const { Ring::new() }; CABLES.len()];
-static RUNNING: [AtomicU32; CABLES.len() * 2] = [const { AtomicU32::new(0) }; CABLES.len() * 2];
+/// Where a cable's audio is. Audio threads read only this, never the names.
+struct Slot {
+    /// 0 if free, otherwise its number (see `Side`) times 2, plus 1 for a microphone
+    state: AtomicU32,
+    running: [AtomicU32; 2],
+    ring: Ring,
+}
+static SLOTS: [Slot; MAX] =
+    [const { Slot { state: AtomicU32::new(0), running: [const { AtomicU32::new(0) }; 2], ring: Ring::new() } }; MAX];
 static CLOCK_START: AtomicU64 = AtomicU64::new(0);
 
-/// Devices have even IDs from 2, each followed by its stream.
+/// The cables there are, in the order of the list.
+struct Cables {
+    all: Vec<(u32, Cable)>,
+    /// How many there ever were
+    count: u32,
+}
+static CABLES: Mutex<Cables> = Mutex::new(Cables { all: vec![], count: 0 });
+
+fn cables() -> MutexGuard<'static, Cables> {
+    CABLES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn list_text() -> String {
+    let line = |(_, c): &(u32, Cable)| format!("{}\t{}\t{}\n", if c.microphone { "mic" } else { "out" }, c.id, c.name);
+    cables().all.iter().map(line).collect()
+}
+
+/// What Core Audio has to hear about after a change.
+#[derive(Default, PartialEq)]
+pub struct Changes {
+    pub devices: bool,
+    /// The devices and streams with another name
+    pub renamed: Vec<AudioObjectID>,
+}
+
+/// Makes the cables those of a list. Cables with the same ID and kind stay, and so does all audio in them.
+pub fn set(list: Vec<Cable>) -> Changes {
+    let mut now = cables();
+    let mut changes = Changes::default();
+    let mut old = std::mem::take(&mut now.all);
+    let before: Vec<u32> = old.iter().map(|(n, _)| *n).collect();
+    let mut kept = vec![];
+    for cable in list {
+        let same = old.iter().position(|(_, c)| c.id == cable.id && c.microphone == cable.microphone);
+        let number = same.map(|i| {
+            let (number, was) = old.swap_remove(i);
+            if was.name != cable.name {
+                let sides = [false, true].map(|mixer| Side { number, mixer, microphone: cable.microphone });
+                changes.renamed.extend(sides.iter().flat_map(|s| [s.device(), s.device() + 1]));
+            }
+            number
+        });
+        kept.push((number, cable));
+    }
+    for (number, _) in old {
+        SLOTS[number as usize % MAX].state.store(0, SeqCst);
+    }
+    for (number, cable) in kept {
+        let number = number.or_else(|| {
+            // Always a new number, so that Core Audio never takes one device for another. The slot follows from it.
+            let next =
+                (1..=MAX as u32).map(|n| now.count + n).find(|n| SLOTS[*n as usize % MAX].state.load(SeqCst) == 0)?;
+            now.count = next;
+            let slot = &SLOTS[next as usize % MAX];
+            slot.running.iter().for_each(|r| r.store(0, SeqCst));
+            slot.ring.clear();
+            slot.state.store(next * 2 + cable.microphone as u32, SeqCst);
+            Some(next)
+        });
+        now.all.extend(number.map(|n| (n, cable)));
+    }
+    changes.devices = before != now.all.iter().map(|(n, _)| *n).collect::<Vec<_>>();
+    changes
+}
+
+/// A cable has four objects, from 2 on: the device applications see, its stream, and the same for the mixer.
 #[derive(Clone, Copy, PartialEq)]
 enum Object {
     PlugIn,
@@ -43,43 +144,59 @@ enum Object {
 /// One end of a cable.
 #[derive(Clone, Copy, PartialEq)]
 struct Side {
-    cable: usize,
+    /// Counts all cables there ever were, from 1
+    number: u32,
+    microphone: bool,
     mixer: bool,
 }
 
 impl Side {
-    fn index(self) -> usize {
-        self.cable * 2 + self.mixer as usize
-    }
     fn device(self) -> AudioObjectID {
-        2 + 2 * self.index() as u32
+        2 + 4 * self.number + 2 * self.mixer as u32
+    }
+    fn slot(self) -> &'static Slot {
+        &SLOTS[self.number as usize % MAX]
     }
     fn input(self) -> bool {
-        CABLES[self.cable].microphone != self.mixer
+        self.microphone != self.mixer
     }
-    fn uid(self) -> String {
-        format!("{}{}", CABLES[self.cable].uid, if self.mixer { ":mixer" } else { "" })
+    /// Something of its cable, unless that has just been removed.
+    fn cable(self, f: impl Fn(&Cable) -> String) -> Result<String, Failure> {
+        let cables = cables();
+        cables.all.iter().find(|(n, _)| *n == self.number).map(|(_, c)| f(c)).ok_or(Failure::Object)
     }
-    fn name(self) -> String {
-        format!("{}{}", CABLES[self.cable].name, if self.mixer { " (mixer)" } else { "" })
+    fn uid(self) -> Result<String, Failure> {
+        self.cable(|c| uid(c, self.mixer))
+    }
+    fn name(self) -> Result<String, Failure> {
+        self.cable(|c| format!("{}{}", c.name, if self.mixer { " (mixer)" } else { "" }))
     }
 }
 
-fn sides() -> impl Iterator<Item = Side> {
-    (0..CABLES.len()).flat_map(|cable| [false, true].map(|mixer| Side { cable, mixer }))
+fn uid(cable: &Cable, mixer: bool) -> String {
+    format!("busmix:{}{}", cable.id, if mixer { ":mixer" } else { "" })
+}
+
+fn sides() -> Vec<(Side, String)> {
+    let cables = cables();
+    let both = |(number, c): &(u32, Cable)| {
+        [false, true].map(|mixer| (Side { number: *number, microphone: c.microphone, mixer }, uid(c, mixer)))
+    };
+    cables.all.iter().flat_map(both).collect()
 }
 
 fn object(id: AudioObjectID) -> Option<Object> {
     if id == PLUG_IN {
         return Some(Object::PlugIn);
     }
-    let index = (id.checked_sub(2)? / 2) as usize;
-    let side = Side { cable: index / 2, mixer: index % 2 == 1 };
-    (side.cable < CABLES.len()).then_some(if id.is_multiple_of(2) {
-        Object::Device(side)
-    } else {
-        Object::Stream(side)
-    })
+    let index = id.checked_sub(2)?;
+    let number = index / 4;
+    let state = SLOTS[number as usize % MAX].state.load(Acquire);
+    if number == 0 || state / 2 != number {
+        return None;
+    }
+    let side = Side { number, microphone: state % 2 == 1, mixer: index & 2 != 0 };
+    Some(if index.is_multiple_of(2) { Object::Device(side) } else { Object::Stream(side) })
 }
 
 fn device(id: AudioObjectID) -> Option<Side> {
@@ -92,16 +209,13 @@ fn device(id: AudioObjectID) -> Option<Side> {
 pub fn is_device(id: AudioObjectID) -> bool {
     device(id).is_some()
 }
-pub fn is_input(id: AudioObjectID) -> Option<bool> {
-    device(id).map(Side::input)
-}
-/// The audio of a valid device's cable.
-pub fn ring(id: AudioObjectID) -> &'static Ring {
-    &RINGS[(id as usize - 2) / 4]
+/// Whether a device records, and its cable's audio.
+pub fn audio(id: AudioObjectID) -> Option<(bool, &'static Ring)> {
+    device(id).map(|side| (side.input(), &side.slot().ring))
 }
 pub fn count_running(id: AudioObjectID, start: bool) -> bool {
     let Some(side) = device(id) else { return false };
-    let count = &RUNNING[side.index()];
+    let count = &side.slot().running[side.mixer as usize];
     let _ = count.try_update(Relaxed, Relaxed, |n| Some(if start { n + 1 } else { n.saturating_sub(1) }));
     true
 }
@@ -231,34 +345,34 @@ fn layout() -> StereoLayout {
 pub fn get(id: AudioObjectID, address: &AudioObjectPropertyAddress, uid: Option<&str>) -> Result<Value, Failure> {
     let object = object(id).ok_or(Failure::Object)?;
     let selector = address.mSelector;
-    let common = match selector {
-        kAudioObjectPropertyManufacturer => Some(text("Busmix")),
-        kAudioObjectPropertyCustomPropertyInfoList => Some(list::<AudioServerPlugInCustomPropertyInfo>(&[])),
-        _ => None,
-    };
-    if let Some(value) = common {
-        return Ok(value);
+    match (selector, object) {
+        (kAudioObjectPropertyManufacturer, _) => return Ok(text("Busmix")),
+        // the selector, and the types of its data and its qualifier
+        (kAudioObjectPropertyCustomPropertyInfoList, Object::PlugIn) => return Ok(one([LIST, CF_STRING, 0])),
+        (kAudioObjectPropertyCustomPropertyInfoList, _) => return Ok(list::<[u32; 3]>(&[])),
+        _ => {}
     }
     match object {
         Object::PlugIn => plug_in(selector, uid),
         Object::Device(side) => device_property(side, address),
-        Object::Stream(side) => stream(side, selector).ok_or(Failure::Property),
+        Object::Stream(side) => stream(side, selector),
     }
 }
 
 fn plug_in(selector: u32, uid: Option<&str>) -> Result<Value, Failure> {
-    let devices = || list(&sides().map(Side::device).collect::<Vec<_>>());
+    let devices = || list(&sides().iter().map(|(s, _)| s.device()).collect::<Vec<_>>());
     Ok(match selector {
         kAudioObjectPropertyBaseClass => one(kAudioObjectClassID),
         kAudioObjectPropertyClass => one(kAudioPlugInClassID),
         kAudioObjectPropertyOwner => one(kAudioObjectUnknown),
         kAudioObjectPropertyName => text("Busmix"),
+        LIST => text(list_text()),
         kAudioObjectPropertyOwnedObjects | kAudioPlugInPropertyDeviceList => devices(),
         kAudioPlugInPropertyBoxList | kAudioPlugInPropertyClockDeviceList => list::<AudioObjectID>(&[]),
         kAudioPlugInPropertyResourceBundle => text(""),
         kAudioPlugInPropertyTranslateUIDToDevice => {
             let uid = uid.ok_or(Failure::Qualifier)?;
-            one(sides().find(|s| s.uid() == uid).map_or(kAudioObjectUnknown, Side::device))
+            one(sides().iter().find(|(_, u)| u == uid).map_or(kAudioObjectUnknown, |(s, _)| s.device()))
         }
         _ => return Err(Failure::Property),
     })
@@ -274,20 +388,20 @@ fn device_property(side: Side, address: &AudioObjectPropertyAddress) -> Result<V
         kAudioObjectPropertyBaseClass => one(kAudioObjectClassID),
         kAudioObjectPropertyClass => one(kAudioDeviceClassID),
         kAudioObjectPropertyOwner => one(PLUG_IN),
-        kAudioObjectPropertyName => text(side.name()),
+        kAudioObjectPropertyName => text(side.name()?),
         kAudioObjectPropertyElementName if address.mElement != MAIN => {
             text(if address.mElement == 1 { "Left" } else { "Right" })
         }
         kAudioObjectPropertyOwnedObjects | kAudioDevicePropertyStreams => list(streams),
         kAudioObjectPropertyControlList => list::<AudioObjectID>(&[]),
-        kAudioDevicePropertyDeviceUID => text(side.uid()),
+        kAudioDevicePropertyDeviceUID => text(side.uid()?),
         kAudioDevicePropertyModelUID => text("busmix:cable"),
         kAudioDevicePropertyTransportType => one(kAudioDeviceTransportTypeVirtual),
         kAudioDevicePropertyRelatedDevices => list(&[side.device()]),
         // the same for all our devices: they run on one clock
         kAudioDevicePropertyClockDomain => one(0x6275_736d_u32),
         kAudioDevicePropertyDeviceIsAlive => one(1u32),
-        kAudioDevicePropertyDeviceIsRunning => one((RUNNING[side.index()].load(Relaxed) > 0) as u32),
+        kAudioDevicePropertyDeviceIsRunning => one((side.slot().running[side.mixer as usize].load(Relaxed) > 0) as u32),
         kAudioDevicePropertyDeviceCanBeDefaultDevice => one((ours && !side.mixer) as u32),
         kAudioDevicePropertyDeviceCanBeDefaultSystemDevice => one((ours && !side.mixer && !side.input()) as u32),
         kAudioDevicePropertyLatency | kAudioDevicePropertySafetyOffset => one(0u32),
@@ -302,13 +416,13 @@ fn device_property(side: Side, address: &AudioObjectPropertyAddress) -> Result<V
     })
 }
 
-fn stream(side: Side, selector: u32) -> Option<Value> {
-    Some(match selector {
+fn stream(side: Side, selector: u32) -> Result<Value, Failure> {
+    Ok(match selector {
         kAudioObjectPropertyBaseClass => one(kAudioObjectClassID),
         kAudioObjectPropertyClass => one(kAudioStreamClassID),
         kAudioObjectPropertyOwner => one(side.device()),
         kAudioObjectPropertyOwnedObjects => list::<AudioObjectID>(&[]),
-        kAudioObjectPropertyName => text(side.name()),
+        kAudioObjectPropertyName => text(side.name()?),
         kAudioStreamPropertyIsActive => one(1u32),
         kAudioStreamPropertyDirection => one(side.input() as u32),
         kAudioStreamPropertyTerminalType => one(match (side.mixer, side.input()) {
@@ -322,14 +436,14 @@ fn stream(side: Side, selector: u32) -> Option<Value> {
         kAudioStreamPropertyAvailableVirtualFormats | kAudioStreamPropertyAvailablePhysicalFormats => {
             one(AudioStreamRangedDescription { format: format(), rates: rates() })
         }
-        _ => return None,
+        _ => return Err(Failure::Property),
     })
 }
 
 pub fn settable(selector: u32) -> bool {
     matches!(
         selector,
-        kAudioDevicePropertyNominalSampleRate
+        LIST | kAudioDevicePropertyNominalSampleRate
             | kAudioStreamPropertyVirtualFormat
             | kAudioStreamPropertyPhysicalFormat
             | kAudioStreamPropertyIsActive
