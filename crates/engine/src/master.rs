@@ -8,41 +8,47 @@ pub struct Master {
     /// None if the rates are the same
     resampler: Option<Resampler>,
     rendered: Box<[Frame]>,
+    pairs: usize,
 }
 
 impl Master {
-    pub fn new(engine_rate: u32, device_rate: u32) -> Self {
+    /// For a device with so many pairs of channels.
+    pub fn new(engine_rate: u32, device_rate: u32, pairs: usize) -> Self {
         let step = engine_rate as f64 / device_rate as f64;
         Self {
             step,
             fraction: 0.0,
-            resampler: (engine_rate != device_rate).then(|| Resampler::new(Quality::HIGH, step)),
-            rendered: vec![[0.0; 2]; (MAX_BLOCK as f64 * step) as usize + 2].into(),
+            resampler: (engine_rate != device_rate).then(|| Resampler::new(Quality::HIGH, step, pairs)),
+            rendered: vec![[0.0; 2]; ((MAX_BLOCK as f64 * step) as usize + 2) * pairs].into(),
+            pairs,
         }
     }
 
-    /// Fills `out` with a bus (or silence), making the engine mix exactly as much as that takes.
-    pub fn render(&mut self, engine: &mut Engine, bus: Option<usize>, out: &mut [Frame], now_ns: u64) {
+    /// Fills `out` with what goes to an output, making the engine mix exactly as much as that takes. The pairs of each
+    /// frame come one after the other.
+    pub fn render(&mut self, engine: &mut Engine, output: usize, out: &mut [Frame], now_ns: u64) {
         let Some(resampler) = &mut self.resampler else {
-            return engine.render(bus, out, now_ns);
+            return engine.render(Some(output), out, self.pairs, now_ns);
         };
-        for out in out.chunks_mut(MAX_BLOCK) {
+        for out in out.chunks_mut(MAX_BLOCK * self.pairs) {
             // counted the same way as below, so that rounding can't make them differ
             let mut fraction = self.fraction;
             let mut needed = 0;
-            for _ in 0..out.len() {
+            for _ in 0..out.len() / self.pairs {
                 fraction += self.step;
                 needed += fraction as usize;
                 fraction = fraction.fract();
             }
-            let rendered = &mut self.rendered[..needed];
-            engine.render(bus, rendered, now_ns);
-            let mut next = rendered.iter();
-            for frame in out {
+            let rendered = &mut self.rendered[..needed * self.pairs];
+            engine.render(Some(output), rendered, self.pairs, now_ns);
+            let mut next = rendered.chunks_exact(self.pairs);
+            for frame in out.chunks_exact_mut(self.pairs) {
                 self.fraction += self.step;
-                next.by_ref().take(self.fraction as usize).for_each(|f| resampler.push(*f));
+                next.by_ref().take(self.fraction as usize).for_each(|f| resampler.push(|pair| f[pair]));
                 self.fraction = self.fraction.fract();
-                *frame = resampler.sample(self.fraction);
+                for (pair, frame) in frame.iter_mut().enumerate() {
+                    *frame = resampler.sample(pair, self.fraction);
+                }
             }
         }
     }

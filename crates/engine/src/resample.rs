@@ -20,7 +20,7 @@ pub(crate) struct Resampler {
     phases: usize,
     /// `phases + 1` rows of `taps` coefficients
     table: Box<[f32]>,
-    /// The last `taps` frames, stored twice so that they're always contiguous
+    /// For each pair, the last `taps` frames, stored twice so that they're always contiguous
     history: Box<[Frame]>,
     at: usize,
 }
@@ -36,7 +36,7 @@ fn bessel_i0(x: f64) -> f64 {
 
 impl Resampler {
     /// `step`: input frames per output frame.
-    pub fn new(quality: Quality, step: f64) -> Self {
+    pub fn new(quality: Quality, step: f64, pairs: usize) -> Self {
         // going down in rate, a longer filter removes what the lower rate can't carry
         let stretch = step.max(1.0);
         let taps = ((quality.taps as f64 * stretch).ceil() as usize).next_multiple_of(4);
@@ -56,7 +56,7 @@ impl Resampler {
             let sum: f64 = raw.iter().sum();
             row.iter_mut().zip(raw).for_each(|(c, r)| *c = (r / sum) as f32);
         }
-        Self { taps, phases, table: table.into(), history: vec![[0.0; 2]; taps * 2].into(), at: 0 }
+        Self { taps, phases, table: table.into(), history: vec![[0.0; 2]; taps * 2 * pairs].into(), at: 0 }
     }
 
     /// Frames between a sample going in and coming out.
@@ -68,22 +68,27 @@ impl Resampler {
         self.history.fill([0.0; 2]);
     }
 
+    /// Takes the next frame of each pair.
     #[inline]
-    pub fn push(&mut self, frame: Frame) {
-        self.history[self.at] = frame;
-        self.history[self.at + self.taps] = frame;
+    pub fn push(&mut self, mut next: impl FnMut(usize) -> Frame) {
+        for (pair, history) in self.history.chunks_exact_mut(2 * self.taps).enumerate() {
+            let frame = next(pair);
+            history[self.at] = frame;
+            history[self.at + self.taps] = frame;
+        }
         self.at = (self.at + 1) % self.taps;
     }
 
-    /// The signal `fraction` (0 to 1) of a frame after the middle of the history.
+    /// A pair's signal `fraction` (0 to 1) of a frame after the middle of the history.
     #[inline]
-    pub fn sample(&self, fraction: f64) -> Frame {
+    pub fn sample(&self, pair: usize, fraction: f64) -> Frame {
         let phase = fraction * self.phases as f64;
         let row = (phase as usize).min(self.phases - 1);
         let blend = (phase - row as f64) as f32;
         let rows = &self.table[row * self.taps..(row + 2) * self.taps];
         let (a, b) = rows.split_at(self.taps);
-        let history = &self.history[self.at..self.at + self.taps];
+        let first = 2 * self.taps * pair + self.at;
+        let history = &self.history[first..first + self.taps];
         // four independent sums, so the compiler can use vector instructions
         let mut sums = [[0f32; 2]; 4];
         for ((h, a), b) in
@@ -105,16 +110,16 @@ mod tests {
 
     /// Signal to error ratio in dB of a sine resampled by `step`, after fitting its level and phase.
     fn quality_db(cycles_per_input: f64, step: f64) -> f64 {
-        let mut r = Resampler::new(Quality::HIGH, step);
+        let mut r = Resampler::new(Quality::HIGH, step, 1);
         let (mut position, mut next, mut out) = (0f64, 0u64, vec![]);
         for _ in 0..20_000 {
             position += step;
             while position >= 1.0 {
-                r.push([(next as f64 * cycles_per_input * 2.0 * PI).sin() as f32; 2]);
+                r.push(|_| [(next as f64 * cycles_per_input * 2.0 * PI).sin() as f32; 2]);
                 next += 1;
                 position -= 1.0;
             }
-            out.push(r.sample(position)[0] as f64);
+            out.push(r.sample(0, position)[0] as f64);
         }
         let out = &out[2000..];
         let w = cycles_per_input * step * 2.0 * PI;

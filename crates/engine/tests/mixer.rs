@@ -23,6 +23,13 @@ static ALLOCATOR: Counting = Counting;
 const BLOCK: usize = 480;
 const RATE: u32 = 48_000;
 
+/// Connects a source that has a feed of its own.
+fn source(patch: &mut Patch, index: usize, to: Option<(usize, Receiver)>) -> Result<(), PatchError> {
+    let (input, rx) = to.unzip();
+    patch.feed(index.min(FEEDS - 1), rx)?;
+    patch.source(index, input.map(|input| (input, index, Tap::from_device(&[0, 1], 2))))
+}
+
 /// An engine whose inputs each send a constant level, driven by a simulated clock.
 struct Rig {
     engine: Engine,
@@ -40,7 +47,9 @@ impl Rig {
         let mut rig = Self { engine, patch, controls, inputs: vec![], blocks: 0 };
         for (i, &level) in levels.iter().enumerate() {
             let (tx, rx) = link(RATE, RATE);
-            rig.patch.source(i, Some((i, rx))).unwrap();
+            source(&mut rig.patch, i, Some((i, rx))).unwrap();
+            let first = Tap::to_device(2, &[0, 1]);
+            (0..8).for_each(|b| rig.patch.bus(b, Some((b, first))).unwrap());
             rig.inputs.push((tx, level));
         }
         rig
@@ -54,7 +63,7 @@ impl Rig {
             for (tx, level) in &mut self.inputs {
                 tx.push(std::iter::repeat_n([*level, -*level], BLOCK), now);
             }
-            self.engine.render(master, &mut out, now);
+            self.engine.render(master, &mut out, 1, now);
             all.extend(&out);
         }
         all
@@ -86,7 +95,7 @@ fn routes_sum_into_buses() {
 fn sources_are_mixed_into_one_input() {
     let mut r = Rig::new(&[0.1, 0.2]);
     let (tx, rx) = link(RATE, RATE);
-    r.patch.source(100, Some((0, rx))).unwrap();
+    source(&mut r.patch, 100, Some((0, rx))).unwrap();
     r.inputs.push((tx, 0.4));
     r.controls.inputs[0].route(0, true);
     near(r.settled(0), 0.5);
@@ -98,7 +107,7 @@ fn sources_are_mixed_into_one_input() {
     near(r.settled(0), 0.1);
     // moved to another input
     let (tx, rx) = link(RATE, RATE);
-    r.patch.source(100, Some((1, rx))).unwrap();
+    source(&mut r.patch, 100, Some((1, rx))).unwrap();
     r.inputs[2].0 = tx;
     r.controls.inputs[1].route(1, true);
     near(r.settled(0), 0.0);
@@ -228,17 +237,12 @@ fn meters_show_peaks_once() {
     let mut r = Rig::new(&[0.5]);
     r.controls.inputs[0].route(2, true);
     r.settled(2);
-    near(
-        r.controls.inputs[0].level.take_peaks().map(|p| p).into_iter().enumerate().fold([0.0; 2], |mut a, (i, p)| {
-            a[i] = if i == 0 { p } else { -p };
-            a
-        }),
-        0.5,
-    );
+    let peaks = r.controls.inputs[0].level.take_peaks();
+    assert!(peaks[..2].iter().all(|p| (p - 0.5).abs() < 1e-3) && peaks[2..] == [0.0; 6], "{peaks:?}");
     assert!(r.controls.buses[2].level.take_peaks()[0] > 0.49);
-    assert_eq!(r.controls.buses[2].level.take_peaks(), [0.0; 2]);
+    assert_eq!(r.controls.buses[2].level.take_peaks(), [0.0; CHANNELS]);
     assert!(r.controls.buses[2].level.take_remote_peaks()[0] > 0.49, "the other reader's are still there");
-    assert_eq!(r.controls.buses[2].level.take_remote_peaks(), [0.0; 2]);
+    assert_eq!(r.controls.buses[2].level.take_remote_peaks(), [0.0; CHANNELS]);
 }
 
 #[test]
@@ -253,7 +257,7 @@ fn a_bus_feeds_another_device_and_no_master_is_needed() {
     let mut r = Rig::new(&[0.3]);
     r.controls.inputs[0].route(5, true);
     let (tx, mut rx) = link(RATE, RATE);
-    r.patch.bus(5, Some(tx)).unwrap();
+    r.patch.output(5, Some(tx)).unwrap();
     let mut out = [[0.0; 2]; BLOCK];
     for _ in 0..40 {
         assert!(r.run(1, None).iter().all(|f| *f == [0.0; 2]));
@@ -267,11 +271,11 @@ fn unplugging_goes_silent_and_hands_the_link_back() {
     let mut r = Rig::new(&[0.3]);
     r.controls.inputs[0].route(0, true);
     near(r.settled(0), 0.3);
-    r.patch.source(0, None).unwrap();
+    r.patch.feed(0, None).unwrap();
     near(r.settled(0), 0.0);
     assert!(r.patch.collect().is_some());
     assert_eq!(r.patch.source(SOURCES, None), Err(PatchError::NoSuchSlot));
-    assert_eq!((0..2000).filter_map(|_| r.patch.source(0, None).err()).next(), Some(PatchError::Busy));
+    assert_eq!((0..5000).filter_map(|_| r.patch.source(0, None).err()).next(), Some(PatchError::Busy));
 }
 
 #[test]
@@ -303,6 +307,8 @@ fn effects_come_before_the_fader() {
 fn the_audio_thread_never_allocates() {
     let mut r = Rig::new(&[0.1; INPUTS]);
     (0..BUSES).for_each(|b| r.controls.open_bus(b));
+    (0..INPUTS).for_each(|i| r.controls.inputs[i].width.set(2 + i % 4 * 2));
+    (0..BUSES).for_each(|b| r.controls.buses[b].width.set(2 + b / 2 % 4 * 2));
     // each bus to all after it, the most there can be without a loop
     (0..BUSES).for_each(|b| (b + 1..BUSES).for_each(|to| assert!(r.controls.send_bus(b, to, true))));
     r.controls.inputs.iter().for_each(|s| (0..BUSES).for_each(|b| s.route(b, true)));
@@ -317,7 +323,8 @@ fn the_audio_thread_never_allocates() {
     let mut receivers = vec![];
     for b in 1..BUSES {
         let (tx, rx) = link(RATE, 44_100);
-        r.patch.bus(b, Some(tx)).unwrap();
+        r.patch.output(b, Some(tx)).unwrap();
+        r.patch.bus(b, Some((b, Tap::to_device(2 + b / 2 % 4 * 2, &[0, 1])))).unwrap();
         receivers.push(rx);
     }
     let mut out = vec![[0.0; 2]; BLOCK];
@@ -334,9 +341,12 @@ fn the_audio_thread_never_allocates() {
         if n == 100 {
             r.controls.buses[3].level.mute.store(true, Relaxed);
             r.controls.close_bus(5);
+            r.controls.inputs[7].width.set(2);
+            r.controls.buses[9].width.set(8);
+            r.controls.inputs[3].routes.set_grid(4, Some(Grid::default()));
             effects(false);
         }
-        r.engine.render(Some(0), &mut out, now);
+        r.engine.render(Some(0), &mut out, 1, now);
         receivers.iter_mut().for_each(|rx| rx.pull(&mut pulled, now + 1_000_000));
     }
     assert_eq!(USES.get(), before);
@@ -348,10 +358,11 @@ fn a_master_of_another_rate_gets_the_same_tone() {
         let controls = Arc::new(Controls::default());
         let (mut engine, mut patch) = engine(RATE, controls.clone());
         let (mut tx, rx) = link(RATE, RATE);
-        patch.source(0, Some((0, rx))).unwrap();
+        source(&mut patch, 0, Some((0, rx))).unwrap();
+        patch.bus(0, Some((0, Tap::to_device(2, &[0, 1])))).unwrap();
         controls.open_bus(0);
         controls.inputs[0].route(0, true);
-        let mut master = Master::new(RATE, rate);
+        let mut master = Master::new(RATE, rate, 1);
         let (mut out, mut sent, mut n) = (vec![], 0usize, 0u64);
         let mut block = [[0.0; 2]; 512];
         while out.len() < rate as usize * 4 {
@@ -362,7 +373,7 @@ fn a_master_of_another_rate_gets_the_same_tone() {
                 tx.push((0..BLOCK).map(|i| [tone(i) * 0.5; 2]), ((sent + BLOCK) as f64 / RATE as f64 * 1e9) as u64);
                 sent += BLOCK;
             }
-            master.render(&mut engine, Some(0), &mut block, now);
+            master.render(&mut engine, 0, &mut block, now);
             out.extend(block.map(|f| f[0]));
         }
         // a sine follows x[n+1] = k x[n] - x[n-1]

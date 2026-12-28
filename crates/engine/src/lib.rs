@@ -1,4 +1,5 @@
-//! The mixer: stereo inputs, each a mix of any number of sources, and buses. Inputs and buses go to any bus.
+//! The mixer: inputs, each a mix of any number of sources, and buses. Inputs and buses go to any bus, through a grid that
+//! says which channels go where. A strip has 1 to 4 pairs of channels.
 //!
 //! One device, the master, calls [`Engine::render`] from its audio callback. Every other device has its own clock
 //! and is joined to the engine by a [`link`], which resamples continuously so that neither side runs dry.
@@ -8,25 +9,36 @@
 mod controls;
 mod effects;
 mod engine;
+mod grid;
 mod insert;
 mod link;
 mod master;
 mod resample;
+mod tap;
 
 pub use controls::{Bus, Controls, Level, Routes, Strip};
 pub use effects::{Compressor, Effects, Equalizer, Gate, Param};
 pub use engine::{Disconnected, Engine, MAX_BLOCK, Patch, PatchError, engine};
+pub use grid::{Cell, Grid};
 pub use insert::{Insert, Seam};
-pub use link::{LinkStats, Receiver, Sender, State, link, link_with};
+pub use link::{LinkStats, Receiver, Sender, State, direct, link, link_wide, link_with};
 pub use master::Master;
 pub use resample::Quality;
+pub use tap::Tap;
 
 /// The most there can be of each. Unused ones cost next to nothing.
 pub const INPUTS: usize = 64;
 pub const BUSES: usize = 64;
 pub const SOURCES: usize = 128;
+/// Devices, applications and others that sources take their sound from
+pub const FEEDS: usize = SOURCES;
 
-/// A stereo sample pair.
+/// The most pairs of channels a strip can have, and a device.
+pub const PAIRS: usize = 4;
+pub const CHANNELS: usize = 2 * PAIRS;
+pub const DEVICE_PAIRS: usize = 32;
+
+/// A pair of samples: of a strip's channels 1 and 2, or 3 and 4, and so on.
 pub type Frame = [f32; 2];
 
 /// Nanoseconds on a monotonic clock shared by every device.

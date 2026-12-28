@@ -1,0 +1,267 @@
+//! Strips with more than two channels, and devices that several strips share.
+
+use busmix_engine::*;
+use std::sync::Arc;
+
+const RATE: u32 = 48_000;
+const BLOCK: usize = 480;
+
+/// One device with many channels, which all have a level of their own, and one it plays to.
+struct Rig {
+    engine: Engine,
+    patch: Patch,
+    controls: Arc<Controls>,
+    device: Sender,
+    levels: Vec<f32>,
+    pairs: usize,
+    blocks: u64,
+}
+
+impl Rig {
+    /// The channels of the input device have the levels 0.01, 0.02 and so on. The output has so many pairs.
+    fn new(channels: usize, pairs: usize) -> Self {
+        let controls = Arc::new(Controls::default());
+        let (engine, mut patch) = engine(RATE, controls.clone());
+        let (device, rx) = direct(RATE, channels.div_ceil(2));
+        patch.feed(0, Some(rx)).unwrap();
+        let levels = (0..channels.next_multiple_of(2)).map(|c| if c < channels { level(c) } else { 0.0 }).collect();
+        Self { engine, patch, controls, device, levels, pairs, blocks: 0 }
+    }
+    fn input(&mut self, input: usize, width: usize, channels: &[usize]) {
+        self.controls.inputs[input].width.set(width);
+        self.patch.source(input, Some((input, 0, Tap::from_device(channels, width)))).unwrap();
+    }
+    fn bus(&mut self, bus: usize, width: usize, channels: &[usize]) {
+        if !self.controls.is_open(bus) {
+            self.controls.open_bus(bus);
+        }
+        self.controls.buses[bus].width.set(width);
+        self.patch.bus(bus, Some((0, Tap::to_device(width, channels)))).unwrap();
+    }
+    fn block(&mut self) -> Vec<Frame> {
+        self.blocks += 1;
+        let now = self.blocks * 10_000_000;
+        let frame: Vec<Frame> = self.levels.chunks(2).map(|p| [p[0], p[1]]).collect();
+        self.device.push((0..BLOCK * frame.len()).map(|i| frame[i % frame.len()]), now);
+        let mut out = vec![[9.0; 2]; BLOCK * self.pairs];
+        self.engine.render(Some(0), &mut out, self.pairs, now);
+        out
+    }
+    /// What each channel of the output has in the end
+    fn settled(&mut self) -> Vec<f32> {
+        let out = (0..30).map(|_| self.block()).last().unwrap();
+        out[out.len() - self.pairs..].as_flattened().to_vec()
+    }
+    fn expect(&mut self, wanted: &[f32]) {
+        let got = self.settled();
+        assert!(got.iter().zip(wanted).all(|(a, b)| (a - b).abs() < 1e-4), "{got:?} instead of {wanted:?}");
+        assert!(got[wanted.len()..].iter().all(|x| *x == 0.0), "{got:?} has more than {wanted:?}");
+    }
+}
+
+/// Of a channel, counted from 0
+fn level(channel: usize) -> f32 {
+    (channel + 1) as f32 / 100.0
+}
+
+#[test]
+fn every_channel_goes_through_every_width() {
+    for width in [2, 4, 6, 8] {
+        let all: Vec<_> = (0..width).collect();
+        let mut r = Rig::new(8, 4);
+        r.input(0, width, &all);
+        r.bus(0, width, &all);
+        r.controls.inputs[0].route(0, true);
+        let wanted: Vec<_> = all.iter().map(|c| level(*c)).collect();
+        r.expect(&wanted);
+        let peaks = [r.controls.inputs[0].level.take_peaks(), r.controls.buses[0].level.take_peaks()];
+        for peaks in peaks {
+            assert!((0..CHANNELS).all(|c| (peaks[c] - wanted.get(c).unwrap_or(&0.0)).abs() < 1e-4), "{peaks:?}");
+        }
+        // through another bus
+        r.bus(1, width, &[]);
+        r.controls.inputs[0].route(0, false);
+        r.controls.inputs[0].route(1, true);
+        assert!(r.controls.send_bus(1, 0, true));
+        r.expect(&wanted);
+        // the faders move all of them
+        r.controls.inputs[0].level.set_db(-6.0206);
+        r.controls.buses[0].level.set_db(-6.0206);
+        r.expect(&wanted.iter().map(|w| w / 4.0).collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn every_crossing_of_the_grid() {
+    let all = [0, 1, 2, 3, 4, 5, 6, 7];
+    let mut r = Rig::new(8, 4);
+    r.input(0, 8, &all);
+    r.bus(0, 8, &all);
+    r.bus(1, 8, &[]);
+    let c = r.controls.clone();
+    c.inputs[0].route(0, true);
+    for from in 0..CHANNELS {
+        for to in 0..CHANNELS {
+            let mut grid = Grid::default();
+            grid.set(from, to, Cell { on: true, db: -6.0 });
+            c.inputs[0].routes.set_grid(0, Some(grid));
+            let mut wanted = [0.0; CHANNELS];
+            wanted[to] = level(from) * 10f32.powf(-0.3);
+            r.expect(&wanted);
+        }
+    }
+    // from bus to bus as well: turned around
+    c.inputs[0].routes.set_grid(0, None);
+    c.inputs[0].route(0, false);
+    c.inputs[0].route(1, true);
+    let mut grid = Grid::default();
+    (0..CHANNELS).for_each(|i| grid.set(i, 7 - i, Cell { on: true, db: 0.0 }));
+    c.buses[1].routes.set_grid(0, Some(grid));
+    assert!(c.send_bus(1, 0, true));
+    r.expect(&all.map(|i| level(7 - i)));
+    // the route's own level works on all of it
+    c.buses[1].routes.set_db(0, -6.0206);
+    r.expect(&all.map(|i| level(7 - i) / 2.0));
+    assert_eq!(c.buses[1].routes.grid(0), Some(grid));
+    c.close_bus(0);
+    c.open_bus(0);
+    assert_eq!(c.buses[1].routes.grid(0), None, "something new in its place starts as usual");
+}
+
+#[test]
+fn other_widths_fold_and_lose_nothing() {
+    let three = 10f32.powf(-3.0 / 20.0);
+    let six = 10f32.powf(-6.0 / 20.0);
+    let mut r = Rig::new(8, 4);
+    r.input(0, 6, &[0, 1, 2, 3, 4, 5]);
+    r.bus(0, 2, &[0, 1]);
+    r.controls.inputs[0].route(0, true);
+    let both = 0.03 * three + 0.04 * six;
+    r.expect(&[0.01 + both + 0.05 * three, 0.02 + both + 0.06 * three]);
+    r.input(0, 4, &[0, 1, 2, 3]);
+    r.expect(&[0.04, 0.06]);
+    // two channels into eight
+    r.input(0, 2, &[0, 1]);
+    r.bus(0, 8, &[0, 1, 2, 3, 4, 5, 6, 7]);
+    r.expect(&[0.01, 0.02]);
+}
+
+#[test]
+fn strips_share_a_device() {
+    // two inputs and two buses on one interface: 1 and 2, and 3 and 4
+    let mut r = Rig::new(4, 2);
+    r.input(0, 2, &[0, 1]);
+    r.input(1, 2, &[2, 3]);
+    r.bus(0, 2, &[0, 1]);
+    r.bus(1, 2, &[2, 3]);
+    let c = r.controls.clone();
+    c.inputs[0].route(1, true);
+    c.inputs[1].route(0, true);
+    r.expect(&[0.03, 0.04, 0.01, 0.02]);
+    // both on the same channels are mixed
+    r.bus(1, 2, &[0, 1]);
+    r.expect(&[0.04, 0.06]);
+    // one channel for both sides, and both sides in one
+    r.input(0, 2, &[3]);
+    r.input(1, 2, &[1, 2]);
+    r.bus(0, 2, &[3]);
+    r.bus(1, 2, &[2, 0]);
+    r.expect(&[0.04, 0.0, 0.04, 0.025]);
+}
+
+#[test]
+fn channels_a_device_lacks_are_silent() {
+    let mut r = Rig::new(3, 1);
+    r.input(0, 4, &[2, 3, 4, 5]);
+    r.bus(0, 4, &[0, 1, 2, 3]);
+    r.controls.inputs[0].route(0, true);
+    r.expect(&[0.03, 0.0]);
+}
+
+#[test]
+fn a_wide_link_keeps_its_channels_together() {
+    // other clocks and rates, through eight pairs and a master of another rate
+    let (mut tx, rx) = link_wide(44_100, RATE, 8);
+    let controls = Arc::new(Controls::default());
+    let (mut engine, mut patch) = engine(RATE, controls.clone());
+    patch.feed(3, Some(rx)).unwrap();
+    let channels = [15, 14, 9, 8, 4, 5, 1, 0];
+    controls.inputs[0].width.set(8);
+    patch.source(0, Some((0, 3, Tap::from_device(&channels, 8)))).unwrap();
+    controls.open_bus(0);
+    controls.buses[0].width.set(8);
+    controls.inputs[0].route(0, true);
+    patch.bus(0, Some((2, Tap::to_device(8, &[0, 1, 2, 3, 4, 5, 6, 7])))).unwrap();
+    let (to, mut second) = link_wide(RATE, 96_000, 4);
+    patch.output(2, Some(to)).unwrap();
+    let mut master = Master::new(RATE, 96_000, 4);
+    let mut out = vec![[0.0; 2]; 960 * 4];
+    let mut sent = 0;
+    for n in 1..300u64 {
+        let now = n * 10_000_000;
+        // a tone, louder in each channel
+        let frame = |i: usize| ((i as f64 * 441.0 / 44_100.0 * std::f64::consts::TAU).sin()) as f32;
+        let pairs = (0..441 * 8).map(|i| [level(i % 8 * 2), level(i % 8 * 2 + 1)].map(|l| l * frame(sent + i / 8)));
+        tx.push(pairs, now);
+        sent += 441;
+        for followed in [false, true] {
+            match followed {
+                false => master.render(&mut engine, 2, &mut out, now),
+                true => second.pull(&mut out, now + 1_000_000),
+            }
+            if n < 100 {
+                continue;
+            }
+            for frame in out.chunks(4) {
+                let first = frame[0][0] / level(15);
+                for (c, sample) in frame.as_flattened().iter().enumerate() {
+                    assert!((sample - first * level(channels[c])).abs() < 1e-5, "channel {c}: {frame:?}");
+                }
+            }
+            let peak = out.iter().step_by(4).fold(0f32, |p, f| p.max(f[0].abs()));
+            assert!((peak - 0.16).abs() < 1e-3, "{peak}");
+        }
+    }
+    assert_eq!((second.stats().underruns(), second.stats().resyncs()), (0, 0));
+}
+
+#[test]
+fn changes_dont_click_and_effects_keep_the_balance() {
+    let all = [0, 1, 2, 3, 4, 5, 6, 7];
+    let mut r = Rig::new(8, 4);
+    r.levels.iter_mut().for_each(|l| *l *= 5.0);
+    r.input(0, 8, &all);
+    r.bus(0, 8, &all);
+    let c = r.controls.clone();
+    c.inputs[0].route(0, true);
+    r.settled();
+    let mut before = r.settled();
+    for change in 0..4 {
+        let mut grid = c.inputs[0].routes.grid(0).unwrap_or(Grid::usual(8, 8));
+        match change {
+            0 => grid.set(7, 0, Cell { on: true, db: 0.0 }),
+            1 => grid.set(6, 6, Cell { on: false, db: 0.0 }),
+            2 => grid.set(7, 0, Cell { on: true, db: -20.0 }),
+            _ => grid = Grid::usual(8, 8),
+        }
+        c.inputs[0].routes.set_grid(0, Some(grid));
+        for _ in 0..30 {
+            for frame in r.block().chunks(4) {
+                let frame = frame.as_flattened();
+                let step = frame.iter().zip(&before).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+                assert!(step < 0.003, "a step of {step}");
+                before.copy_from_slice(frame);
+            }
+        }
+    }
+    // only channel 8 is above the threshold, but all go down with it
+    let compressor = &c.inputs[0].effects.compressor;
+    compressor.threshold.set(-10.0);
+    compressor.ratio.set(4.0);
+    compressor.on.store(true, std::sync::atomic::Ordering::Relaxed);
+    (0..5).for_each(|_| drop(r.settled()));
+    let got = r.settled();
+    let down = got[7] / 0.4;
+    assert!((0.8..0.9).contains(&down), "{down}");
+    assert!(all.iter().all(|i| (got[*i] - 5.0 * level(*i) * down).abs() < 1e-3), "{got:?}");
+}

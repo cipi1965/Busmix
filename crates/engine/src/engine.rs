@@ -1,6 +1,8 @@
 use crate::effects::Chain;
+use crate::grid::{Gains, Grid};
 use crate::insert::{Insert, Inserted};
-use crate::{BUSES, Controls, Frame, INPUTS, Receiver, SOURCES, Sender};
+use crate::tap::{Tap, add_part};
+use crate::{BUSES, CHANNELS, Controls, DEVICE_PAIRS, FEEDS, Frame, INPUTS, PAIRS, Receiver, SOURCES, Sender};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -11,9 +13,10 @@ const RAMP: usize = 32;
 const RAMP_SECONDS: f32 = 0.005;
 
 enum Change {
-    /// With the input it's part of
-    Source(usize, Option<(usize, Receiver)>),
-    Bus(usize, Option<Sender>),
+    Feed(usize, Option<Receiver>),
+    Source(usize, Option<(usize, usize, Tap)>),
+    Output(usize, Option<Sender>),
+    Bus(usize, Option<(usize, Tap)>),
     /// Inputs, then buses
     Insert(usize, Option<Box<dyn Insert>>),
 }
@@ -35,20 +38,29 @@ pub enum PatchError {
 }
 
 impl Patch {
-    /// Sets where a source's audio comes from, and the input it's mixed into.
-    pub fn source(&mut self, index: usize, to: Option<(usize, Receiver)>) -> Result<(), PatchError> {
-        let valid = index < SOURCES && to.as_ref().is_none_or(|(input, _)| *input < INPUTS);
+    /// Sets where sound comes from: a device or an application, with all its channels.
+    pub fn feed(&mut self, index: usize, from: Option<Receiver>) -> Result<(), PatchError> {
+        self.send(index < FEEDS, Change::Feed(index, from))
+    }
+    /// Sets the input a source is mixed into, the feed it's from, and which of its channels.
+    pub fn source(&mut self, index: usize, to: Option<(usize, usize, Tap)>) -> Result<(), PatchError> {
+        let valid = index < SOURCES && to.is_none_or(|(input, feed, _)| input < INPUTS && feed < FEEDS);
         self.send(valid, Change::Source(index, to))
     }
-    /// Sets where a bus goes, besides the master output.
-    pub fn bus(&mut self, index: usize, sink: Option<Sender>) -> Result<(), PatchError> {
-        self.send(index < BUSES, Change::Bus(index, sink))
+    /// Sets where the sound of an output goes, unless it's the master.
+    pub fn output(&mut self, index: usize, to: Option<Sender>) -> Result<(), PatchError> {
+        self.send(index < BUSES, Change::Output(index, to))
     }
-    /// Sets what an input's sound goes through, after its effects.
+    /// Sets the output a bus goes to, and which of its channels. Several can go to the same.
+    pub fn bus(&mut self, index: usize, to: Option<(usize, Tap)>) -> Result<(), PatchError> {
+        let valid = index < BUSES && to.is_none_or(|(output, _)| output < BUSES);
+        self.send(valid, Change::Bus(index, to))
+    }
+    /// Sets what an input's sound goes through, after its effects. Not while it has more than 2 channels.
     pub fn input_insert(&mut self, index: usize, insert: Option<Box<dyn Insert>>) -> Result<(), PatchError> {
         self.send(index < INPUTS, Change::Insert(index, insert))
     }
-    /// Sets what a bus's sound goes through, before its fader.
+    /// Sets what a bus's sound goes through, before its fader. Not while it has more than 2 channels.
     pub fn bus_insert(&mut self, index: usize, insert: Option<Box<dyn Insert>>) -> Result<(), PatchError> {
         self.send(index < BUSES, Change::Insert(INPUTS + index, insert))
     }
@@ -65,60 +77,91 @@ impl Patch {
     }
 }
 
+/// A buffer for each pair of a strip
+type Wide = [Box<[Frame]>; PAIRS];
+/// How much of each channel of a strip is in each of a bus now, on its way to what the controls say
+type Mixed = [[f32; CHANNELS]; CHANNELS];
+
 pub struct Engine {
     controls: Arc<Controls>,
     changes: rtrb::Consumer<Change>,
     returned: rtrb::Producer<Change>,
-    sources: Box<[Option<(usize, Receiver)>]>,
-    /// The sources of each input, a bit each
-    members: [u128; INPUTS],
+    feeds: Box<[Option<Receiver>]>,
+    sources: Box<[Option<(usize, usize, Tap)>]>,
+    /// The sources of each feed, a bit each
+    members: Box<[u128]>,
     source_gains: [f32; SOURCES],
     effects: Box<[Chain]>,
-    sinks: Box<[Option<Sender>]>,
-    /// Inputs, then buses
-    inserts: Box<[Inserted]>,
+    outputs: Box<[Option<Sender>]>,
+    taps: Box<[Option<(usize, Tap)>]>,
     rate: u32,
-    /// How much of each input is in each bus now, on its way to what the controls say
-    sends: Box<[[f32; BUSES]]>,
-    bus_sends: Box<[[f32; BUSES]]>,
-    /// The buses each bus is still in, though it may be on its way out
-    sounding: [u64; BUSES],
+    smoothing: f32,
+    gains: Gains,
+    /// What there is of each strip: inputs, then buses
+    strips: Box<[Strip]>,
     bus_gains: [f32; BUSES],
     was_open: u64,
-    smoothing: f32,
-    source: Box<[Frame]>,
-    input: Box<[Frame]>,
-    mix: Box<[Box<[Frame]>]>,
+    /// The pairs of a feed, one after the other
+    feed: Box<[Frame]>,
+    inputs: Box<[Wide]>,
+    mix: Box<[Wide]>,
+    /// The pairs of each frame for an output
+    out: Box<[Frame]>,
+}
+
+struct Strip {
+    insert: Inserted,
+    /// Its pairs in the last block
+    pairs: usize,
+    /// The buses it's in, though it may be on its way out of some
+    sounding: u64,
+    /// For each bus
+    sends: Box<[Mixed]>,
+}
+
+impl Strip {
+    /// Jumps to silence.
+    fn reset(&mut self) {
+        self.insert.reset();
+        bits(std::mem::take(&mut self.sounding)).for_each(|b| self.sends[b] = Default::default());
+    }
 }
 
 pub fn engine(rate: u32, controls: Arc<Controls>) -> (Engine, Patch) {
-    const CHANGES: usize = 2 * (SOURCES + INPUTS + 2 * BUSES);
+    const CHANGES: usize = 2 * (FEEDS + SOURCES + INPUTS + 3 * BUSES);
     let (change, changes) = rtrb::RingBuffer::new(CHANGES);
     // room for everything that can be on its way back
     let (returned, collect) = rtrb::RingBuffer::new(2 * CHANGES);
-    let block = || -> Box<[Frame]> { vec![[0.0; 2]; MAX_BLOCK].into() };
+    // only what's used of them takes memory
+    let block = |pairs| -> Box<[Frame]> { vec![[0.0; 2]; MAX_BLOCK * pairs].into() };
+    let strip = || Strip { insert: Inserted::default(), pairs: 0, sounding: 0, sends: silent_sends() };
     let engine = Engine {
         controls,
         changes,
         returned,
-        sources: (0..SOURCES).map(|_| None).collect(),
-        members: [0; INPUTS],
+        feeds: (0..FEEDS).map(|_| None).collect(),
+        sources: vec![None; SOURCES].into(),
+        members: vec![0; FEEDS].into(),
         source_gains: [0.0; SOURCES],
         effects: (0..INPUTS).map(|_| Chain::new(rate)).collect(),
-        sinks: (0..BUSES).map(|_| None).collect(),
-        inserts: (0..INPUTS + BUSES).map(|_| Inserted::default()).collect(),
+        outputs: (0..BUSES).map(|_| None).collect(),
+        taps: vec![None; BUSES].into(),
         rate,
-        sends: vec![[0.0; BUSES]; INPUTS].into(),
-        bus_sends: vec![[0.0; BUSES]; BUSES].into(),
-        sounding: [0; BUSES],
+        smoothing: 1.0 - (-(RAMP as f32) / (RAMP_SECONDS * rate as f32)).exp(),
+        gains: Gains::new(),
+        strips: (0..INPUTS + BUSES).map(|_| strip()).collect(),
         bus_gains: [1.0; BUSES],
         was_open: 0,
-        smoothing: 1.0 - (-(RAMP as f32) / (RAMP_SECONDS * rate as f32)).exp(),
-        source: block(),
-        input: block(),
-        mix: (0..BUSES).map(|_| block()).collect(),
+        feed: block(DEVICE_PAIRS),
+        inputs: (0..INPUTS).map(|_| std::array::from_fn(|_| block(1))).collect(),
+        mix: (0..BUSES).map(|_| std::array::from_fn(|_| block(1))).collect(),
+        out: block(DEVICE_PAIRS),
     };
     (engine, Patch { changes: change, returned: collect })
+}
+
+fn silent_sends() -> Box<[Mixed]> {
+    vec![[[0.0; CHANNELS]; CHANNELS]; BUSES].into()
 }
 
 /// The numbers of the bits that are set.
@@ -130,19 +173,20 @@ fn bits(mut set: u64) -> impl Iterator<Item = usize> {
     })
 }
 
-fn peaks(frames: &[Frame]) -> [f32; 2] {
+fn peaks(frames: &[Frame]) -> Frame {
     frames.iter().fold([0.0; 2], |p, f| [p[0].max(f[0].abs()), p[1].max(f[1].abs())])
 }
 
 impl Engine {
-    /// Mixes the next frames, needed at `now_ns`. `out` gets the bus `master`, or silence without one.
-    pub fn render(&mut self, master: Option<usize>, out: &mut [Frame], now_ns: u64) {
+    /// Mixes the next frames, needed at `now_ns`. `out` gets what goes to the output `master`, or silence without one. It
+    /// has so many pairs; those of each frame come one after the other.
+    pub fn render(&mut self, master: Option<usize>, out: &mut [Frame], pairs: usize, now_ns: u64) {
         self.take_changes();
-        for block in out.chunks_mut(MAX_BLOCK) {
-            self.block(block.len(), now_ns);
-            match master.and_then(|m| self.mix.get(m)) {
-                Some(mix) => block.copy_from_slice(&mix[..block.len()]),
-                None => block.fill([0.0; 2]),
+        for block in out.chunks_mut(MAX_BLOCK * pairs) {
+            self.block(block.len() / pairs, now_ns);
+            block.fill([0.0; 2]);
+            if let Some(master) = master {
+                collect(&self.taps, &self.mix, master, block, pairs);
             }
         }
     }
@@ -154,73 +198,138 @@ impl Engine {
                 return;
             };
             let old = match change {
+                Change::Feed(i, new) => {
+                    let old = Change::Feed(i, std::mem::replace(&mut self.feeds[i], new));
+                    self.use_pairs(i);
+                    old
+                }
                 Change::Source(i, new) => {
-                    let input = new.as_ref().map(|(input, _)| *input);
                     let old = std::mem::replace(&mut self.sources[i], new);
-                    if let Some((input, _)) = &old {
-                        self.members[*input] &= !(1 << i);
+                    if let Some((_, feed, _)) = old {
+                        self.members[feed] &= !(1 << i);
+                        self.use_pairs(feed);
                     }
-                    if let Some(input) = input {
-                        self.members[input] |= 1 << i;
+                    if let Some((_, feed, _)) = new {
+                        self.members[feed] |= 1 << i;
+                        self.use_pairs(feed);
                         // jump: it wasn't heard before
                         self.source_gains[i] = self.controls.sources[i].target();
                     }
                     Change::Source(i, old)
                 }
-                Change::Bus(i, new) => Change::Bus(i, std::mem::replace(&mut self.sinks[i], new)),
-                Change::Insert(i, new) => Change::Insert(i, self.inserts[i].replace(new)),
+                Change::Output(i, new) => Change::Output(i, std::mem::replace(&mut self.outputs[i], new)),
+                Change::Bus(i, new) => Change::Bus(i, std::mem::replace(&mut self.taps[i], new)),
+                Change::Insert(i, new) => Change::Insert(i, self.strips[i].insert.replace(new)),
             };
             let _ = self.returned.push(old);
         }
     }
 
+    /// Tells a feed which of its pairs the sources want.
+    fn use_pairs(&mut self, feed: usize) {
+        if let Some(receiver) = &mut self.feeds[feed] {
+            let taps = self.sources.iter().flatten().filter(|s| s.1 == feed);
+            receiver.used = taps.fold(0, |used, s| used | s.2.used);
+        }
+    }
+
+    /// Mixes the sources of all feeds into their inputs. Returns the inputs that have any, a bit each.
+    fn take_feeds(&mut self, frames: usize, now_ns: u64) -> u64 {
+        let controls = &*self.controls;
+        let mut live = 0u64;
+        for (receiver, members) in self.feeds.iter_mut().zip(&self.members) {
+            let Some(receiver) = receiver.as_mut().filter(|_| *members != 0) else { continue };
+            let (pairs, used) = (receiver.pairs(), receiver.used);
+            let feed = &mut self.feed;
+            // one bad sample from a device must not poison every bus
+            receiver.run(frames, now_ns, |i, pair, frame| {
+                feed[pair * MAX_BLOCK + i] = frame.map(|s| if s.is_finite() { s } else { 0.0 });
+            });
+            let mut left = *members;
+            while left != 0 {
+                let n = left.trailing_zeros() as usize;
+                left &= left - 1;
+                let Some((input, _, tap)) = &self.sources[n] else { continue };
+                let (strip, level) = (&controls.inputs[*input], &controls.sources[n]);
+                let mixed = &mut self.inputs[*input];
+                if live & 1 << input == 0 {
+                    live |= 1 << input;
+                    mixed[..strip.width.pairs()].iter_mut().for_each(|p| p[..frames].fill([0.0; 2]));
+                }
+                let target = level.target();
+                tap.each(|from, to, sides, gain| {
+                    if from < pairs && used & 1 << from != 0 {
+                        let peaks = peaks(&feed[from * MAX_BLOCK..][..frames]).map(|p| p * target * gain);
+                        level.add_peaks(
+                            to,
+                            sides.map_or(peaks, |(a, b)| if b == 0 { [peaks[a], 0.0] } else { [0.0, peaks[a]] }),
+                        );
+                    }
+                });
+                let now = &mut self.source_gains[n];
+                if *now == 0.0 && target == 0.0 {
+                    continue;
+                }
+                for start in (0..frames).step_by(RAMP) {
+                    let length = RAMP.min(frames - start);
+                    let (first, last) = step(now, target, self.smoothing);
+                    let slope = (last - first) / length as f32;
+                    tap.each(|from, to, sides, gain| {
+                        if from < pairs {
+                            let from = &feed[from * MAX_BLOCK + start..][..length];
+                            let to = mixed[to][start..start + length].iter_mut();
+                            add_part(from, to, sides, |i| (first + slope * (i + 1) as f32) * gain);
+                        }
+                    });
+                }
+            }
+        }
+        live
+    }
+
     fn block(&mut self, frames: usize, now_ns: u64) {
+        self.note_widths();
+        let live = self.take_feeds(frames, now_ns);
         let controls = &*self.controls;
         let open = controls.open_buses();
-        self.mix.iter_mut().for_each(|bus| bus[..frames].fill([0.0; 2]));
-        let solo = controls.inputs.iter().zip(&self.members).any(|(s, m)| *m != 0 && s.solo.load(Relaxed));
+        for b in bits(open) {
+            let pairs = controls.buses[b].width.pairs();
+            self.mix[b][..pairs].iter_mut().for_each(|p| p[..frames].fill([0.0; 2]));
+        }
+        let solo = bits(live).any(|i| controls.inputs[i].solo.load(Relaxed));
 
         for (i, strip) in controls.inputs.iter().enumerate() {
-            if self.members[i] == 0 {
+            if live & 1 << i == 0 {
                 // jump: there is nothing to hear change
-                self.sends[i] = [0.0; BUSES];
+                self.strips[i].reset();
                 self.effects[i].reset();
-                self.inserts[i].reset();
                 continue;
             }
-            let input = &mut self.input[..frames];
-            input.fill([0.0; 2]);
-            let mut members = self.members[i];
-            while members != 0 {
-                let n = members.trailing_zeros() as usize;
-                members &= members - 1;
-                let Some((_, receiver)) = &mut self.sources[n] else { continue };
-                let source = &mut self.source[..frames];
-                receiver.pull(source, now_ns);
-                for frame in source.iter_mut() {
-                    // one bad sample from a device must not poison every bus
-                    *frame = frame.map(|s| if s.is_finite() { s } else { 0.0 });
-                }
-                let level = &controls.sources[n];
-                let target = level.target();
-                level.add_peaks(peaks(source).map(|p| p * target));
-                add(&mut self.source_gains[n], target, self.smoothing, source, input);
+            let state = &mut self.strips[i];
+            let input = &mut self.inputs[i][..state.pairs];
+            input.iter().for_each(|p| strip.effects.add_peak(peaks(&p[..frames])));
+            self.effects[i].run(&strip.effects, input, frames);
+            if let [pair] = input {
+                state.insert.run(self.rate, &mut pair[..frames]);
             }
-            strip.effects.add_peak(peaks(input));
-            self.effects[i].run(&strip.effects, input);
-            self.inserts[i].run(self.rate, input);
             let gain = if solo && !strip.solo.load(Relaxed) { 0.0 } else { strip.level.target() };
-            strip.level.add_peaks(peaks(input).map(|p| p * gain));
-            for bus in bits(open) {
+            for (n, pair) in input.iter().enumerate() {
+                strip.level.add_peaks(n, peaks(&pair[..frames]).map(|p| p * gain));
+            }
+            for bus in bits((strip.routes.bits() | state.sounding) & open) {
+                let to = &mut self.mix[bus][..controls.buses[bus].width.pairs()];
+                let grid = grid(&strip.routes, bus, input.len(), to.len());
                 let target = gain * strip.routes.target(bus);
-                add(&mut self.sends[i][bus], target, self.smoothing, input, &mut self.mix[bus][..frames]);
+                let mixed = &mut state.sends[bus];
+                let sounds = send(mixed, &grid, &self.gains, target, self.smoothing, input, to, frames);
+                state.sounding = state.sounding & !(1 << bus) | (sounds as u64) << bus;
             }
         }
 
         // a bus is finished before it's sent on, so what feeds it comes first
         let mut feeds = [0u64; BUSES];
         for b in bits(open) {
-            let to = (controls.buses[b].routes.bits() | self.sounding[b]) & open;
+            let to = (controls.buses[b].routes.bits() | self.strips[INPUTS + b].sounding) & open;
             bits(to).for_each(|to| feeds[to] |= 1 << b);
         }
         let mut left = open;
@@ -229,52 +338,117 @@ impl Engine {
             let next = bits(left).find(|b| feeds[*b] & left & !(1 << b) == 0);
             let b = next.unwrap_or(left.trailing_zeros() as usize);
             left &= !(1 << b);
-            self.bus(b, open, left, frames, now_ns);
+            self.bus(b, open, left, frames);
+        }
+        for (i, output) in self.outputs.iter_mut().enumerate() {
+            let Some(sender) = output else { continue };
+            let pairs = sender.pairs();
+            let out = &mut self.out[..frames * pairs];
+            out.fill([0.0; 2]);
+            sender.set_used(collect(&self.taps, &self.mix, i, out, pairs));
+            sender.push(out.iter().copied(), now_ns);
         }
         for b in bits(self.was_open & !open) {
             // jump, should it be used again
             self.bus_gains[b] = 1.0;
-            self.bus_sends[b] = [0.0; BUSES];
-            self.sounding[b] = 0;
-            self.inserts[INPUTS + b].reset();
-            self.bus_sends.iter_mut().chain(self.sends.iter_mut()).for_each(|s| s[b] = 0.0);
+            self.strips[INPUTS + b].reset();
+            self.forget(b);
+            self.mix[b].iter_mut().for_each(|p| p.fill([0.0; 2]));
         }
         self.was_open = open;
     }
 
+    /// Nothing is in this bus any more.
+    fn forget(&mut self, bus: usize) {
+        for strip in self.strips.iter_mut().filter(|s| s.sounding & 1 << bus != 0) {
+            strip.sounding &= !(1 << bus);
+            strip.sends[bus] = Default::default();
+        }
+    }
+
+    /// When a strip gets another number of channels, what's sent to and from it starts again.
+    fn note_widths(&mut self) {
+        let controls = self.controls.clone();
+        let inputs = controls.inputs.iter().map(|i| i.width.pairs());
+        for (i, pairs) in inputs.chain(controls.buses.iter().map(|b| b.width.pairs())).enumerate() {
+            if self.strips[i].pairs != pairs {
+                self.strips[i].reset();
+                self.strips[i].pairs = pairs;
+                if i >= INPUTS {
+                    self.forget(i - INPUTS);
+                }
+            }
+        }
+    }
+
     /// Finishes a bus and sends it on, to those that are `left`.
-    fn bus(&mut self, b: usize, open: u64, left: u64, frames: usize, now_ns: u64) {
+    fn bus(&mut self, b: usize, open: u64, left: u64, frames: usize) {
         let bus = &self.controls.buses[b];
+        let state = &mut self.strips[INPUTS + b];
         // taking an empty one's place costs no memory
         let mut whole = std::mem::take(&mut self.mix[b]);
-        let mix = &mut whole[..frames];
-        self.inserts[INPUTS + b].run(self.rate, mix);
-        let target = bus.level.target();
-        let gain = &mut self.bus_gains[b];
-        for block in mix.chunks_mut(RAMP) {
-            let (from, to) = step(gain, target, self.smoothing);
-            let slope = (to - from) / block.len() as f32;
-            for (i, frame) in block.iter_mut().enumerate() {
-                let g = from + slope * (i + 1) as f32;
-                *frame = [frame[0] * g, frame[1] * g];
+        let mix = &mut whole[..state.pairs];
+        if let [pair] = mix {
+            state.insert.run(self.rate, &mut pair[..frames]);
+        }
+        let (target, gain) = (bus.level.target(), &mut self.bus_gains[b]);
+        if *gain != 1.0 || target != 1.0 {
+            for start in (0..frames).step_by(RAMP) {
+                let length = RAMP.min(frames - start);
+                let (from, to) = step(gain, target, self.smoothing);
+                let slope = (to - from) / length as f32;
+                for pair in mix.iter_mut() {
+                    for (i, frame) in pair[start..start + length].iter_mut().enumerate() {
+                        let g = from + slope * (i + 1) as f32;
+                        *frame = [frame[0] * g, frame[1] * g];
+                    }
+                }
             }
         }
-        bus.level.add_peaks(peaks(mix));
-        if let Some(sink) = &mut self.sinks[b] {
-            sink.push(mix.iter().copied(), now_ns);
+        for (n, pair) in mix.iter().enumerate() {
+            bus.level.add_peaks(n, peaks(&pair[..frames]));
         }
-        for to in bits((bus.routes.bits() | self.sounding[b]) & open) {
-            let send = &mut self.bus_sends[b][to];
+        for to in bits((bus.routes.bits() | state.sounding) & open) {
+            let mut sounds = false;
+            let mixed = &mut state.sends[to];
             if left & 1 << to != 0 {
-                add(send, bus.routes.target(to), self.smoothing, mix, &mut self.mix[to][..frames]);
+                let out = &mut self.mix[to][..self.controls.buses[to].width.pairs()];
+                let grid = grid(&bus.routes, to, mix.len(), out.len());
+                sounds = send(mixed, &grid, &self.gains, bus.routes.target(to), self.smoothing, mix, out, frames);
             } else {
-                *send = 0.0;
+                *mixed = Default::default();
             }
-            let bit = 1 << to;
-            self.sounding[b] = self.sounding[b] & !bit | if *send != 0.0 { bit } else { 0 };
+            state.sounding = state.sounding & !(1 << to) | (sounds as u64) << to;
         }
         self.mix[b] = whole;
     }
+}
+
+/// Adds everything that goes to an output to `out`. Returns the pairs that are in use, a bit each.
+fn collect(taps: &[Option<(usize, Tap)>], mix: &[Wide], output: usize, out: &mut [Frame], pairs: usize) -> u32 {
+    let mut used = 0;
+    for ((_, tap), mix) in taps.iter().zip(mix).filter_map(|(t, m)| Some((t.filter(|t| t.0 == output)?, m))) {
+        used |= tap.used;
+        tap.each(|from, to, sides, gain| {
+            if to < pairs {
+                add_part(&mix[from], out[to..].iter_mut().step_by(pairs), sides, |_| gain);
+            }
+        });
+    }
+    used
+}
+
+fn grid(routes: &crate::Routes, bus: usize, from: usize, to: usize) -> Grid {
+    const USUAL: [[Grid; PAIRS]; PAIRS] = {
+        let mut all = [[Grid::usual(2, 2); PAIRS]; PAIRS];
+        let mut i = 0;
+        while i < PAIRS * PAIRS {
+            all[i / PAIRS][i % PAIRS] = Grid::usual(2 * (i / PAIRS + 1), 2 * (i % PAIRS + 1));
+            i += 1;
+        }
+        all
+    };
+    routes.grid(bus).unwrap_or(USUAL[from - 1][to - 1])
 }
 
 /// Moves a gain one step towards its target; returns the old and new values.
@@ -287,11 +461,47 @@ fn step(gain: &mut f32, target: f32, smoothing: f32) -> (f32, f32) {
     (from, *gain)
 }
 
+/// Adds a strip to a bus, moving the gains towards their targets without a click. Returns whether any of it is still
+/// heard.
+#[allow(clippy::too_many_arguments)]
+fn send(
+    mixed: &mut Mixed,
+    grid: &Grid,
+    gains: &Gains,
+    target: f32,
+    smoothing: f32,
+    from: &[Box<[Frame]>],
+    to: &mut [Box<[Frame]>],
+    frames: usize,
+) -> bool {
+    let mut sounds = false;
+    for (p, from) in from.iter().enumerate() {
+        for (q, to) in to.iter_mut().enumerate() {
+            let place = |a: usize, b: usize| (2 * p + a, 2 * q + b);
+            let sides = [[place(0, 0), place(0, 1)], [place(1, 0), place(1, 1)]];
+            let targets = sides.map(|s| s.map(|(i, j)| target * gains.of(grid.byte(i, j))));
+            let mut now = sides.map(|s| s.map(|(i, j)| mixed[i][j]));
+            if now == [[0.0; 2]; 2] && targets == [[0.0; 2]; 2] {
+                continue;
+            }
+            let straight = |g: [[f32; 2]; 2]| g[0][1] == 0.0 && g[1][0] == 0.0 && g[0][0] == g[1][1];
+            if straight(now) && straight(targets) {
+                add(&mut now[0][0], targets[0][0], smoothing, &from[..frames], &mut to[..frames]);
+                now[1][1] = now[0][0];
+            } else {
+                add_crossed(&mut now, targets, smoothing, &from[..frames], &mut to[..frames]);
+            }
+            sounds |= now != [[0.0; 2]; 2];
+            for (s, now) in sides.iter().zip(now) {
+                s.iter().zip(now).for_each(|((i, j), now)| mixed[*i][*j] = now);
+            }
+        }
+    }
+    sounds
+}
+
 /// Adds `input` to `output`, moving the gain towards its target without a click.
 fn add(gain: &mut f32, target: f32, smoothing: f32, input: &[Frame], output: &mut [Frame]) {
-    if *gain == 0.0 && target == 0.0 {
-        return;
-    }
     for (input, output) in input.chunks(RAMP).zip(output.chunks_mut(RAMP)) {
         let (from, to) = step(gain, target, smoothing);
         let slope = (to - from) / input.len() as f32;
@@ -299,6 +509,30 @@ fn add(gain: &mut f32, target: f32, smoothing: f32, input: &[Frame], output: &mu
             let g = from + slope * (i + 1) as f32;
             y[0] += x[0] * g;
             y[1] += x[1] * g;
+        }
+    }
+}
+
+/// The same with a gain from each side to each side.
+fn add_crossed(
+    gains: &mut [[f32; 2]; 2],
+    targets: [[f32; 2]; 2],
+    smoothing: f32,
+    input: &[Frame],
+    output: &mut [Frame],
+) {
+    for (input, output) in input.chunks(RAMP).zip(output.chunks_mut(RAMP)) {
+        let mut slope = [[0.0; 2]; 2];
+        let first = *gains;
+        for (a, b) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+            let (from, to) = step(&mut gains[a][b], targets[a][b], smoothing);
+            slope[a][b] = (to - from) / input.len() as f32;
+        }
+        for (i, (x, y)) in input.iter().zip(output).enumerate() {
+            let n = (i + 1) as f32;
+            let g = |a: usize, b: usize| first[a][b] + slope[a][b] * n;
+            y[0] += x[0] * g(0, 0) + x[1] * g(1, 0);
+            y[1] += x[0] * g(0, 1) + x[1] * g(1, 1);
         }
     }
 }

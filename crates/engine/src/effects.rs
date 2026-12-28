@@ -2,7 +2,7 @@
 //!
 //! Switching one on or off and changing its settings never clicks: everything glides to its new value.
 
-use crate::Frame;
+use crate::{Frame, PAIRS};
 use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
@@ -183,7 +183,7 @@ impl Effects {
     pub fn take_peak(&self) -> f32 {
         f32::from_bits(self.peak.swap(0, Relaxed))
     }
-    pub(crate) fn add_peak(&self, peaks: [f32; 2]) {
+    pub(crate) fn add_peak(&self, peaks: Frame) {
         self.peak.fetch_max(peaks[0].max(peaks[1]).to_bits(), Relaxed);
     }
     pub fn reset(&self) {
@@ -208,8 +208,12 @@ fn gain(db: f32) -> f32 {
 fn decibels(gain: f32) -> f32 {
     20.0 * gain.max(1e-6).log10()
 }
-fn peak(frame: &Frame) -> f32 {
-    frame[0].abs().max(frame[1].abs())
+/// The highest of all channels
+fn peak(audio: &[Box<[Frame]>], i: usize) -> f32 {
+    audio.iter().fold(0.0, |peak, pair| peak.max(pair[i][0].abs()).max(pair[i][1].abs()))
+}
+fn turn(audio: &mut [Box<[Frame]>], i: usize, gain: f32) {
+    audio.iter_mut().for_each(|pair| pair[i] = pair[i].map(|s| s * gain));
 }
 /// What a one-pole filter keeps with each step, for a time constant in seconds.
 fn keep(seconds: f32, rate: f32) -> f32 {
@@ -247,7 +251,8 @@ impl Chain {
         }
     }
 
-    pub fn run(&mut self, effects: &Effects, audio: &mut [Frame]) {
+    /// The channels are turned down together, so that the sound stays in its place. `audio` has a buffer for each pair.
+    pub fn run(&mut self, effects: &Effects, audio: &mut [Box<[Frame]>], frames: usize) {
         let Effects { gate, equalizer: eq, compressor, .. } = effects;
         let fresh = std::mem::take(&mut self.fresh);
         let on = [&gate.on, &eq.on, &compressor.on].map(|on| on.load(Relaxed));
@@ -258,7 +263,7 @@ impl Chain {
             // starting open would let noise through
             (self.gate.open, self.gate.gain) = (false, gain(-gate.range.get()));
         }
-        self.gate.run(gate, on[0], audio);
+        self.gate.run(gate, on[0], audio, frames);
 
         let cut = if on[1] && eq.cutting.load(Relaxed) { 1.0 } else { 0.0 };
         let level = |p: &Param| if on[1] { p.get() } else { 0.0 };
@@ -269,10 +274,10 @@ impl Chain {
             [level(&eq.high_gain), eq.high.get(), std::f32::consts::FRAC_1_SQRT_2],
         ];
         for (band, wanted) in self.bands.iter_mut().zip(wanted) {
-            band.run(wanted, fresh, audio);
+            band.run(wanted, fresh, audio, frames);
         }
 
-        self.compressor.run(compressor, on[2], fresh, audio);
+        self.compressor.run(compressor, on[2], fresh, audio, frames);
         self.resting = self.gate.gain == 1.0
             && self.bands.iter().all(|b| b.now[0] == 0.0)
             && self.compressor.reduction == 0.0
@@ -290,7 +295,7 @@ struct Gating {
 }
 
 impl Gating {
-    fn run(&mut self, gate: &Gate, on: bool, audio: &mut [Frame]) {
+    fn run(&mut self, gate: &Gate, on: bool, audio: &mut [Box<[Frame]>], frames: usize) {
         if !on && self.gain == 1.0 {
             (self.open, self.envelope) = (true, 0.0);
             return;
@@ -304,8 +309,8 @@ impl Gating {
         // long enough to bridge the dips of a low voice
         let fall = keep(0.015, self.rate);
         let mut lowest = 1f32;
-        for frame in audio {
-            self.envelope = peak(frame).max(self.envelope * fall);
+        for i in 0..frames {
+            self.envelope = peak(audio, i).max(self.envelope * fall);
             if self.envelope >= opens || (self.open && self.envelope >= closes) {
                 (self.open, self.held) = (true, hold);
             } else if self.held > 0.0 {
@@ -324,7 +329,7 @@ impl Gating {
                 self.gain += (floor - self.gain) * opening;
             }
             lowest = lowest.min(self.gain);
-            *frame = frame.map(|s| s * self.gain);
+            turn(audio, i, self.gain);
         }
         // too small to matter, and slow to calculate with
         if self.envelope < 1e-15 {
@@ -349,7 +354,8 @@ struct Band {
     rate: f32,
     /// Its gain in dB (or how much of the low cut there is, 0 to 1), frequency and Q
     now: [f32; 3],
-    state: [[f32; 2]; 2],
+    /// Of each pair
+    state: [[[f32; 2]; 2]; PAIRS],
     /// a1, a2, a3, then how much of the input, band and low go into the output
     factors: [f32; 6],
 }
@@ -374,7 +380,7 @@ impl Band {
         self.factors = [a1, g * a1, g * g * a1, out[0], out[1], out[2]];
     }
 
-    fn run(&mut self, wanted: [f32; 3], jump: bool, audio: &mut [Frame]) {
+    fn run(&mut self, wanted: [f32; 3], jump: bool, audio: &mut [Box<[Frame]>], frames: usize) {
         if self.now[0] == 0.0 {
             // it does nothing, so its frequency can jump
             (self.now[1], self.now[2]) = (wanted[1], wanted[2]);
@@ -389,8 +395,9 @@ impl Band {
             self.tune();
         }
         let glide = 1.0 - keep(GLIDE, self.rate / STEP as f32);
-        for step in audio.chunks_mut(STEP) {
-            let mut factors = self.factors;
+        for start in (0..frames).step_by(STEP) {
+            let step = start..(start + STEP).min(frames);
+            let first = self.factors;
             let mut slope = [0.0; 6];
             if self.now != wanted {
                 self.now[0] += (wanted[0] - self.now[0]) * glide;
@@ -403,24 +410,27 @@ impl Band {
                 }
                 self.tune();
                 // in a straight line, as steps can be heard
-                slope = std::array::from_fn(|i| (self.factors[i] - factors[i]) / step.len() as f32);
+                slope = std::array::from_fn(|i| (self.factors[i] - first[i]) / step.len() as f32);
             }
-            for frame in step {
-                factors = std::array::from_fn(|i| factors[i] + slope[i]);
-                let [a1, a2, a3, input, band, low] = factors;
-                for (sample, [s1, s2]) in frame.iter_mut().zip(&mut self.state) {
-                    // far beyond full scale; without a limit, nonsense from a device could stay in here for good
-                    let x = sample.clamp(-1e3, 1e3);
-                    let v3 = x - *s2;
-                    let v1 = a1 * *s1 + a2 * v3;
-                    let v2 = *s2 + a2 * *s1 + a3 * v3;
-                    *s1 = 2.0 * v1 - *s1;
-                    *s2 = 2.0 * v2 - *s2;
-                    *sample = input * x + band * v1 + low * v2;
+            for (pair, state) in audio.iter_mut().zip(&mut self.state) {
+                let mut factors = first;
+                for frame in &mut pair[step.clone()] {
+                    factors = std::array::from_fn(|i| factors[i] + slope[i]);
+                    let [a1, a2, a3, input, band, low] = factors;
+                    for (sample, [s1, s2]) in frame.iter_mut().zip(state.iter_mut()) {
+                        // far beyond full scale; without a limit, nonsense from a device could stay in here for good
+                        let x = sample.clamp(-1e3, 1e3);
+                        let v3 = x - *s2;
+                        let v1 = a1 * *s1 + a2 * v3;
+                        let v2 = *s2 + a2 * *s1 + a3 * v3;
+                        *s1 = 2.0 * v1 - *s1;
+                        *s2 = 2.0 * v2 - *s2;
+                        *sample = input * x + band * v1 + low * v2;
+                    }
                 }
             }
         }
-        for s in self.state.iter_mut().flatten().filter(|s| s.abs() < 1e-15) {
+        for s in self.state.as_flattened_mut().as_flattened_mut().iter_mut().filter(|s| s.abs() < 1e-15) {
             // too small to matter, and slow to calculate with
             *s = 0.0;
         }
@@ -438,7 +448,7 @@ struct Compressing {
 }
 
 impl Compressing {
-    fn run(&mut self, settings: &Compressor, on: bool, jump: bool, audio: &mut [Frame]) {
+    fn run(&mut self, settings: &Compressor, on: bool, jump: bool, audio: &mut [Box<[Frame]>], frames: usize) {
         if !on && self.reduction == 0.0 && self.makeup == 0.0 {
             self.held = 0.0;
             return;
@@ -454,8 +464,8 @@ impl Compressing {
             self.makeup = makeup;
         }
         let mut most = 0f32;
-        for frame in audio {
-            let over = decibels(peak(frame)) - threshold;
+        for i in 0..frames {
+            let over = decibels(peak(audio, i)) - threshold;
             let wanted = match over {
                 _ if !on || over <= -KNEE / 2.0 => 0.0,
                 _ if over < KNEE / 2.0 => slope * (over + KNEE / 2.0).powi(2) / (2.0 * KNEE),
@@ -466,7 +476,7 @@ impl Compressing {
             self.makeup = makeup + (self.makeup - makeup) * glide;
             most = most.max(self.reduction);
             let gain = gain(self.makeup - self.reduction);
-            *frame = frame.map(|s| s * gain);
+            turn(audio, i, gain);
         }
         if !on && self.reduction < 1e-3 && self.makeup < 1e-3 {
             (self.held, self.reduction, self.makeup) = (0.0, 0.0, 0.0);
@@ -486,7 +496,11 @@ mod tests {
         (0..(seconds * RATE) as usize).map(|i| [sample(i), -0.5 * sample(i)]).collect()
     }
     fn run(chain: &mut Chain, effects: &Effects, audio: &mut [Frame]) {
-        audio.chunks_mut(480).for_each(|block| chain.run(effects, block));
+        for block in audio.chunks_mut(480) {
+            let mut pairs = [Box::from(&*block)];
+            chain.run(effects, &mut pairs, block.len());
+            block.copy_from_slice(&pairs[0]);
+        }
     }
     fn through(effects: &Effects, mut audio: Vec<Frame>) -> Vec<Frame> {
         run(&mut Chain::new(RATE as u32), effects, &mut audio);
@@ -684,7 +698,7 @@ mod tests {
                 all.extend(audio);
             }
             // a tone of the loudest level there is bends this much; a click of 1% of it would be more
-            let loudest = all.iter().map(peak).fold(0.0, f32::max);
+            let loudest = all.as_flattened().iter().fold(0.0, |p: f32, x| p.max(x.abs()));
             let smooth = loudest * (100.0 / RATE * std::f32::consts::TAU).powi(2);
             let rough = roughest(&all[480..]);
             assert!(rough < smooth + 0.01 * loudest, "{what}: {rough}, a smooth tone has {smooth}, peak {loudest}");
@@ -710,7 +724,7 @@ mod tests {
         assert!((level(&after) - level(&through(&effects, settle))).abs() < 0.01);
         // and it comes to rest: nothing tiny keeps going round
         run(&mut chain, &effects, &mut vec![[0.0; 2]; 480_000]);
-        assert!(chain.bands.iter().all(|b| b.state == [[0.0; 2]; 2]));
+        assert!(chain.bands.iter().all(|b| b.state == [[[0.0; 2]; 2]; PAIRS]));
     }
 
     #[test]

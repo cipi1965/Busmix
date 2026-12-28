@@ -1,5 +1,5 @@
-use crate::{BUSES, Effects, INPUTS, SOURCES};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use crate::{BUSES, CHANNELS, Effects, Frame, Grid, INPUTS, PAIRS, SOURCES};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 /// Everything a user interface sets and reads, from any thread. Inputs, buses and sources that aren't in use have a
 /// place too; `reset` one before using it for something new.
@@ -26,6 +26,7 @@ impl Controls {
     pub fn open_bus(&self, bus: usize) {
         self.close_bus(bus);
         self.buses[bus].level.reset();
+        self.buses[bus].width.set(2);
         self.open.fetch_or(1 << bus, Relaxed);
     }
     pub fn close_bus(&self, bus: usize) {
@@ -35,6 +36,7 @@ impl Controls {
         to.for_each(|r| {
             r.set(bus, false);
             r.set_db(bus, 0.0);
+            r.set_grid(bus, None);
         });
     }
     pub fn is_open(&self, bus: usize) -> bool {
@@ -69,11 +71,19 @@ impl Controls {
 pub struct Routes {
     on: AtomicU64,
     gains: [AtomicU32; BUSES],
+    /// Those with a grid of their own, instead of the usual one
+    changed: AtomicU64,
+    grids: Box<[[AtomicU64; CHANNELS]]>,
 }
 
 impl Default for Routes {
     fn default() -> Self {
-        Self { on: AtomicU64::new(0), gains: std::array::from_fn(|_| AtomicU32::new(1f32.to_bits())) }
+        Self {
+            on: AtomicU64::new(0),
+            gains: std::array::from_fn(|_| AtomicU32::new(1f32.to_bits())),
+            changed: AtomicU64::new(0),
+            grids: (0..BUSES).map(|_| Default::default()).collect(),
+        }
     }
 }
 
@@ -89,8 +99,23 @@ impl Routes {
     pub(crate) fn target(&self, bus: usize) -> f32 {
         if self.bits() & 1 << bus != 0 { f32::from_bits(self.gains[bus].load(Relaxed)) } else { 0.0 }
     }
+    /// Which channels go where on the way to a bus, or `None` for the usual way.
+    pub fn set_grid(&self, bus: usize, grid: Option<Grid>) {
+        if let Some(grid) = grid {
+            self.grids[bus].iter().zip(grid.0).for_each(|(row, new)| row.store(new, Relaxed));
+            self.changed.fetch_or(1 << bus, Relaxed);
+        } else {
+            self.changed.fetch_and(!(1 << bus), Relaxed);
+        }
+    }
+    /// `None` if it's the usual one
+    pub fn grid(&self, bus: usize) -> Option<Grid> {
+        let changed = self.changed.load(Relaxed) & 1 << bus != 0;
+        changed.then(|| Grid(std::array::from_fn(|i| self.grids[bus][i].load(Relaxed))))
+    }
     fn reset(&self) {
         self.on.store(0, Relaxed);
+        self.changed.store(0, Relaxed);
         (0..BUSES).for_each(|b| self.set_db(b, 0.0));
     }
     fn set(&self, bus: usize, on: bool) {
@@ -106,8 +131,31 @@ impl Routes {
     }
 }
 
+/// How many channels a strip has: 2, 4, 6 or 8.
+pub struct Width(AtomicU8);
+
+impl Default for Width {
+    fn default() -> Self {
+        Self(AtomicU8::new(1))
+    }
+}
+
+impl Width {
+    /// The grids to and from it should be reset, as they were made for another number.
+    pub fn set(&self, channels: usize) {
+        self.0.store(channels.div_ceil(2).clamp(1, PAIRS) as u8, Relaxed);
+    }
+    pub fn channels(&self) -> usize {
+        2 * self.pairs()
+    }
+    pub(crate) fn pairs(&self) -> usize {
+        self.0.load(Relaxed) as usize
+    }
+}
+
 #[derive(Default)]
 pub struct Strip {
+    pub width: Width,
     pub level: Level,
     pub solo: AtomicBool,
     /// Before the fader
@@ -117,6 +165,7 @@ pub struct Strip {
 
 #[derive(Default)]
 pub struct Bus {
+    pub width: Width,
     pub level: Level,
     pub routes: Routes,
 }
@@ -133,9 +182,9 @@ fn decibels(gain: f32) -> f32 {
 pub struct Level {
     gain: AtomicU32,
     pub mute: AtomicBool,
-    peaks: [AtomicU32; 2],
+    peaks: [AtomicU32; CHANNELS],
     /// The same for remote controls: taking them resets them
-    remote_peaks: [AtomicU32; 2],
+    remote_peaks: [AtomicU32; CHANNELS],
 }
 
 impl Default for Level {
@@ -170,17 +219,17 @@ impl Level {
     pub(crate) fn target(&self) -> f32 {
         if self.mute.load(Relaxed) { 0.0 } else { f32::from_bits(self.gain.load(Relaxed)) }
     }
-    /// The highest left and right peaks since the last call (1.0 is full scale).
-    pub fn take_peaks(&self) -> [f32; 2] {
-        [0, 1].map(|c| f32::from_bits(self.peaks[c].swap(0, Relaxed)))
+    /// The highest peaks of each channel since the last call (1.0 is full scale).
+    pub fn take_peaks(&self) -> [f32; CHANNELS] {
+        std::array::from_fn(|c| f32::from_bits(self.peaks[c].swap(0, Relaxed)))
     }
     /// The same since the last call of this one, so that a window and remote controls don't miss what the other took
-    pub fn take_remote_peaks(&self) -> [f32; 2] {
-        [0, 1].map(|c| f32::from_bits(self.remote_peaks[c].swap(0, Relaxed)))
+    pub fn take_remote_peaks(&self) -> [f32; CHANNELS] {
+        std::array::from_fn(|c| f32::from_bits(self.remote_peaks[c].swap(0, Relaxed)))
     }
-    pub(crate) fn add_peaks(&self, peaks: [f32; 2]) {
+    pub(crate) fn add_peaks(&self, pair: usize, peaks: Frame) {
         for stored in [&self.peaks, &self.remote_peaks] {
-            for (stored, peak) in stored.iter().zip(peaks) {
+            for (stored, peak) in stored[2 * pair..].iter().zip(peaks) {
                 // the bits of non-negative floats sort like the floats
                 stored.fetch_max(peak.to_bits(), Relaxed);
             }
@@ -190,6 +239,7 @@ impl Level {
 
 impl Strip {
     pub fn reset(&self) {
+        self.width.set(2);
         self.level.reset();
         self.solo.store(false, Relaxed);
         self.effects.reset();
