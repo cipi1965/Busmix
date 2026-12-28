@@ -1,0 +1,15 @@
+# Everything played to "Busmix In 1" goes to two outputs at once, kept in step.
+
+[[input]]
+source = { virtual = 1 }
+to = ["A1", "A2"]
+
+[[output]]
+bus = "A1"
+device = "default"
+
+[[output]]
+bus = "A2"
+# A name or ID from `busmix devices`
+device = "Headphones"
+gain = -6.0

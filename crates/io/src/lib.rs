@@ -3,6 +3,7 @@
 mod clock;
 mod config;
 pub mod files;
+mod old;
 mod session;
 mod stream;
 
@@ -14,15 +15,12 @@ pub mod platform;
 pub mod platform;
 
 pub use busmix_engine as engine;
-pub use config::{Config, Input, Output, Source, Virtual, bus_index, bus_name};
-pub use session::{Session, SlotStatus, Status};
+pub use config::{Bus, Config, From, Input, Source, new_id};
+pub use session::{BusPlace, Goes, InputPlace, Layout, Session, SlotStatus, SourcePlace, Status};
 pub use stream::{Activity, InputFn, OutputFn, Stream};
 
 pub type Result<T> = std::result::Result<T, String>;
 
-/// Buses for physical outputs (A1 to A5); the rest are for virtual microphones (B1 to B3).
-pub const PHYSICAL: usize = 5;
-pub const VIRTUAL: usize = busmix_engine::BUSES - PHYSICAL;
 /// The rate the engine mixes at, whatever the devices use.
 pub const RATE: u32 = 48_000;
 
@@ -54,9 +52,12 @@ pub struct App {
     pub regular: bool,
 }
 
-/// A virtual device, as applications see it. Numbered from 0.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Cable {
-    Microphone(usize),
-    Output(usize),
+/// A virtual device, as applications see it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cable {
+    /// Stays the same under another name
+    pub id: String,
+    pub name: String,
+    /// Applications record from it, rather than play to it
+    pub microphone: bool,
 }

@@ -107,9 +107,13 @@ pub fn devices() -> Result<Vec<Device>> {
 
 /// Also finds hidden devices, such as the mixer's side of our own.
 fn find(uid: &str) -> Option<AudioObjectID> {
-    let a = address(kAudioHardwarePropertyTranslateUIDToDevice, GLOBAL);
-    let uid = CFString::from_str(uid);
-    let qualifier: *const CFString = &*uid;
+    translate(kAudioHardwarePropertyTranslateUIDToDevice, &CFString::from_str(uid))
+}
+
+/// The object a property of the system finds by a text.
+fn translate(selector: u32, text: &CFString) -> Option<AudioObjectID> {
+    let a = address(selector, GLOBAL);
+    let qualifier: *const CFString = text;
     let (mut id, mut size) = (0u32, 4u32);
     let status = unsafe {
         AudioObjectGetPropertyData(
@@ -503,24 +507,48 @@ pub fn open_app(app: &str, mute: bool, make: impl FnOnce(u32) -> InputFn) -> Res
     start(device, |rate| Direction::Input(make(rate)), true, Some(tap), Some((app.to_owned(), processes, output)))
 }
 
-fn cable_uid(cable: Cable) -> String {
-    match cable {
-        Cable::Microphone(n) => format!("busmix:b{}:mixer", n + 1),
-        Cable::Output(n) => format!("busmix:in{}:mixer", n + 1),
+const NOT_INSTALLED: &str = "the Busmix driver isn't installed (see crates/mac-driver/install.sh)";
+/// The driver's property with the list of its devices
+const LIST: u32 = u32::from_be_bytes(*b"bmxl");
+
+/// Makes the driver have exactly these devices. Those that stay aren't interrupted.
+/// The answer is false if some take longer to appear.
+pub fn set_cables(cables: &[Cable]) -> Result<bool> {
+    let bundle = CFString::from_str("dev.busmix.driver");
+    let driver = translate(kAudioHardwarePropertyTranslateBundleIDToPlugIn, &bundle).ok_or(NOT_INSTALLED)?;
+    let line = |c: &Cable| format!("{}\t{}\t{}\n", if c.microphone { "mic" } else { "out" }, c.id, c.name);
+    let wanted: String = cables.iter().map(line).collect();
+    let now = text(driver, LIST).ok_or("the installed Busmix driver is too old (see crates/mac-driver/install.sh)")?;
+    let ready = || cables.iter().all(|c| find(&mixer_uid(&c.id)).is_some());
+    if now == wanted {
+        return Ok(ready());
     }
+    let wanted = CFString::from_str(&wanted);
+    let data: *const CFString = &*wanted;
+    check(set(driver, LIST, GLOBAL, &data, size_of_val(&data)), "changing the virtual devices")?;
+    // others hear about new devices a moment later
+    let started = std::time::Instant::now();
+    while !ready() && started.elapsed() < std::time::Duration::from_secs(1) {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    Ok(ready())
 }
 
-const NOT_INSTALLED: &str = "the Busmix driver isn't installed (see crates/mac-driver/install.sh)";
+fn mixer_uid(id: &str) -> String {
+    format!("busmix:{id}:mixer")
+}
+
+const NO_CABLE: &str = "the virtual device isn't there";
 
 /// Sends audio to one of our virtual microphones.
-pub fn open_virtual_microphone(n: usize, make: impl FnOnce(u32) -> OutputFn) -> Result<Stream> {
-    let device = find(&cable_uid(Cable::Microphone(n))).ok_or(NOT_INSTALLED)?;
+pub fn open_virtual_microphone(id: &str, make: impl FnOnce(u32) -> OutputFn) -> Result<Stream> {
+    let device = find(&mixer_uid(id)).ok_or(NO_CABLE)?;
     start(device, |rate| Direction::Output(make(rate)), false, None, None)
 }
 
 /// Gets what applications play to one of our virtual outputs.
-pub fn open_virtual_output(n: usize, make: impl FnOnce(u32) -> InputFn) -> Result<Stream> {
-    let device = find(&cable_uid(Cable::Output(n))).ok_or(NOT_INSTALLED)?;
+pub fn open_virtual_output(id: &str, make: impl FnOnce(u32) -> InputFn) -> Result<Stream> {
+    let device = find(&mixer_uid(id)).ok_or(NO_CABLE)?;
     start(device, |rate| Direction::Input(make(rate)), true, None, None)
 }
 

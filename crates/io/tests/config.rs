@@ -1,35 +1,77 @@
-use busmix_io::{Config, Source, bus_index, bus_name};
+use busmix_io::{Bus, Config, From, Input, Source, new_id};
+
+fn again(config: &Config) -> Config {
+    Config::parse(&toml::to_string(config).unwrap()).unwrap()
+}
 
 #[test]
 fn examples_are_valid_and_survive_saving() {
     for text in [include_str!("../../../examples/call.toml"), include_str!("../../../examples/two-outputs.toml")] {
         let config = Config::parse(text).unwrap();
-        assert_eq!(Config::parse(&toml::to_string(&config).unwrap()).unwrap(), config);
+        assert_eq!(again(&config), config);
     }
+    assert_eq!(again(&Config::default()), Config::default());
 }
 
 #[test]
 fn mistakes_are_explained() {
     let error = |text: &str| Config::parse(text).unwrap_err();
-    assert!(error("[[input]]\nsource = { virtual = 4 }").contains("1 to 3"));
-    assert!(error("[[input]]\nsource = { tone = 440.0 }\nto = [\"C1\"]").contains("C1"));
-    assert!(error("[[output]]\nbus = \"B1\"\ndevice = \"default\"").contains("microphones"));
-    assert!(error("[[microphone]]\nbus = \"b1\"\n[[microphone]]\nbus = \"B1\"").contains("twice"));
-    assert!(error("[[input]]\nsource = { tone = 440.0 }\nvolume = 3").contains("volume"));
-    assert!(error(&"[[input]]\nsource = { tone = 440.0 }\n".repeat(9)).contains('8'));
-    assert!((0..8).all(|b| bus_index(&bus_name(b)) == Ok(b)));
-    let config = Config::parse("[[input]]\nsource = { device = \"default\" }\ngain = -6.0").unwrap();
-    assert_eq!(config.inputs[0].source, Source::Device("default".into()));
+    let bus = |id: &str, more: &str| format!("[[bus]]\nid = \"{id}\"\nname = \"Bus {id}\"\n{more}\n");
+    let input = |id: &str, more: &str| format!("[[input]]\nid = \"{id}\"\nname = \"Input {id}\"\n{more}\n");
+    assert!(error(&input("a", "to = [\"nowhere\"]")).contains("nowhere"));
+    assert!(error(&(bus("a", "") + &input("a", ""))).contains("twice"));
+    assert!(error(&bus("a b", "")).contains("ID"));
+    assert!(error("[[bus]]\nid = \"a\"\nname = \" \"").contains("name"));
+    assert!(error("[[bus]]\nid = \"a\"\nname = \"tab\\there\"").contains("name"));
+    assert!(error(&bus("a", "volume = 3")).contains("volume"));
+    assert!(error(&bus("a", "device = \"default\"\nmicrophone = true")).contains("microphone"));
+    assert!(error(&input("a", "source = [{ from = \"output\" }, { from = \"output\" }]")).contains("twice"));
+    assert!(error(&input("a", "source = [{ from = { tone = 0.1 } }]")).contains("0.1 Hz"));
+    assert!(error(&(0..65).map(|n| bus(&n.to_string(), "")).collect::<String>()).contains("64"));
+    // buses can go to buses, but not round in a circle
+    let line = bus("a", "to = [\"b\", \"c\"]") + &bus("b", "to = [\"c\"]");
+    assert!(Config::parse(&(line.clone() + &bus("c", ""))).is_ok());
+    assert!(error(&(line + &bus("c", "to = [\"a\"]"))).contains("comes back"));
+    assert!(error(&bus("a", "to = [\"a\"]")).contains("comes back"));
 }
 
 #[test]
-fn strips_keep_their_places() {
-    let input = "[[input]]\nsource = { tone = 440.0 }\n";
-    let places = |text: &str| Config::parse(text).map(|c| c.strips().map(|(i, _)| i).collect::<Vec<_>>());
-    assert_eq!(places(&format!("{input}{input}strip = 5\n{input}")), Ok(vec![0, 4, 5]));
-    for wrong in
-        ["strip = 0\n".to_owned(), "strip = 9\n".into(), format!("strip = 8\n{input}"), format!("{input}strip = 1\n")]
-    {
-        assert!(places(&format!("{input}{wrong}")).is_err(), "{wrong}");
-    }
+fn ids_are_new_each_time() {
+    let ids: std::collections::HashSet<_> = (0..1000).map(|_| new_id()).collect();
+    assert_eq!(ids.len(), 1000);
+    let bus = |id| Bus { id, name: "x".into(), device: None, microphone: true, gain: 0.0, mute: false, to: vec![] };
+    let config = Config { buses: ids.into_iter().take(64).map(bus).collect(), ..Default::default() };
+    assert_eq!(config.check(), Ok(()));
+}
+
+#[test]
+fn old_files_still_work() {
+    let old = Config::parse(include_str!("old/call.toml")).unwrap();
+    // applications know the devices by these, so they must stay
+    let buses: Vec<_> = old.buses.iter().map(|b| (b.id.as_str(), b.name.as_str(), b.microphone)).collect();
+    assert_eq!(buses, [("a1", "A1", false), ("b1", "Busmix B1", true)]);
+    assert_eq!(old.buses[0].device.as_deref(), Some("default"));
+    let last = Input {
+        id: "in1".into(),
+        name: "Busmix In 1".into(),
+        gain: 0.0,
+        mute: false,
+        solo: false,
+        to: vec!["a1".into()],
+        sources: vec![Source::new(From::Output)],
+    };
+    assert_eq!((old.inputs.len(), &old.inputs[2]), (3, &last));
+    assert_eq!((old.inputs[1].gain, &old.inputs[1].to), (-10.0, &vec!["a1".to_owned(), "b1".into()]));
+    assert_eq!(again(&old), old);
+
+    let two = Config::parse(include_str!("old/two-outputs.toml")).unwrap();
+    assert_eq!(two.buses.iter().map(|b| b.gain).collect::<Vec<_>>(), [0.0, -6.0]);
+    // places only set the order now, and what went nowhere is left out
+    let text = "[[input]]\nstrip = 5\nsource = { tone = 440.0 }\nto = [\"A3\", \"B2\"]\n\
+                [[input]]\nstrip = 2\nsource = { app = \"no.such.app\" }\nunmuted = true\n[[microphone]]\nbus = \"b2\"";
+    let config = Config::parse(text).unwrap();
+    assert_eq!(config.inputs[1].sources[0].from, From::Tone(440.0));
+    assert_eq!(config.inputs[1].to, ["b2"]);
+    assert!(config.inputs[0].sources[0].direct);
+    assert!(Config::parse("[[input]]\nsource = { tone = 440.0 }\nvolume = 3").unwrap_err().contains("volume"));
 }

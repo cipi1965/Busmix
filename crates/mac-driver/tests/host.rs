@@ -53,7 +53,18 @@ unsafe extern "C" fn properties_changed(
 ) -> i32 {
     let addresses = unsafe { std::slice::from_raw_parts(addresses, n as usize) };
     // like Core Audio, ask for the new value from within
-    addresses.iter().for_each(|a| drop(read(object, a.mSelector, a.mScope)));
+    // (the answer may be from after another change, so its size isn't certain)
+    let (d, i) = driver();
+    for a in addresses {
+        let (mut buffer, mut used) = ([0u64; 4 * MAX], 0);
+        unsafe {
+            let out = buffer.as_mut_ptr().cast();
+            let e = (i.get_property_data)(d, object, 0, a, 0, null(), size_of_val(&buffer) as u32, &mut used, out);
+            if e == 0 && [LIST, kAudioObjectPropertyName].contains(&a.mSelector) {
+                drop(NonNull::new(buffer[0] as *mut CFString).map(|t| CFRetained::from_raw(t)));
+            }
+        }
+    }
     TOLD.lock().unwrap().extend(addresses.iter().map(|a| (object, a.mSelector)));
     0
 }

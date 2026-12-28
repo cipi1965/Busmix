@@ -1,144 +1,180 @@
-use crate::{PHYSICAL, Result, VIRTUAL};
-use busmix_engine::{BUSES, INPUTS};
+use crate::{Result, old};
+use busmix_engine::{BUSES, INPUTS, SOURCES};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 
-/// Where an input's audio comes from.
+/// Where audio comes from.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum Source {
+pub enum From {
     /// A device's ID or name, or `default`
     Device(String),
     /// An application's ID
     App(String),
-    /// What applications play to our virtual output, 1 to 3
-    Virtual(usize),
+    /// The input is a virtual output with its name: what applications play to that
+    Output,
     /// A test tone of this frequency
     Tone(f32),
+}
+
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Source {
+    pub from: From,
+    /// For an application: keep playing it directly too
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub direct: bool,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub gain: f32,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub mute: bool,
+}
+
+impl Source {
+    pub fn new(from: From) -> Self {
+        Self { from, direct: false, gain: 0.0, mute: false }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Input {
-    /// Its place in the mixer, 1 to 8, if that isn't the one after the previous input's
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub strip: Option<usize>,
-    pub source: Source,
-    /// For an application: keep playing it directly too
-    #[serde(default)]
-    pub unmuted: bool,
-    #[serde(default)]
+    /// Never changes. A virtual output is known to applications by it.
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "is_default")]
     pub gain: f32,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub mute: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub solo: bool,
-    /// The buses it goes to, e.g. `["A1", "B1"]`
+    /// The IDs of the buses it goes to
     #[serde(default)]
     pub to: Vec<String>,
+    /// All mixed together
+    #[serde(default, rename = "source", skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<Source>,
 }
 
-/// What a physical bus, A1 to A5, plays to.
+/// A bus is physical if it has a device, and virtual otherwise.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Output {
-    pub bus: String,
-    /// A device's ID or name, or `default`
-    pub device: String,
-    #[serde(default)]
+pub struct Bus {
+    /// Never changes. A virtual microphone is known to applications by it.
+    pub id: String,
+    pub name: String,
+    /// What it plays to: a device's ID or name, or `default`
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub device: Option<String>,
+    /// Whether applications see a virtual bus as a microphone with its name
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub microphone: bool,
+    #[serde(default, skip_serializing_if = "is_default")]
     pub gain: f32,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub mute: bool,
-}
-
-/// A virtual microphone, B1 to B3.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Virtual {
-    pub bus: String,
-    #[serde(default)]
-    pub gain: f32,
-    #[serde(default)]
-    pub mute: bool,
+    /// The IDs of the buses it goes to
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub to: Vec<String>,
 }
 
 /// A mixer setup, as in the configuration file.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    /// Up to 8
-    #[serde(default, rename = "input")]
+    #[serde(default, rename = "input", skip_serializing_if = "Vec::is_empty")]
     pub inputs: Vec<Input>,
-    /// The first one connected is the clock for all others
-    #[serde(default, rename = "output")]
-    pub outputs: Vec<Output>,
-    #[serde(default, rename = "microphone")]
-    pub microphones: Vec<Virtual>,
+    /// The first one with a connected device is the clock for all others
+    #[serde(default, rename = "bus", skip_serializing_if = "Vec::is_empty")]
+    pub buses: Vec<Bus>,
 }
 
-pub fn bus_name(index: usize) -> String {
-    if index < PHYSICAL { format!("A{}", index + 1) } else { format!("B{}", index - PHYSICAL + 1) }
+/// An ID nothing had before: an application set to a removed device mustn't end up with another one.
+pub fn new_id() -> String {
+    use std::hash::{BuildHasher, RandomState};
+    format!("{:012x}", RandomState::new().hash_one(0) >> 16)
 }
 
-pub fn bus_index(name: &str) -> Result<usize> {
-    (0..BUSES)
-        .find(|i| bus_name(*i).eq_ignore_ascii_case(name))
-        .ok_or(format!("there is no bus {name:?}: they are A1 to A{PHYSICAL} and B1 to B{VIRTUAL}"))
+pub(crate) fn check_name(name: &str) -> Result<()> {
+    let fits = !name.trim().is_empty() && name.chars().count() <= 64 && !name.chars().any(char::is_control);
+    if fits { Ok(()) } else { Err(format!("{name:?} can't be a name: use 1 to 64 characters")) }
 }
 
 impl Config {
-    /// The inputs with their places, counted from 0. These can be too high or taken twice until `check`.
-    pub fn strips(&self) -> impl Iterator<Item = (usize, &Input)> {
-        let mut next = 0;
-        self.inputs.iter().map(move |input| {
-            let place = input.strip.map_or(next, |s| s.wrapping_sub(1));
-            next = place.wrapping_add(1);
-            (place, input)
-        })
-    }
-
+    /// Also takes files from before buses had names.
     pub fn parse(text: &str) -> Result<Self> {
-        let config: Self = toml::from_str(text).map_err(|e| e.to_string())?;
+        let config = match old::parse(text)? {
+            Some(config) => config,
+            None => toml::from_str(text).map_err(|e| e.to_string())?,
+        };
         config.check()?;
         Ok(config)
     }
 
     pub fn check(&self) -> Result<()> {
-        if self.inputs.len() > INPUTS {
-            return Err(format!("{} inputs: there can be {INPUTS}", self.inputs.len()));
-        }
-        let mut strips = [false; INPUTS];
-        for (i, _) in self.strips() {
-            let strip = strips.get_mut(i).ok_or(format!("there is no such strip: they are 1 to {INPUTS}"))?;
-            if std::mem::replace(strip, true) {
-                return Err(format!("strip {} is there twice", i + 1));
+        let sources: usize = self.inputs.iter().map(|i| i.sources.len()).sum();
+        for (n, most, what) in
+            [(self.inputs.len(), INPUTS, "inputs"), (self.buses.len(), BUSES, "buses"), (sources, SOURCES, "sources")]
+        {
+            if n > most {
+                return Err(format!("{n} {what}: there can be {most}"));
             }
         }
-        let mut used = [false; BUSES];
-        let outputs = self.outputs.iter().map(|o| (&o.bus, false));
-        for (name, microphone) in outputs.chain(self.microphones.iter().map(|m| (&m.bus, true))) {
-            let bus = bus_index(name)?;
-            if (bus >= PHYSICAL) != microphone {
-                return Err(format!("{name}: outputs are A1 to A{PHYSICAL}, microphones B1 to B{VIRTUAL}"));
+        let mut ids = HashSet::new();
+        let inputs = self.inputs.iter().map(|i| (&i.id, &i.name));
+        for (id, name) in inputs.chain(self.buses.iter().map(|b| (&b.id, &b.name))) {
+            check_name(name)?;
+            let known = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+            if id.is_empty() || id.len() > 64 || !id.chars().all(known) {
+                return Err(format!("{id:?} can't be an ID: use letters, digits, - and _"));
             }
-            if std::mem::replace(&mut used[bus], true) {
-                return Err(format!("{name} is there twice"));
+            if !ids.insert(id) {
+                return Err(format!("the ID {id} is there twice"));
             }
         }
-        let mut cables = [false; VIRTUAL];
+        let places: HashMap<&str, usize> = self.buses.iter().enumerate().map(|(i, b)| (b.id.as_str(), i)).collect();
+        let place = |id: &String| places.get(id.as_str()).copied().ok_or(format!("there is no bus with the ID {id}"));
         for input in &self.inputs {
-            input.to.iter().try_for_each(|name| bus_index(name).map(drop))?;
-            match input.source {
-                Source::Virtual(n) => {
-                    let cable = n.checked_sub(1).and_then(|n| cables.get_mut(n));
-                    let cable = cable.ok_or(format!("there is no virtual output {n}: they are 1 to {VIRTUAL}"))?;
-                    if std::mem::replace(cable, true) {
-                        return Err(format!("virtual output {n} is there twice"));
-                    }
-                }
-                Source::Tone(hz) if !(1.0..20_000.0).contains(&hz) => return Err(format!("a tone of {hz} Hz")),
-                _ => {}
+            input.to.iter().try_for_each(|id| place(id).map(drop))?;
+            if input.sources.iter().filter(|s| s.from == From::Output).count() > 1 {
+                return Err(format!("{} is a virtual output twice", input.name));
             }
+            for source in &input.sources {
+                match source.from {
+                    From::Tone(hz) if !(1.0..20_000.0).contains(&hz) => return Err(format!("a tone of {hz} Hz")),
+                    _ => {}
+                }
+            }
+        }
+        let mut to = vec![];
+        for bus in &self.buses {
+            if bus.microphone && bus.device.is_some() {
+                return Err(format!("{} can't have a device and be a microphone", bus.name));
+            }
+            to.push(bus.to.iter().map(place).collect::<Result<Vec<_>>>()?);
+        }
+        // take away buses that go nowhere (any more) until nothing changes: what's left goes round
+        let mut left: HashSet<usize> = (0..to.len()).collect();
+        while let Some(end) = left.iter().copied().find(|b| to[*b].iter().all(|t| !left.contains(t))) {
+            left.remove(&end);
+        }
+        if let Some(b) = left.iter().min() {
+            return Err(format!("{} comes back to itself through other buses", self.buses[*b].name));
+        }
+        if self.cables().count() > BUSES {
+            return Err(format!("there can be {BUSES} virtual devices"));
         }
         Ok(())
+    }
+
+    /// The IDs of the devices applications see.
+    fn cables(&self) -> impl Iterator<Item = &str> {
+        let outputs = self.inputs.iter().filter(|i| i.sources.iter().any(|s| s.from == From::Output));
+        let microphones = self.buses.iter().filter(|b| b.microphone);
+        outputs.map(|i| i.id.as_str()).chain(microphones.map(|b| b.id.as_str()))
     }
 }

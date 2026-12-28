@@ -9,24 +9,42 @@ function Defaults { (& $exe devices | Select-String -Context 1 'default') -join 
 $before = Defaults
 @'
 [[input]]
-source = { tone = 997.0 }
-to = ["A1", "B1"]
+id = "tone"
+name = "Tone"
+to = ["muted", "b1"]
+source = [{ from = { tone = 997.0 } }]
+# What a program plays to a virtual output, through a bus into another bus
 [[input]]
-source = { virtual = 1 }
-to = ["A1", "B2"]
+id = "in1"
+name = "Busmix In 1"
+to = ["muted", "group"]
+source = [{ from = "output" }]
 [[input]]
-source = { app = "player.exe" }
-to = ["B3"]
-[[output]]
-bus = "A1"
+id = "app"
+name = "Application"
+to = ["b3"]
+source = [{ from = { app = "player.exe" } }]
+[[bus]]
+id = "muted"
+name = "Speakers"
 device = "default"
 mute = true
-[[microphone]]
-bus = "B1"
-[[microphone]]
-bus = "B2"
-[[microphone]]
-bus = "B3"
+[[bus]]
+id = "group"
+name = "Group"
+to = ["b2"]
+[[bus]]
+id = "b1"
+name = "Busmix B1"
+microphone = true
+[[bus]]
+id = "b2"
+name = "Busmix B2"
+microphone = true
+[[bus]]
+id = "b3"
+name = "Busmix B3"
+microphone = true
 '@ | Set-Content -Encoding ascii "$here\test.toml"
 $script:all = @()
 function Start-It($name, $program, $arguments) {
@@ -41,7 +59,7 @@ try {
     foreach ($try in 1..40) {
         Start-Sleep -Milliseconds 500
         $found = (& $exe devices) -join "`n"
-        if (('B1', 'B2', 'B3', 'In 1' | Where-Object { $found -notmatch "Busmix $_\)" }).Count -eq 0) { break }
+        if (('B1', 'B2', 'B3', 'In 1' | Where-Object { $found -notmatch "Busmix $_ \(" }).Count -eq 0) { break }
     }
     "devices ready after $($try / 2) s"
     $null = Start-It 'player' "$here\player.exe" "play `"Busmix In 1`" --seconds $($Seconds + 20)"
@@ -53,7 +71,7 @@ try {
         "$name exit $($listeners[$i].ExitCode): $(Get-Content "$here\$name.txt") $(Get-Content "$here\$name.err")"
         $i++
     }
-    Get-Content "$here\mixer.txt" -Tail 7
+    Get-Content "$here\mixer.txt" -Tail 14
     Get-Content "$here\mixer.err"
     "mixer used $([math]::Round($mixer.TotalProcessorTime.TotalSeconds, 1)) s of processor time in $([math]::Round(((Get-Date) - $mixer.StartTime).TotalSeconds)) s"
 } finally {

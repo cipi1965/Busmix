@@ -1,15 +1,24 @@
-# Everything played to "Busmix In 1" goes to two outputs at once, kept in step.
+# Everything played to "Party" goes to two outputs at once, kept in step, through a bus that sets the volume of both.
 
 [[input]]
-source = { virtual = 1 }
-to = ["A1", "A2"]
+id = "party"
+name = "Party"
+to = ["both"]
+source = [{ from = "output" }]
 
-[[output]]
-bus = "A1"
+[[bus]]
+id = "both"
+name = "Both rooms"
+to = ["here", "there"]
+
+[[bus]]
+id = "here"
+name = "Living room"
 device = "default"
 
-[[output]]
-bus = "A2"
+[[bus]]
+id = "there"
+name = "Kitchen"
 # A name or ID from `busmix devices`
 device = "Headphones"
 gain = -6.0

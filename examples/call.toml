@@ -1,23 +1,41 @@
-# For a call: others hear your microphone and one application; you hear the application and the call.
-# In the call's settings, choose "Busmix B1" as microphone and "Busmix In 1" as speaker.
+# For a call: others hear your microphone and your music; you hear the music and the call.
+# In the call's settings, choose "Call mic" as microphone and "Call" as speaker.
 
 [[input]]
-source = { device = "default" }
-to = ["B1"]
+id = "me"
+name = "My voice"
+to = ["call-mic"]
+source = [{ from = { device = "default" } }]
 
+# Several applications can be mixed together under one fader
 [[input]]
-# An ID from `busmix apps`. Windows shows program names instead, e.g. "Spotify.exe".
-source = { app = "com.spotify.client" }
+id = "music"
+name = "Music"
 gain = -10.0
-to = ["A1", "B1"]
+to = ["headphones", "call-mic"]
 
+[[input.source]]
+# An ID from `busmix apps`. Windows shows program names instead, e.g. "Spotify.exe".
+from = { app = "com.spotify.client" }
+
+[[input.source]]
+from = { app = "com.apple.Music" }
+gain = -3.0
+
+# A virtual output: applications can play to "Call"
 [[input]]
-source = { virtual = 1 }
-to = ["A1"]
+id = "call"
+name = "Call"
+to = ["headphones"]
+source = [{ from = "output" }]
 
-[[output]]
-bus = "A1"
+[[bus]]
+id = "headphones"
+name = "Headphones"
 device = "default"
 
-[[microphone]]
-bus = "B1"
+# A virtual microphone. Applications recognise it by the ID, so the name can change at any time.
+[[bus]]
+id = "call-mic"
+name = "Call mic"
+microphone = true

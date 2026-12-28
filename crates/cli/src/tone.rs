@@ -17,7 +17,7 @@ fn device(wanted: &str, input: bool) -> Result<String> {
                 d.default_output
             }
         }
-        _ => d.id == wanted || d.name == wanted || d.name.ends_with(&format!("{wanted})")),
+        _ => d.id == wanted || d.name == wanted || d.name.starts_with(&format!("{wanted} (")),
     });
     Ok(found.ok_or(format!("no device {wanted:?}"))?.id.clone())
 }

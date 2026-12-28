@@ -5,7 +5,7 @@ mod virtual_usb;
 mod wasapi;
 
 pub use apps::{app_name, apps};
-pub use virtual_usb::{open_virtual_microphone, open_virtual_output};
+pub use virtual_usb::{open_virtual_microphone, open_virtual_output, set_cables};
 pub use wasapi::{devices, open_app, open_input, open_output, raw, volume};
 
 use std::time::Duration;

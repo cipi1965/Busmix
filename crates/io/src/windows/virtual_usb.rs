@@ -1,8 +1,11 @@
 //! Virtual devices: emulated USB Audio 2.0 devices that usbip-win2 plugs in, and Windows' own USB audio driver runs.
 
+use super::wasapi;
 use crate::stream::{Activity, Backend, InputFn, OutputFn, Stream, scratch};
-use crate::{Cable, RATE, Result, VIRTUAL};
+use crate::{Cable, RATE, Result};
 use busmix_engine::{Frame, MAX_BLOCK, now_ns};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 use usbip_audio::uac2::{Uac2Config, Uac2Device, Uac2Streams};
@@ -12,24 +15,35 @@ const SCALE: f32 = i32::MAX as f32;
 /// A device that returns sooner than this can be invalidated by Windows while it's still removing the old one.
 const PAUSE: Duration = Duration::from_millis(500);
 
-fn name(cable: Cable) -> String {
-    match cable {
-        Cable::Microphone(n) => format!("Busmix B{}", n + 1),
-        Cable::Output(n) => format!("Busmix In {}", n + 1),
-    }
-}
-fn index(cable: Cable) -> usize {
-    match cable {
-        Cable::Microphone(n) => n,
-        Cable::Output(n) => VIRTUAL + n,
-    }
+const VENDOR: u16 = 0x1209;
+/// pid.codes' ID for private tests: a release needs its own
+const PRODUCT: u16 = 0x0001;
+
+fn serial(id: &str) -> String {
+    // Windows remembers a device's kind by it
+    format!("{id}-line")
 }
 
-/// By the name Windows gives the endpoint, e.g. "Microphone (Busmix B1)".
-pub fn is_own(endpoint: &str) -> bool {
-    (0..VIRTUAL)
-        .flat_map(|n| [Cable::Microphone(n), Cable::Output(n)])
-        .any(|c| endpoint.contains(&format!("({})", name(c))) || endpoint.contains(&format!("- {})", name(c))))
+/// Whether one of ours, by the path of its USB interface, e.g. `USB\VID_1209&PID_0001&MI_00\7&...`
+pub fn is_own(path: &str) -> bool {
+    path.to_ascii_uppercase().contains(&format!("VID_{VENDOR:04X}&PID_{PRODUCT:04X}"))
+}
+
+/// Gives the devices their names. They come and go with their streams, and Windows takes a moment to set up a new one:
+/// until then the answer is false.
+pub fn set_cables(cables: &[Cable]) -> Result<bool> {
+    let endpoints = wasapi::own_endpoints()?;
+    let mut all = true;
+    for cable in cables {
+        // Windows' own spelling of the USB device's path is in capitals
+        let end = format!("\\{}", serial(&cable.id)).to_ascii_uppercase();
+        match endpoints.iter().find(|e| e.usb_device.to_ascii_uppercase().ends_with(&end)) {
+            Some(endpoint) if endpoint.name != cable.name => wasapi::rename(&endpoint.id, &cable.name)?,
+            Some(_) => {}
+            None => all = false,
+        }
+    }
+    Ok(all)
 }
 
 enum Callback {
@@ -133,17 +147,17 @@ fn server() -> Result<&'static Server> {
     server.as_ref().map_err(|e| format!("virtual devices: {e}"))
 }
 
-/// When each device was removed last.
-fn removed() -> MutexGuard<'static, [Option<Instant>; 2 * VIRTUAL]> {
-    static REMOVED: Mutex<[Option<Instant>; 2 * VIRTUAL]> = Mutex::new([None; 2 * VIRTUAL]);
-    REMOVED.lock().unwrap_or_else(|e| e.into_inner())
+/// When each device was removed last, by its ID.
+fn removed() -> MutexGuard<'static, HashMap<String, Instant>> {
+    static REMOVED: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    REMOVED.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
 }
 
 struct Attached {
     exe: std::path::PathBuf,
     port: u32,
     bus_id: String,
-    cable: Cable,
+    id: String,
 }
 
 impl Backend for Attached {
@@ -159,21 +173,20 @@ impl Drop for Attached {
             // also unplugs it, should that have failed
             server.remove(&self.bus_id);
         }
-        removed()[index(self.cable)] = Some(Instant::now());
+        removed().insert(std::mem::take(&mut self.id), Instant::now());
     }
 }
 
-fn config(cable: Cable) -> Uac2Config {
-    let (name, microphone) = (name(cable), matches!(cable, Cable::Microphone(_)));
+fn config(id: &str, microphone: bool) -> Uac2Config {
     Uac2Config {
-        vendor_id: 0x1209,
-        // pid.codes' ID for private tests: a release needs its own
-        product_id: 0x0001,
+        vendor_id: VENDOR,
+        product_id: PRODUCT,
         bcd_device: 0x0100,
         manufacturer: "Busmix".into(),
         // Windows remembers a device's kind by it
-        serial: name.to_lowercase().replace(' ', "-") + "-line",
-        product: name,
+        serial: serial(id),
+        // Windows shows it in brackets after the name, and never changes it
+        product: "Busmix".into(),
         sample_rate: RATE,
         playback_channels: if microphone { 0 } else { 2 },
         capture_channels: if microphone { 2 } else { 0 },
@@ -184,30 +197,32 @@ fn config(cable: Cable) -> Uac2Config {
     }
 }
 
-fn open(cable: Cable, callback: Callback) -> Result<Stream> {
+fn open(id: &str, microphone: bool, callback: Callback) -> Result<Stream> {
     let exe = usbip_exe::find().ok_or("usbip-win2 isn't installed")?;
-    let last = removed()[index(cable)];
+    let last = removed().get(id).copied();
     if let Some(left) = last.and_then(|t| PAUSE.checked_sub(t.elapsed())) {
         std::thread::sleep(left);
     }
     let activity = Arc::new(Activity::default());
     let streams = Streams { callback: Mutex::new((callback, scratch())), activity: activity.clone() };
     let server = server()?;
-    let bus_id = format!("1-{}", index(cable) + 1);
-    server.add(&bus_id, Arc::new(Line(Uac2Device::new(config(cable), streams)?)));
+    // never the same again, so that nothing left of an earlier device is in the way
+    static COUNT: AtomicU32 = AtomicU32::new(1);
+    let bus_id = format!("1-{}", COUNT.fetch_add(1, Relaxed));
+    server.add(&bus_id, Arc::new(Line(Uac2Device::new(config(id, microphone), streams)?)));
     let port = usbip_exe::attach(&exe, server.port(), &bus_id).inspect_err(|_| server.remove(&bus_id))?;
-    let attached = Attached { exe, port, bus_id, cable };
+    let attached = Attached { exe, port, bus_id, id: id.into() };
     // Windows transfers audio only while an application uses the device
     Ok(Stream::new(RATE, activity, Box::new(attached)).may_idle())
 }
 
 /// Sends audio to one of our virtual microphones.
-pub fn open_virtual_microphone(n: usize, make: impl FnOnce(u32) -> OutputFn) -> Result<Stream> {
-    open(Cable::Microphone(n), Callback::Output(make(RATE)))
+pub fn open_virtual_microphone(id: &str, make: impl FnOnce(u32) -> OutputFn) -> Result<Stream> {
+    open(id, true, Callback::Output(make(RATE)))
 }
 /// Gets what applications play to one of our virtual outputs.
-pub fn open_virtual_output(n: usize, make: impl FnOnce(u32) -> InputFn) -> Result<Stream> {
-    open(Cable::Output(n), Callback::Input(make(RATE)))
+pub fn open_virtual_output(id: &str, make: impl FnOnce(u32) -> InputFn) -> Result<Stream> {
+    open(id, false, Callback::Input(make(RATE)))
 }
 
 #[cfg(test)]
@@ -219,7 +234,7 @@ mod tests {
         for microphone in [true, false] {
             let callback = Mutex::new((Callback::Input(Box::new(|_, _| ())), scratch()));
             let streams = Streams { callback, activity: Default::default() };
-            let config = config(if microphone { Cable::Microphone(0) } else { Cable::Output(0) });
+            let config = config("test", microphone);
             let device = Uac2Device::new(config, streams).unwrap();
             let before = device.configuration_descriptor();
             let after = Line(device).configuration_descriptor();

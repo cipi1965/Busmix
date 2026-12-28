@@ -1,0 +1,23 @@
+# For a call: others hear your microphone and one application; you hear the application and the call.
+# In the call's settings, choose "Busmix B1" as microphone and "Busmix In 1" as speaker.
+
+[[input]]
+source = { device = "default" }
+to = ["B1"]
+
+[[input]]
+# An ID from `busmix apps`. Windows shows program names instead, e.g. "Spotify.exe".
+source = { app = "com.spotify.client" }
+gain = -10.0
+to = ["A1", "B1"]
+
+[[input]]
+source = { virtual = 1 }
+to = ["A1"]
+
+[[output]]
+bus = "A1"
+device = "default"
+
+[[microphone]]
+bus = "B1"

@@ -1,6 +1,6 @@
 //! Sessions with devices that come and go. Everything played is silent.
 
-use busmix_io::{Config, Session, SlotStatus};
+use busmix_io::{Bus, Config, From, Input, Session, SlotStatus, Source, new_id};
 use std::time::{Duration, Instant};
 
 fn until(session: &Session, what: &str, ready: impl Fn(&Session) -> bool) {
@@ -14,47 +14,155 @@ fn running(s: &SlotStatus) -> bool {
     s.problem.is_none() && s.frames > 0
 }
 
+/// An input for each list of sources, all to the first bus, and buses with nothing behind them.
+fn setup(inputs: &[&str], buses: &[&str]) -> Config {
+    let input = |(i, sources): (usize, &&str)| {
+        format!("[[input]]\nid = \"i{i}\"\nname = \"Input {i}\"\nto = [\"b0\"]\nsource = [{sources}]\n")
+    };
+    let bus = |(i, more): (usize, &&str)| format!("[[bus]]\nid = \"b{i}\"\nname = \"Bus {i}\"\n{more}\n");
+    let inputs: String = inputs.iter().enumerate().map(input).collect();
+    Config::parse(&(inputs + &buses.iter().enumerate().map(bus).collect::<String>())).unwrap()
+}
+const TONE: &str = "{ from = { tone = 440.0 } }";
+/// How loud the tone is
+const LEVEL: f32 = 0.1;
+
+/// The next peak of a bus, once whatever changed has been heard.
+fn peak(session: &Session, bus: usize) -> f32 {
+    std::thread::sleep(Duration::from_millis(150));
+    session.controls().buses[bus].level.take_peaks();
+    std::thread::sleep(Duration::from_millis(50));
+    session.controls().buses[bus].level.take_peaks()[0]
+}
+fn near(a: f32, b: f32) -> bool {
+    (a - b).abs() < 0.004
+}
+
 #[test]
 fn the_mixer_runs_without_any_output() {
-    let text = "[[input]]\nsource = { tone = 440.0 }\nto = [\"A1\", \"B1\"]\ngain = -20.0";
-    let session = Session::start(&Config::parse(text).unwrap()).unwrap();
-    until(&session, "the tone arrives", |s| s.controls().buses[0].level.take_peaks()[0] > 0.009);
+    let session = Session::start(&setup(&[TONE], &["", "gain = -20.0"]), None).unwrap();
+    until(&session, "the tone arrives", |s| near(peak(s, 0), LEVEL));
     let status = session.status();
     assert_eq!(status.master, None);
     assert!(status.buses.iter().all(|b| b.unused));
+    session.remove_source(session.layout().inputs[0].sources[0].index);
+    until(&session, "the source ends", |s| s.status().sources[0].unused);
+    assert_eq!(peak(&session, 0), 0.0);
+}
+
+#[test]
+fn everything_can_change_while_it_runs() {
+    let session = Session::start(&setup(&[TONE], &["", "to = [\"b0\"]"]), None).unwrap();
+    until(&session, "the tone arrives", |s| near(peak(s, 0), LEVEL));
+
+    // a second source in the same input
+    let tone = |hz| Source { gain: -6.0206, ..Source::new(From::Tone(hz)) };
+    let second = session.add_source(0, &tone(1000.0)).unwrap();
+    until(&session, "both sources are heard", |s| near(peak(s, 0), LEVEL * 1.5));
+    session.remove_source(second);
+    until(&session, "one is left", |s| near(peak(s, 0), LEVEL));
+
+    // another input, through another bus
+    let bus = Bus {
+        id: new_id(),
+        name: "New".into(),
+        device: None,
+        microphone: false,
+        gain: 0.0,
+        mute: false,
+        to: vec!["b1".into()],
+    };
+    let new = session.add_bus(&bus).unwrap();
+    assert!(!session.controls().send_bus(0, new, true), "b1 goes to b0");
+    // of another pitch: two of the same would add up or cancel, as chance has it
+    let sources = vec![Source::new(From::Tone(1310.0))];
+    let input = Input { to: vec![bus.id.clone()], id: new_id(), sources, ..session.config().inputs[0].clone() };
+    let added = session.add_input(&input).unwrap();
+    until(&session, "it goes all the way", |s| near(peak(s, 0), LEVEL * 2.0) && near(peak(s, new), LEVEL));
+
+    // names
+    session.rename_bus(new, " Stream ").unwrap();
+    session.rename_input(added, "Guitar").unwrap();
+    assert!(session.rename_bus(new, "").is_err());
+    let layout = session.layout();
+    assert_eq!((&*layout.bus(new).unwrap().name, &*layout.input(added).unwrap().name), ("Stream", "Guitar"));
+    assert_eq!(layout.free_name("Stream"), "Stream 2");
+
+    // a copy gets and sends the same
+    let copy = session.duplicate_bus(new).unwrap();
+    until(&session, "the copy sounds too", |s| near(peak(s, copy), LEVEL) && near(peak(s, 0), LEVEL * 3.0));
+    assert_eq!(session.layout().bus(copy).unwrap().name, "Stream 2");
+    session.controls().inputs[added].solo.store(true, std::sync::atomic::Ordering::Relaxed);
+    let twin = session.duplicate_input(added).unwrap();
+    assert!(session.controls().inputs[twin].routed(copy) && session.controls().inputs[twin].routed(new));
+
     let saved = session.config();
-    assert_eq!((saved.inputs[0].gain.round(), &saved.inputs[0].to), (-20.0, &vec!["A1".into(), "B1".into()]));
-    // a changed source replaces the old one
-    session.set_input(0, None);
-    until(&session, "the input ends", |s| s.status().inputs[0].unused);
-    session.controls().buses[0].level.take_peaks();
-    std::thread::sleep(Duration::from_millis(100));
-    assert_eq!(session.controls().buses[0].level.take_peaks(), [0.0; 2]);
+    assert_eq!(saved.check(), Ok(()));
+    assert_eq!(saved.buses.len(), 4);
+    assert_ne!(saved.buses[2].id, saved.buses[3].id);
+    // both had solo, which must not outlive them
+    session.remove_input(added);
+    session.remove_input(twin);
+    session.remove_bus(new);
+    session.remove_bus(copy);
+    until(&session, "all is as before", |s| near(peak(s, 0), LEVEL));
+    assert_eq!(session.config(), setup(&[TONE], &["", "to = [\"b0\"]"]));
+}
+
+#[test]
+fn there_is_room_for_many() {
+    let session = Session::start(&Config::default(), None).unwrap();
+    let bus = |n: usize| Bus {
+        id: format!("b{n}"),
+        name: format!("Bus {n}"),
+        device: None,
+        microphone: false,
+        gain: 0.0,
+        mute: false,
+        to: (n > 0).then(|| format!("b{}", n - 1)).into_iter().collect(),
+    };
+    for round in 0..3 {
+        let all: Vec<_> = (0..64).map(|n| session.add_bus(&bus(n)).unwrap()).collect();
+        assert!(session.add_bus(&bus(99)).unwrap_err().contains("64"));
+        // through all of them in one block
+        let input = Input {
+            id: "tone".into(),
+            name: "Tone".into(),
+            gain: 0.0,
+            mute: false,
+            solo: false,
+            to: vec!["b63".into()],
+            sources: vec![Source::new(From::Tone(440.0))],
+        };
+        let input = session.add_input(&input).unwrap();
+        until(&session, &format!("round {round}"), |s| near(peak(s, all[0]), LEVEL));
+        session.remove_input(input);
+        all.into_iter().rev().for_each(|b| session.remove_bus(b));
+        assert_eq!(session.config(), Config::default());
+    }
 }
 
 #[test]
 fn a_saved_setup_comes_back_the_same() {
-    let text = "[[input]]\nstrip = 3\nsource = { tone = 440.0 }\nto = [\"B2\"]\ngain = -8.7\n\
-                [[input]]\nstrip = 7\nsource = { app = \"no.such.app\" }\nmute = true";
-    let config = Config::parse(text).unwrap();
-    let session = Session::start(&config).unwrap();
+    let sources = format!("{TONE}, {{ from = {{ app = \"no-such-app\" }}, gain = -8.7, direct = true }}");
+    let config = setup(&["", &sources], &["mute = true\nto = [\"b2\"]", "device = \"nothing\"", ""]);
+    let session = Session::start(&config, None).unwrap();
     assert_eq!(session.config(), config);
     let again = Config::parse(&toml::to_string(&session.config()).unwrap()).unwrap();
     assert_eq!(again, config);
-    until(&session, "names are known", |s| !s.status().inputs[2].name.is_empty());
-    assert!(session.status().inputs[0].unused && session.status().inputs[6].name == "no.such.app");
+    until(&session, "names are known", |s| s.status().sources[1].name == "no-such-app");
 }
 
 #[test]
 fn a_missing_device_is_reported_and_harms_nothing() {
-    let text = "[[input]]\nsource = { tone = 440.0 }\nto = [\"A1\"]\n[[input]]\nsource = { device = \"nothing\" }\n\
-                [[input]]\nsource = { app = \"no.such.app\" }\n[[output]]\nbus = \"A1\"\ndevice = \"nothing\"";
-    let session = Session::start(&Config::parse(text).unwrap()).unwrap();
+    let missing = ["{ from = { device = \"nothing\" } }", "{ from = { app = \"no-such-app\" } }"];
+    let config = setup(&[TONE, missing[0], missing[1]], &["device = \"nothing\""]);
+    let session = Session::start(&config, None).unwrap();
     until(&session, "problems are reported", |s| {
         let s = s.status();
-        s.inputs[1].problem.is_some() && s.inputs[2].problem.is_some() && s.buses[0].problem.is_some()
+        s.sources[1].problem.is_some() && s.sources[2].problem.is_some() && s.buses[0].problem.is_some()
     });
-    until(&session, "the tone still runs", |s| running(&s.status().inputs[0]));
+    until(&session, "the tone still runs", |s| running(&s.status().sources[0]));
 }
 
 /// Needs an output device; plays only silence to it.
@@ -104,10 +212,8 @@ mod unplugging {
     fn outputs_reconnect_and_hand_over_the_clock() {
         let one = Fake::plug_in("busmix-test-1");
         let _two = Fake::plug_in("busmix-test-2");
-        let text = "[[input]]\nsource = { tone = 440.0 }\nto = [\"A1\", \"A2\"]\n\
-                    [[output]]\nbus = \"A1\"\ndevice = \"busmix-test-1\"\nmute = true\n\
-                    [[output]]\nbus = \"A2\"\ndevice = \"busmix-test-2\"\nmute = true";
-        let session = Session::start(&Config::parse(text).unwrap()).unwrap();
+        let bus = |n| format!("device = \"busmix-test-{n}\"\nmute = true");
+        let session = Session::start(&setup(&[TONE], &[&bus(1), &bus(2)]), None).unwrap();
         let both = |s: &Session| running(&s.status().buses[0]) && running(&s.status().buses[1]);
         until(&session, "both outputs run", both);
         assert_eq!(session.status().master, Some(0));
@@ -118,9 +224,9 @@ mod unplugging {
             s.master == Some(1) && running(&s.buses[1]) && s.buses[0].problem.is_some()
         });
         // the input's audio keeps moving
-        session.controls().inputs[0].level.take_peaks();
+        session.controls().sources[0].take_peaks();
         std::thread::sleep(Duration::from_millis(300));
-        assert!(session.controls().inputs[0].level.take_peaks()[0] > 0.09);
+        assert!(session.controls().sources[0].take_peaks()[0] > 0.09);
 
         let _one = Fake::plug_in("busmix-test-1");
         until(&session, "A1 returns", |s| both(s) && s.status().buses[0].opened == 2);
@@ -128,7 +234,7 @@ mod unplugging {
         let before = session.status();
         std::thread::sleep(Duration::from_secs(4));
         let after = session.status();
-        for (b, a) in before.inputs.iter().chain(&before.buses).zip(after.inputs.iter().chain(&after.buses)) {
+        for (b, a) in before.sources.iter().chain(&before.buses).zip(after.sources.iter().chain(&after.buses)) {
             assert_eq!(b.glitches, a.glitches, "{a:?}");
         }
     }

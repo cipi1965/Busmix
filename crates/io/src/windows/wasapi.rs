@@ -8,7 +8,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, Sender, channel, sync_channel};
 use std::thread::JoinHandle;
-use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+use windows::Win32::Devices::DeviceAndDriverInstallation::*;
+use windows::Win32::Devices::FunctionDiscovery::{PKEY_Device_DeviceDesc, PKEY_Device_FriendlyName};
 use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::*;
@@ -16,7 +17,9 @@ use windows::Win32::Media::Multimedia::WAVE_FORMAT_IEEE_FLOAT;
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, STGM_READ};
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
-use windows::core::{GUID, HSTRING, Interface, PROPVARIANT, implement};
+use windows::core::{
+    GUID, HRESULT, HSTRING, IUnknown, IUnknown_Vtbl, Interface, PCWSTR, PROPVARIANT, implement, interface,
+};
 
 const FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
 /// The format Windows mixes at for a device, as a WAVEFORMATEX
@@ -37,6 +40,9 @@ fn id(device: &IMMDevice) -> Option<String> {
     }
 }
 
+/// Windows doesn't document this one: which device an endpoint belongs to.
+const DEVICE_PATH: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0xb3f8fa53_0004_438e_9003_51a46e139bfc), pid: 2 };
+
 /// A PROPVARIANT that holds bytes.
 #[repr(C)]
 struct Blob {
@@ -46,6 +52,16 @@ struct Blob {
     data: *const u8,
 }
 const VT_BLOB: u16 = 65;
+
+/// A PROPVARIANT with a string that it doesn't own.
+#[repr(C)]
+struct Text {
+    kind: u16,
+    reserved: [u16; 3],
+    text: *mut u16,
+    rest: usize,
+}
+const VT_LPWSTR: u16 = 31;
 
 /// Channels and rate, without opening the device.
 fn device_format(value: &PROPVARIANT) -> Option<(u32, u32)> {
@@ -70,9 +86,10 @@ pub fn devices() -> Result<Vec<Device>> {
                 let name = unsafe { store.GetValue(&PKEY_Device_FriendlyName) }.ok()?.to_string();
                 let format = unsafe { store.GetValue(&DEVICE_FORMAT) }.ok()?;
                 let (channels, rate) = device_format(&format).unwrap_or((2, 0));
+                let path = unsafe { store.GetValue(&DEVICE_PATH) }.map(|p| p.to_string()).unwrap_or_default();
                 let (id, input) = (id(&device)?, flow == eCapture);
                 Some(Device {
-                    own: super::virtual_usb::is_own(&name),
+                    own: super::virtual_usb::is_own(&path),
                     built_in: false,
                     inputs: if input { channels } else { 0 },
                     outputs: if input { 0 } else { channels },
@@ -88,6 +105,73 @@ pub fn devices() -> Result<Vec<Device>> {
         }
     }
     Ok(devices)
+}
+
+/// An endpoint of one of our virtual devices.
+pub struct Endpoint {
+    pub id: String,
+    /// Only the part that can change
+    pub name: String,
+    /// The path of the whole USB device, which ends with its serial number
+    pub usb_device: String,
+}
+
+pub fn own_endpoints() -> Result<Vec<Endpoint>> {
+    let list = unsafe { enumerator()?.EnumAudioEndpoints(eAll, DEVICE_STATE_ACTIVE) };
+    let list = list.map_err(at("EnumAudioEndpoints"))?;
+    let endpoint = |i| {
+        let device = unsafe { list.Item(i) }.ok()?;
+        let store = unsafe { device.OpenPropertyStore(STGM_READ) }.ok()?;
+        let text = |key| unsafe { store.GetValue(key) }.ok().map(|v| v.to_string());
+        let path = text(&DEVICE_PATH).filter(|p| super::virtual_usb::is_own(p))?;
+        // after `{1}.`
+        let path = path.split_once('.').map_or(path.as_str(), |(_, p)| p);
+        Some(Endpoint { id: id(&device)?, name: text(&PKEY_Device_DeviceDesc)?, usb_device: parent(path)? })
+    };
+    let count = unsafe { list.GetCount() }.map_err(at("GetCount"))?;
+    Ok((0..count).filter_map(endpoint).collect())
+}
+
+/// The path of the device that a device is part of.
+fn parent(path: &str) -> Option<String> {
+    let (mut node, mut above, mut buffer) = (0, 0, [0u16; 200]);
+    unsafe {
+        let found = CM_Locate_DevNodeW(&mut node, &HSTRING::from(path), CM_LOCATE_DEVNODE_NORMAL) == CR_SUCCESS
+            && CM_Get_Parent(&mut above, node, 0) == CR_SUCCESS
+            && CM_Get_Device_IDW(above, &mut buffer, 0) == CR_SUCCESS;
+        found.then(|| String::from_utf16_lossy(buffer.split(|c| *c == 0).next().unwrap_or_default()))
+    }
+}
+
+/// What Windows' own sound settings use to rename a device. Microsoft doesn't document it; it has been the same since
+/// Windows 7.
+#[interface("f8679f50-850a-41cf-9c72-430f290290c8")]
+unsafe trait IPolicyConfig: IUnknown {
+    fn get_mix_format(&self) -> HRESULT;
+    fn get_device_format(&self) -> HRESULT;
+    fn reset_device_format(&self) -> HRESULT;
+    fn set_device_format(&self) -> HRESULT;
+    fn get_processing_period(&self) -> HRESULT;
+    fn set_processing_period(&self) -> HRESULT;
+    fn get_share_mode(&self) -> HRESULT;
+    fn set_share_mode(&self) -> HRESULT;
+    fn get_property_value(&self) -> HRESULT;
+    fn set_property_value(&self, id: PCWSTR, fx: i32, key: *const PROPERTYKEY, value: *const PROPVARIANT) -> HRESULT;
+}
+const POLICY_CONFIG: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
+
+/// Changes a device's name for all applications, while it's in use.
+pub fn rename(id: &str, name: &str) -> Result<()> {
+    com();
+    unsafe {
+        let config: IPolicyConfig = CoCreateInstance(&POLICY_CONFIG, None, CLSCTX_ALL).map_err(at("PolicyConfig"))?;
+        let mut text: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        let value = Text { kind: VT_LPWSTR, reserved: [0; 3], text: text.as_mut_ptr(), rest: 0 };
+        let id = HSTRING::from(id);
+        let result =
+            config.set_property_value(PCWSTR(id.as_ptr()), 0, &PKEY_Device_DeviceDesc, (&raw const value).cast());
+        result.ok().map_err(at("renaming the device"))
+    }
 }
 
 /// A device's volume in dB with its range, and whether it's muted.

@@ -1,5 +1,6 @@
 use busmix_io::engine::Level;
-use busmix_io::{Config, Result, Session, SlotStatus, bus_name, platform};
+use busmix_io::files::Only;
+use busmix_io::{Config, Result, Session, SlotStatus, platform};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
@@ -8,7 +9,7 @@ mod tone;
 const HELP: &str = "\
 busmix devices                    audio devices
 busmix apps                       applications that can be recorded
-busmix run <file> [options]       run a mixer; Ctrl-C ends it
+busmix run <file> [options]       run a mixer; Ctrl-C ends it, and its virtual devices stay
     --seconds <n>                 end after n seconds
     --plain                       a line for each second instead of live meters
 
@@ -82,6 +83,9 @@ fn command() -> Result<()> {
                     notes.push(format!("{} out", d.outputs));
                 }
                 notes.push(format!("{} Hz", d.rate));
+                if d.own {
+                    notes.push("one of Busmix's own".into());
+                }
                 if d.default_input {
                     notes.push("default input".into());
                 }
@@ -107,8 +111,8 @@ fn command() -> Result<()> {
             let file = args.next("configuration file")?;
             args.done()?;
             let text = std::fs::read_to_string(&file).map_err(|e| format!("{file}: {e}"))?;
-            let _only = busmix_io::files::only_one()?;
-            run(&Config::parse(&text).map_err(|e| format!("{file}: {e}"))?, seconds, plain)?;
+            let config = Config::parse(&text).map_err(|e| format!("{file}: {e}"))?;
+            run(&config, busmix_io::files::only_one()?, seconds, plain)?;
         }
         "play" => {
             let (hz, db) = (args.number("--hz")?.unwrap_or(997.0), args.number("--db")?.unwrap_or(-20.0));
@@ -167,22 +171,26 @@ fn describe(s: &SlotStatus, master: bool) -> String {
     text
 }
 
-fn run(config: &Config, seconds: Option<f64>, plain: bool) -> Result<()> {
-    let session = Session::start(config)?;
+fn run(config: &Config, only: Only, seconds: Option<f64>, plain: bool) -> Result<()> {
+    let session = Session::start(config, Some(only))?;
     let end = seconds.map(|s| Instant::now() + Duration::from_secs_f64(s));
     let started = Instant::now();
     let mut lines = 0;
     let every = Duration::from_millis(if plain { 1000 } else { 50 });
     while wait(every, end) {
-        let status = session.status();
-        let controls = session.controls();
+        let (layout, status, controls) = (session.layout(), session.status(), session.controls());
         let mut text = String::new();
-        let inputs = status.inputs.iter().zip(&controls.inputs).enumerate();
-        let inputs = inputs.map(|(i, (s, c))| (format!("{}", i + 1), s, c.level.take_peaks(), false));
-        let buses = status.buses.iter().zip(&controls.buses).enumerate();
-        let buses = buses.map(|(b, (s, c))| (bus_name(b), s, c.level.take_peaks(), status.master == Some(b)));
-        for (label, s, peaks, master) in inputs.chain(buses).filter(|s| !s.1.unused) {
-            text += &format!("{label:>2} {}  {}\n", meter(peaks), describe(s, master));
+        let mut line = |name: &str, peaks, about: &str| text += &format!("{name:<20.20} {}  {about}\n", meter(peaks));
+        for i in &layout.inputs {
+            line(&i.name, controls.inputs[i.index].level.take_peaks(), "");
+            for s in &i.sources {
+                line("  +", controls.sources[s.index].take_peaks(), &describe(&status.sources[s.index], false));
+            }
+        }
+        for b in &layout.buses {
+            let slot = &status.buses[b.index];
+            let about = if slot.unused { String::new() } else { describe(slot, status.master == Some(b.index)) };
+            line(&format!("> {}", b.name), controls.buses[b.index].level.take_peaks(), &about);
         }
         if plain {
             println!("{:.0} s\n{text}", started.elapsed().as_secs_f32());
