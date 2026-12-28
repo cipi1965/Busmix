@@ -1,0 +1,20 @@
+[[input]]
+source = { tone = 220.0 }
+to = ["A1", "B1"]
+[[input]]
+source = { tone = 331.0 }
+gain = -9.0
+to = ["A1"]
+[[input]]
+source = { tone = 997.0 }
+gain = 6.0
+to = ["B1", "B2"]
+[[input]]
+source = { tone = 60.0 }
+gain = -20.0
+to = ["A1", "A2"]
+
+[[output]]
+bus = "A1"
+device = "default"
+mute = true

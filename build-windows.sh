@@ -8,6 +8,10 @@ sdk="${XWIN_DIR:-$HOME/Library/Caches/cargo-xwin/xwin}"
 export LIB="$sdk/crt/lib/x86_64;$sdk/sdk/lib/um/x86_64;$sdk/sdk/lib/ucrt/x86_64"
 export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link
 export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS="-C target-feature=+crt-static -C link-arg=/IGNORE:4099"
+# llvm-rc, for the prototype window's manifest
+export PATH="$PATH:/opt/homebrew/opt/llvm/bin"
+# GPUI's shaders, from tools/compile-shaders.ps1: only Windows can compile them
+export GPUI_SHADERS_DIR="$PWD/target/win/shaders"
 [ $# -gt 0 ] || set -- build --release
 command=$1
 shift
