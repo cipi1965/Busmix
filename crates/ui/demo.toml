@@ -3,6 +3,9 @@ id = "i1"
 name = "Microphone"
 to = ["mic", "rec"]
 source = [{ from = { tone = 220.0 } }]
+gate = { on = true }
+equalizer = { on = true, cutting = true, low = 200.0, low_gain = -3.0, mid = 3000.0, mid_gain = 5.0, high = 9000.0, high_gain = 3.0 }
+compressor = { on = true, threshold = -30.0, makeup = 6.0 }
 [[input]]
 id = "i2"
 name = "Music"

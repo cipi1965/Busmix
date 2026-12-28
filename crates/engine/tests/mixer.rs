@@ -236,13 +236,16 @@ fn effects_come_before_the_fader() {
     let mut r = Rig::new(&[0.5, 0.5]);
     r.controls.inputs[0].route(0, true);
     r.controls.inputs[1].route(1, true);
-    let c = &r.controls.inputs[0].effects.compressor;
+    let controls = r.controls.clone();
+    let c = &controls.inputs[0].effects.compressor;
     c.threshold.set(-20.0);
     c.ratio.set(2.0);
     c.on.store(true, Relaxed);
     // 0.5 is -6.02 dB, 13.98 above the threshold: half of that goes
     let expected = 10f32.powf(-13.01 / 20.0);
     near(r.run(150, Some(0)).last().copied().unwrap(), expected);
+    assert!((c.take_reduction() - 6.99).abs() < 0.05);
+    assert!((r.controls.inputs[0].effects.take_peak() - 0.5).abs() < 1e-3, "before the effects");
     // the fader changes the level, not what the compressor does
     r.controls.inputs[0].level.set_db(-6.0);
     near(r.run(150, Some(0)).last().copied().unwrap(), expected * 10f32.powf(-0.3));
@@ -262,7 +265,7 @@ fn the_audio_thread_never_allocates() {
     r.controls.inputs.iter().for_each(|s| (0..BUSES).for_each(|b| s.route(b, true)));
     let controls = r.controls.clone();
     let effects = |on: bool| {
-        for Effects { gate, equalizer, compressor } in controls.inputs.iter().map(|s| &s.effects) {
+        for Effects { gate, equalizer, compressor, .. } in controls.inputs.iter().map(|s| &s.effects) {
             [&gate.on, &equalizer.on, &equalizer.cutting, &compressor.on].iter().for_each(|s| s.store(on, Relaxed));
             equalizer.high_gain.set(6.0);
         }

@@ -13,7 +13,7 @@ use gpui::{
 use std::sync::atomic::Ordering::Relaxed;
 
 /// Lines through points of a square of this size.
-fn icon(side: f32, colour: u32, lines: &'static [&'static [(f32, f32)]]) -> impl IntoElement {
+pub fn icon(side: f32, colour: u32, lines: &'static [&'static [(f32, f32)]]) -> impl IntoElement {
     let draw = move |bounds: Bounds<gpui::Pixels>, (), window: &mut Window, _: &mut gpui::App| {
         for line in lines {
             let mut path = PathBuilder::stroke(px(1.5));
@@ -34,7 +34,7 @@ const TICK: &[&[(f32, f32)]] = &[&[(0.1, 0.55), (0.4, 0.85), (0.9, 0.2)]];
 
 impl Mixer {
     /// Something to click, also with the keyboard and a screen reader.
-    fn pressable(
+    pub fn pressable(
         &self,
         id: String,
         role: Role,
@@ -303,7 +303,7 @@ impl Mixer {
             .flex_col()
             .text_size(px(11.));
         let (mut kind, mut wrong) = ("Virtual bus", false);
-        let (mut solo, mut under) = (None, None);
+        let (mut solo, mut under, mut effects) = (None, None, None);
         match fader {
             Fader::Input(i) => {
                 let sources = self.layout.input(i).map(|i| i.sources.as_slice()).unwrap_or_default();
@@ -328,6 +328,7 @@ impl Mixer {
                     this.controls().inputs[i].solo.fetch_xor(true, Relaxed);
                     cx.notify();
                 };
+                effects = Some(self.effect_buttons(i, name, cx));
                 solo = Some(self.button(format!("solo-{key}"), "Solo", format!("Solo {name}"), on, press, cx));
             }
             Fader::Bus(b) => {
@@ -397,8 +398,12 @@ impl Mixer {
         let shown = if db <= Level::MIN_DB { "Off".to_owned() } else { format!("{db:+.1} dB") };
         // where lists open: under the name, or over the sources, as there's little room below them
         let menu = match &self.menu {
-            Some(menu) if menu.list == List::Strip(fader) => Some((48., self.list(menu, cx))),
-            Some(menu) if Some(menu.list) == under => Some((132., self.list(menu, cx))),
+            Some(menu) if menu.list == List::Strip(fader) => Some((6., 48., self.list(menu, cx))),
+            Some(menu) if Some(menu.list) == under => Some((6., 132., self.list(menu, cx))),
+            // beside it, so that its fader and buttons stay visible
+            Some(Menu { list: List::Effects(i), focus, .. }) if Fader::Input(*i) == fader => {
+                Some((STRIP_WIDTH + 4., 268., self.panel(*i, name, focus, cx)))
+            }
             _ => None,
         };
         div()
@@ -436,10 +441,11 @@ impl Mixer {
                     )
                     .child(div().flex_none().h(px(14.)).line_height(px(14.)).text_size(px(11.)).child(shown))
                     .child(div().flex().flex_none().gap(px(6.)).child(mute).children(solo))
+                    .children(effects)
                     .child(div().flex_none().h(px(1.)).bg(rgb(LINE)))
                     .child(below),
             )
-            .children(menu.map(|(top, list)| div().absolute().top(px(top)).left(px(6.)).child(list)))
+            .children(menu.map(|(left, top, list)| div().absolute().top(px(top)).left(px(left)).child(list)))
             .into_any_element()
     }
 
@@ -494,6 +500,8 @@ impl Mixer {
                 let rows = found.map(|(devices, apps)| choices::sources(&self.layout, input, devices, apps, label));
                 ("Sources", rows, 320.)
             }
+            // drawn by `panel`
+            List::Effects(_) => ("Effects", Some(vec![]), 0.),
             List::Outputs(bus) => {
                 let rows = found.map(|(devices, _)| {
                     let name = || bus.map(|b| self.status.buses[b].name.clone()).unwrap_or_default();

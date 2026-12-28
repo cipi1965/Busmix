@@ -1,6 +1,7 @@
 //! The window: what it knows and does. How it looks is in `strips`.
 
 use crate::choices::Act;
+use crate::effects::{Band, Dial, Shown};
 use crate::field::{Ended, Field};
 use crate::timing::Timing;
 use busmix_io::engine::{BUSES, Controls, INPUTS, Level};
@@ -47,14 +48,23 @@ impl Fader {
     }
 }
 
+/// What the mouse has hold of.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Held {
+    Fader(Fader),
+    /// A setting of an input's effects
+    Dial(usize, Dial),
+    /// A point of an input's equalizer
+    Point(usize, Band),
+}
+
 pub struct Drag {
-    pub fader: Fader,
+    held: Held,
     from: Point<Pixels>,
-    /// The fader's position when it was taken, 0 to 1
-    position: f32,
-    /// How long the path is, and whether it goes up
-    path: f32,
-    up: bool,
+    /// Its position when it was taken, 0 to 1: sideways and up
+    position: [f32; 2],
+    /// How far it goes, sideways and up
+    path: [f32; 2],
 }
 
 /// A list that can be open.
@@ -64,6 +74,8 @@ pub enum List {
     Sources(usize),
     /// Of a physical bus, or for a new one
     Outputs(Option<usize>),
+    /// Not a list, but it opens and closes like one
+    Effects(usize),
 }
 
 pub struct Menu {
@@ -94,6 +106,12 @@ pub struct Mixer {
     /// Shown on each meter, in dB
     meters: Vec<[f32; 2]>,
     pub drag: Option<Drag>,
+    /// The levels in the open effects panel
+    pub shown: Shown,
+    /// The band whose numbers are marked there
+    pub band: Band,
+    /// Scrolled so far, less than a step
+    pub scrolled: f32,
     timing: Timing,
     /// Where its window is, or was
     pub bounds: Option<WindowBounds>,
@@ -157,6 +175,9 @@ impl Mixer {
             problem: None,
             meters: vec![[Level::MIN_DB; 2]; INPUTS + BUSES],
             drag: None,
+            shown: Shown::default(),
+            band: Band::Mid,
+            scrolled: 0.0,
             timing: Timing::new(timed),
             bounds: None,
         }
@@ -198,6 +219,12 @@ impl Mixer {
         window.focus(&focus, cx);
         self.menu = Some(Menu { list, found: None, focus, before });
         self.problem = None;
+        if let List::Effects(input) = list {
+            self.shown = Shown::default();
+            self.shown.update(&self.session.controls().inputs[input].effects, 0.0);
+            cx.notify();
+            return;
+        }
         let find = cx
             .background_executor()
             .spawn(async { (platform::devices().unwrap_or_default(), platform::apps().unwrap_or_default()) });
@@ -390,6 +417,9 @@ impl Mixer {
         let fall = self.timing.frame().as_secs_f32() * FALL;
         self.status = self.session.status();
         self.layout = self.session.layout();
+        if let Some(List::Effects(input)) = self.menu.as_ref().map(|m| m.list) {
+            self.shown.update(&self.session.controls().inputs[input].effects, fall);
+        }
         let controls = self.session.controls();
         let levels = controls.inputs.iter().map(|s| &s.level).chain(controls.buses.iter().map(|b| &b.level));
         for (shown, level) in self.meters.iter_mut().zip(levels) {
@@ -425,8 +455,13 @@ impl Mixer {
             self.drag = None;
         } else {
             let position = position(level.db());
-            self.drag = Some(Drag { fader, from, position, path, up });
+            let path = if up { [f32::INFINITY, path] } else { [path, f32::INFINITY] };
+            self.drag = Some(Drag { held: Held::Fader(fader), from, position: [position; 2], path });
         }
+    }
+
+    pub fn hold(&mut self, held: Held, from: Point<Pixels>, position: [f32; 2], path: [f32; 2]) {
+        self.drag = Some(Drag { held, from, position, path });
     }
 
     pub fn drag_to(&mut self, e: &MouseMoveEvent, cx: &mut Context<Self>) {
@@ -435,9 +470,17 @@ impl Mixer {
             self.drag = None;
             return;
         }
-        let moved = if drag.up { drag.from.y - e.position.y } else { e.position.x - drag.from.x };
-        let position = drag.position + moved / px(drag.path);
-        drag.fader.level(self.controls()).set_db(decibels(position));
+        let across = drag.position[0] + (e.position.x - drag.from.x) / px(drag.path[0]);
+        let up = drag.position[1] + (drag.from.y - e.position.y) / px(drag.path[1]);
+        match drag.held {
+            Held::Fader(fader) => {
+                // the other one doesn't move
+                let position = if drag.path[0].is_finite() { across } else { up };
+                fader.level(self.controls()).set_db(decibels(position));
+            }
+            Held::Dial(input, dial) => dial.set_position(&self.controls().inputs[input].effects, across),
+            Held::Point(input, band) => band.move_to(&self.controls().inputs[input].effects, across, up),
+        }
         cx.notify();
     }
 
@@ -610,6 +653,65 @@ mod tests {
         std::fs::remove_file(&file).unwrap();
         assert_eq!(saved, config(&view, cx));
         assert_eq!(saved.inputs[0].name, "Guitar");
+    }
+
+    #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "GPUI knows where things are only in debug builds")]
+    fn effects_are_set_in_their_panel(cx: &mut TestAppContext) {
+        let (view, cx) = open(None, cx);
+        let drag = |cx: &mut VisualTestContext, name: &'static str, x: f32, y: f32| {
+            cx.run_until_parked();
+            let from = cx.debug_bounds(name).unwrap_or_else(|| panic!("no {name}")).center();
+            cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+            cx.simulate_mouse_move(point(from.x + px(x), from.y + px(y)), MouseButton::Left, Modifiers::none());
+            cx.simulate_mouse_up(from, MouseButton::Left, Modifiers::none());
+            cx.run_until_parked();
+        };
+        let input = |cx: &mut VisualTestContext| config(&view, cx).inputs.swap_remove(0);
+        assert!(cx.debug_bounds("effects-gate-0").is_some());
+        click(cx, "effects-gate-0");
+        assert!(!input(cx).gate.on, "opening the panel changes nothing");
+        ["switch-gate", "switch-equalizer", "switch-compressor"].into_iter().for_each(|s| click(cx, s));
+        let now = input(cx);
+        assert!(now.gate.on && now.equalizer.on && now.compressor.on);
+
+        // all the way, and back with a double click
+        drag(cx, "dial-GateThreshold", 900., 0.);
+        assert_eq!(input(cx).gate.threshold, 0.0);
+        drag(cx, "dial-Ratio", -900., 0.);
+        assert_eq!(input(cx).compressor.ratio, 1.0);
+        let ratio = cx.debug_bounds("dial-Ratio").unwrap().center();
+        for clicks in 1..=2 {
+            let (button, modifiers) = (MouseButton::Left, Modifiers::none());
+            cx.simulate_event(gpui::MouseDownEvent {
+                position: ratio,
+                button,
+                modifiers,
+                click_count: clicks,
+                first_mouse: false,
+            });
+            cx.simulate_mouse_up(ratio, button, modifiers);
+        }
+        assert_eq!(input(cx).compressor.ratio, 3.0);
+
+        // a point goes both ways: up by a sixth of the graph is 6 dB, right by a third is ten times the frequency
+        drag(cx, "point-Low", 340. / 3., -140. / 6.);
+        let now = input(cx).equalizer;
+        assert!((now.low_gain - 6.0).abs() < 0.3 && now.low == 1000.0, "{now:?}");
+        drag(cx, "point-Cut", 340. / 6., -50.);
+        let now = input(cx).equalizer;
+        assert!(now.cutting && (245.0..262.0).contains(&now.cut), "{now:?}");
+        click(cx, "band-Cut");
+        assert!(!input(cx).equalizer.cutting);
+
+        click(cx, "effects-reset");
+        assert_eq!(input(cx), Config::parse(SETUP).unwrap().inputs[0]);
+        cx.simulate_keystrokes("escape");
+        assert!(read(&view, cx, |m| m.menu.is_none()));
+        // the panel is gone, and its places are free again
+        click(cx, "effects-equalizer-0");
+        click(cx, "effects-close");
+        assert!(read(&view, cx, |m| m.menu.is_none()));
     }
 
     #[test]

@@ -142,6 +142,30 @@ impl Equalizer {
         let bands = [&self.low, &self.low_gain, &self.mid, &self.mid_gain, &self.mid_q, &self.high, &self.high_gain];
         bands.into_iter().chain([&self.cut]).for_each(Param::reset);
     }
+
+    /// How much louder it makes a frequency, in dB, whether it's on or not. For drawing its curve.
+    pub fn response(&self, hz: f32, rate: f32) -> f32 {
+        let warp = |hz: f32| (std::f64::consts::PI * hz.min(rate * 0.499) as f64 / rate as f64).tan();
+        // of (a s² + b s + c) / (d s² + e s + f), where s is 1 at the band's frequency
+        let curve = |middle: &Param, top: [f64; 3], bottom: [f64; 3]| {
+            let w = warp(hz) / warp(middle.get().min(rate * 0.45));
+            let size = |[a, b, c]: [f64; 3]| (c - a * w * w).hypot(b * w);
+            20.0 * (size(top) / size(bottom)).log10()
+        };
+        let amount = |gain: &Param| 10f64.powf(gain.get() as f64 / 40.0);
+        // Robert Bristow-Johnson's analog prototypes, all with a Q of 0.707 but the middle one
+        let half = std::f64::consts::SQRT_2;
+        let a = amount(&self.low_gain);
+        let mut db = curve(&self.low, [a, a * a.sqrt() * half, a * a], [a, a.sqrt() * half, 1.0]);
+        let (a, q) = (amount(&self.mid_gain), self.mid_q.get() as f64);
+        db += curve(&self.mid, [1.0, a / q, 1.0], [1.0, 1.0 / (a * q), 1.0]);
+        let a = amount(&self.high_gain);
+        db += curve(&self.high, [a * a, a * a.sqrt() * half, a], [1.0, a.sqrt() * half, a]);
+        if self.cutting.load(Relaxed) {
+            db += curve(&self.cut, [1.0, 0.0, 0.0], [1.0, half, 1.0]);
+        }
+        db as f32
+    }
 }
 
 /// The settings of an input's effects.
@@ -150,13 +174,23 @@ pub struct Effects {
     pub gate: Gate,
     pub equalizer: Equalizer,
     pub compressor: Compressor,
+    /// The highest peak that came in
+    peak: AtomicU32,
 }
 
 impl Effects {
+    /// The highest peak that came in since the last call (1.0 is full scale), to set the gate by
+    pub fn take_peak(&self) -> f32 {
+        f32::from_bits(self.peak.swap(0, Relaxed))
+    }
+    pub(crate) fn add_peak(&self, peaks: [f32; 2]) {
+        self.peak.fetch_max(peaks[0].max(peaks[1]).to_bits(), Relaxed);
+    }
     pub fn reset(&self) {
         self.gate.reset();
         self.equalizer.reset();
         self.compressor.reset();
+        self.take_peak();
     }
 }
 
@@ -214,7 +248,7 @@ impl Chain {
     }
 
     pub fn run(&mut self, effects: &Effects, audio: &mut [Frame]) {
-        let Effects { gate, equalizer: eq, compressor } = effects;
+        let Effects { gate, equalizer: eq, compressor, .. } = effects;
         let fresh = std::mem::take(&mut self.fresh);
         let on = [&gate.on, &eq.on, &compressor.on].map(|on| on.load(Relaxed));
         if self.resting && on == [false; 3] {
@@ -489,43 +523,57 @@ mod tests {
         assert_eq!(gate.threshold.get(), -80.0);
     }
 
-    /// The gain in dB of (a s² + b s + c) / (d s² + e s + f) at a frequency, where s is 1 at `middle`.
-    fn curve(hz: f32, middle: f32, top: [f64; 3], bottom: [f64; 3]) -> f32 {
-        let warp = |hz: f32| (std::f64::consts::PI * hz as f64 / RATE as f64).tan();
-        let w = warp(hz) / warp(middle);
-        let size = |[a, b, c]: [f64; 3]| (c - a * w * w).hypot(b * w);
-        20.0 * (size(top) / size(bottom)).log10() as f32
+    #[test]
+    fn the_equalizer_follows_the_textbook() {
+        type Set = fn(&Equalizer, f32);
+        let bands: [(&str, Set); 5] = [
+            ("low", |e, db| e.low_gain.set(db)),
+            ("high", |e, db| e.high_gain.set(db)),
+            ("mid", |e, db| {
+                e.mid_gain.set(db);
+                e.mid_q.set(2.0);
+            }),
+            ("cut", |e, _| e.cutting.store(true, Relaxed)),
+            ("all", |e, db| {
+                e.cutting.store(true, Relaxed);
+                e.low_gain.set(db);
+                e.mid_gain.set(-db / 2.0);
+                e.high_gain.set(db / 2.0);
+            }),
+        ];
+        for (what, set) in bands {
+            for db in [-18.0f32, -6.0, 3.0, 12.0] {
+                for hz in [40.0, 150.0, 400.0, 1000.0, 2500.0, 3000.0, 8000.0, 15_000.0] {
+                    let effects = Effects::default();
+                    effects.equalizer.on.store(true, Relaxed);
+                    set(&effects.equalizer, db);
+                    let expected = effects.equalizer.response(hz, RATE);
+                    let got = level(&through(&effects, tone(hz, 0.1, 0.4))) + 20.0;
+                    assert!((got - expected).abs() < 0.1, "{what} {db} dB at {hz} Hz: {got} instead of {expected}");
+                }
+            }
+        }
     }
 
     #[test]
-    fn the_equalizer_follows_the_textbook() {
-        // Robert Bristow-Johnson's analog prototypes
-        let half = std::f64::consts::SQRT_2;
-        for db in [-18.0f32, -6.0, 3.0, 12.0] {
-            let a = 10f64.powf(db as f64 / 40.0);
-            for hz in [40.0, 150.0, 400.0, 1000.0, 2500.0, 3000.0, 8000.0, 15_000.0] {
-                let check = |what: &str, set: &dyn Fn(&Equalizer), expected: f32| {
-                    let effects = Effects::default();
-                    effects.equalizer.on.store(true, Relaxed);
-                    set(&effects.equalizer);
-                    let got = level(&through(&effects, tone(hz, 0.1, 0.4))) + 20.0;
-                    assert!((got - expected).abs() < 0.1, "{what} {db} dB at {hz} Hz: {got} instead of {expected}");
-                };
-                let root = a.sqrt() * half;
-                let low = curve(hz, 150.0, [a, a * root, a * a], [a, root, 1.0]);
-                check("low", &|e| e.low_gain.set(db), low);
-                let high = curve(hz, 8000.0, [a * a, a * root, a], [1.0, root, a]);
-                check("high", &|e| e.high_gain.set(db), high);
-                let mid = curve(hz, 2500.0, [1.0, a / 2.0, 1.0], [1.0, 1.0 / (a * 2.0), 1.0]);
-                let set = |e: &Equalizer| {
-                    e.mid_gain.set(db);
-                    e.mid_q.set(2.0);
-                };
-                check("mid", &set, mid);
-                let cut = curve(hz, 80.0, [1.0, 0.0, 0.0], [1.0, half, 1.0]);
-                check("cut", &|e| e.cutting.store(true, Relaxed), cut);
-            }
-        }
+    fn the_curve_is_right_where_its_known() {
+        let near = |a: f32, b: f32| assert!((a - b).abs() < 0.05, "{a} instead of {b}");
+        let e = Equalizer::default();
+        near(e.response(1000.0, RATE), 0.0);
+        e.low_gain.set(6.0);
+        near(e.response(20.0, RATE), 6.0);
+        near(e.response(150.0, RATE), 3.0);
+        e.low_gain.set(0.0);
+        e.high_gain.set(-8.0);
+        near(e.response(8000.0, RATE), -4.0);
+        near(e.response(23_000.0, RATE), -8.0);
+        e.high_gain.set(0.0);
+        e.mid_gain.set(9.0);
+        near(e.response(2500.0, RATE), 9.0);
+        e.mid_gain.set(0.0);
+        e.cutting.store(true, Relaxed);
+        near(e.response(80.0, RATE), -3.01);
+        near(e.response(40.0, RATE), -12.3);
     }
 
     #[test]

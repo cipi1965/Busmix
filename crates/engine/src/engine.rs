@@ -188,6 +188,7 @@ impl Engine {
                 level.add_peaks(peaks(source).map(|p| p * target));
                 add(&mut self.source_gains[n], target, self.smoothing, source, input);
             }
+            strip.effects.add_peak(peaks(input));
             self.effects[i].run(&strip.effects, input);
             let gain = if solo && !strip.solo.load(Relaxed) { 0.0 } else { strip.level.target() };
             strip.level.add_peaks(peaks(input).map(|p| p * gain));

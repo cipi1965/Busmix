@@ -11,6 +11,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod choices;
+mod effects;
 mod field;
 mod look;
 mod menubar;
@@ -165,7 +166,7 @@ fn options(last: Option<WindowBounds>, timed: bool, cx: &App) -> WindowOptions {
     let bounds = || WindowBounds::Windowed(Bounds::centered(None, size(px(1256.), px(664.)), cx));
     let options = WindowOptions {
         window_bounds: Some(last.unwrap_or_else(bounds)),
-        window_min_size: Some(size(px(700.), px(664.))),
+        window_min_size: Some(size(px(800.), px(664.))),
         titlebar: Some(TitlebarOptions {
             title: Some("Busmix".into()),
             appears_transparent: cfg!(target_os = "macos"),
