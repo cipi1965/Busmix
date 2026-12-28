@@ -1,0 +1,9 @@
+[package]
+name = "busmix-engine"
+description = "The mixer itself: routing, gains, meters and drift correction. Knows nothing about devices."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+rtrb = "0.4"
