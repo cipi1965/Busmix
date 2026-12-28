@@ -850,6 +850,8 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(connect(first.port));
+        click(cx, "remote-meters-25");
+        assert_eq!(Settings::load(&file).unwrap().meters, 25);
         // one that can't be is explained, and changes nothing
         for wrong in ["80", "a lot", "70000"] {
             click(cx, "remote-port");

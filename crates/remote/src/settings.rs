@@ -17,20 +17,26 @@ pub struct Settings {
     pub network: bool,
     pub port: u16,
     pub password: String,
+    /// How often controllers that want meters get them, in times per second
+    pub meters: u32,
 }
 
 impl Default for Settings {
     /// With a new password
     fn default() -> Self {
-        Self { on: false, network: false, port: PORT, password: new_password() }
+        Self { on: false, network: false, port: PORT, password: new_password(), meters: 10 }
     }
 }
 
 impl Settings {
     pub const SHORTEST_PASSWORD: usize = 8;
+    pub const MOST_METERS: u32 = 50;
 
     pub fn check(&self) -> Result<()> {
         Self::check_port(self.port)?;
+        if !(1..=Self::MOST_METERS).contains(&self.meters) {
+            return Err(format!("The meters can be 1 to {} per second", Self::MOST_METERS));
+        }
         Self::check_password(&self.password)
     }
     pub fn check_port(port: u16) -> Result<()> {

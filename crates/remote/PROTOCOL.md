@@ -9,7 +9,7 @@ Levels are in dB with one decimal. -60 is silence.
 
 Busmix speaks first:
 
-    {"type": "hello", "app": "Busmix", "version": "0.5.0", "protocol": 1, "challenge": null}
+    {"type": "hello", "app": "Busmix", "version": "0.7.0", "protocol": 1, "challenge": null}
 
 Answer within 10 seconds. The name is shown in Busmix:
 
@@ -72,7 +72,7 @@ of it is done, and there's `{"type": "error", "id": 7, "message": "..."}`, also 
 
     {"type": "meters", "on": true}
 
-From then on, about 10 times a second, the peaks of the left and right channel since the last ones, after the fader:
+From then on, 10 times a second or as often as is set in Busmix (5 to 50), the peaks of the left and right channel since the last ones, after the fader:
 
     {"type": "meters", "inputs": {"music": [-18.3, -17.9]}, "buses": {"main": [-20.0, -19.4]}}
 

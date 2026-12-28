@@ -301,6 +301,17 @@ fn meters_come_when_asked_for() {
         while a.next()["type"] != "meters" {}
     }
     assert!((0.7..2.5).contains(&start.elapsed().as_secs_f32()), "{:?}", start.elapsed());
+    // another rate takes effect for those that are connected
+    for rate in [50, 25, 5] {
+        remote.set(Settings { meters: rate, ..remote.settings() });
+        while a.next()["type"] != "meters" {}
+        while a.next()["type"] != "meters" {}
+        let start = Instant::now();
+        for _ in 0..rate {
+            while a.next()["type"] != "meters" {}
+        }
+        assert!((0.8..1.3).contains(&start.elapsed().as_secs_f32()), "{rate} per second: {:?}", start.elapsed());
+    }
     let peak = a.meters.as_ref().unwrap()["inputs"]["voice"][0].as_f64().unwrap();
     assert!((-21.0..-19.0).contains(&peak), "{peak}");
     // the window still has its own
@@ -381,10 +392,11 @@ fn settings_are_kept_for_this_user_only() {
     let folder = std::env::temp_dir().join(format!("busmix-remote-settings-{}", std::process::id()));
     let file = Settings::beside(&folder.join("setup.toml"));
     assert!(!Settings::load(&file).unwrap().on);
-    let settings = Settings { on: true, network: true, port: 9000, password: "correct horse".into() };
+    let settings = Settings { on: true, network: true, port: 9000, password: "correct horse".into(), meters: 25 };
     settings.save(&file).unwrap();
     assert_eq!(Settings::load(&file).unwrap(), settings);
-    assert!(Settings { password: "x".into(), ..settings }.save(&file).is_err());
+    assert!(Settings { password: "x".into(), ..settings.clone() }.save(&file).is_err());
+    assert!(Settings { meters: 0, ..settings }.save(&file).is_err());
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -392,5 +404,8 @@ fn settings_are_kept_for_this_user_only() {
     }
     std::fs::write(&file, "port = 9000\npassword = \"correct horse\"\ncolour = 3").unwrap();
     assert!(Settings::load(&file).unwrap_err().contains("colour"));
+    // from before there was a choice
+    std::fs::write(&file, "port = 9000\npassword = \"correct horse\"").unwrap();
+    assert_eq!(Settings::load(&file).unwrap().meters, 10);
     std::fs::remove_dir_all(folder).unwrap();
 }

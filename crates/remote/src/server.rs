@@ -7,6 +7,7 @@ use crate::{PROTOCOL, Settings};
 use busmix_io::Session;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::VecDeque;
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
@@ -23,7 +24,8 @@ const TICK: Duration = Duration::from_millis(20);
 const IDLE: Duration = Duration::from_millis(50);
 /// Between two looks at the mixer for a controller
 const UPDATE: Duration = Duration::from_millis(33);
-const METERS: Duration = Duration::from_millis(100);
+/// Meters that a controller can be behind before it misses some
+const BEHIND: usize = 16;
 /// To connect and log in
 const LOGIN: Duration = Duration::from_secs(10);
 /// For a controller that doesn't take what's sent
@@ -61,9 +63,9 @@ struct Shared {
     stop: AtomicBool,
     status: Mutex<Status>,
     fades: Fades,
-    /// How many want meters, and the last ones with their number
+    /// How many want meters, and the last ones with their numbers
     metered: AtomicUsize,
-    meters: Mutex<(u64, Arc<Meters>)>,
+    meters: Mutex<VecDeque<(u64, Arc<Meters>)>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -104,11 +106,12 @@ impl Remote {
     pub fn settings(&self) -> Settings {
         lock(&self.shared.settings).clone()
     }
-    /// Takes effect a moment later. All controllers have to connect again.
+    /// Takes effect a moment later. All controllers have to connect again, unless it's only about the meters.
     pub fn set(&self, settings: Settings) {
         let mut now = lock(&self.shared.settings);
-        if *now != settings {
-            *now = settings;
+        let same = *now == Settings { meters: now.meters, ..settings.clone() };
+        *now = settings;
+        if !same {
             self.shared.version.fetch_add(1, SeqCst);
         }
     }
@@ -124,6 +127,11 @@ impl Drop for Remote {
             let _ = thread.join();
         }
     }
+}
+
+/// Between two meters
+fn period(settings: &Settings) -> Duration {
+    Duration::from_secs(1) / settings.meters.max(1)
 }
 
 fn open(settings: &Settings) -> std::io::Result<TcpListener> {
@@ -172,15 +180,21 @@ fn run(shared: &Arc<Shared>) {
         if shared.metered.load(SeqCst) == 0 {
             metered = false;
         } else if Instant::now() >= next_meters {
-            next_meters = Instant::now() + METERS;
+            // a late one doesn't delay the others, but after a long pause they don't all come at once
+            next_meters = (next_meters + period(&settings)).max(Instant::now());
             let meters = Meters::take(&shared.session);
             // the first ones are of all the time before
             if std::mem::replace(&mut metered, true) {
                 let mut last = lock(&shared.meters);
-                *last = (last.0 + 1, Arc::new(meters));
+                let number = last.back().map_or(1, |(n, _)| n + 1);
+                last.push_back((number, Arc::new(meters)));
+                if last.len() > BEHIND {
+                    last.pop_front();
+                }
             }
         }
-        std::thread::sleep(if clients.is_empty() && shared.fades.is_empty() { IDLE } else { TICK });
+        let pause = if clients.is_empty() && shared.fades.is_empty() { IDLE } else { TICK };
+        std::thread::sleep(if metered { pause.min(next_meters - Instant::now()) } else { pause });
     }
     drop(listener);
     clients.into_iter().for_each(|c| drop(c.join()));
@@ -329,8 +343,13 @@ fn serve(talk: &mut Talk, metered: &mut bool) -> Result<(), End> {
     let mut state = State::of(&shared.session);
     talk.send(&Told { kind: "state", what: &state })?;
     let (mut next, mut ping) = (Instant::now() + UPDATE, Instant::now() + PING);
-    let mut seen = 0;
+    let (mut seen, mut patience) = (None, TICK);
     while !talk.over() {
+        // so that no meters wait long
+        let wanted = if *metered { TICK.min(period(&lock(&shared.settings)) / 4) } else { TICK };
+        if wanted != std::mem::replace(&mut patience, wanted) {
+            talk.socket.get_ref().set_read_timeout(Some(wanted)).map_err(|_| End)?;
+        }
         if let Some(text) = talk.read()? {
             let (id, done) = obey(shared, &text, metered);
             match done {
@@ -351,11 +370,16 @@ fn serve(talk: &mut Talk, metered: &mut bool) -> Result<(), End> {
             state = new;
         }
         if *metered {
-            let (number, meters) = lock(&shared.meters).clone();
+            let last = lock(&shared.meters).back().map_or(0, |(n, _)| *n);
             // those from before it asked are old
-            if number > seen && std::mem::replace(&mut seen, number) > 0 {
+            let after = seen.replace(last).unwrap_or(last);
+            let new = |(n, _): &&(u64, Arc<Meters>)| (after + 1..=last).contains(n);
+            let new: Vec<_> = lock(&shared.meters).iter().filter(new).map(|(_, m)| m.clone()).collect();
+            for meters in new {
                 talk.send(&Told { kind: "meters", what: &*meters })?;
             }
+        } else {
+            seen = None;
         }
         if now >= ping {
             ping = now + PING;

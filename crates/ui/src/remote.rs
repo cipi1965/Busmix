@@ -8,8 +8,8 @@ use crate::plugins::line;
 use busmix_io::Session;
 use busmix_remote::{Remote, Settings, Status};
 use gpui::{
-    Anchor, AnyElement, ClipboardItem, Context, Div, Entity, FocusHandle, IntoElement, Role, SharedString, Window,
-    anchored, deferred, div, prelude::*, px, rgb,
+    Anchor, AnyElement, ClipboardItem, Context, Div, Entity, FocusHandle, IntoElement, Role, SharedString, Toggled,
+    Window, anchored, deferred, div, prelude::*, px, rgb,
 };
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -18,6 +18,8 @@ use std::sync::Arc;
 const WIDTH: f32 = 340.0;
 /// Where the values start
 const LABEL: f32 = 104.0;
+/// Meters per second to choose from
+const RATES: [u32; 4] = [5, 10, 25, 50];
 
 /// What can be typed
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -187,6 +189,41 @@ impl Mixer {
         drawn_switch(self.pressable(id.into(), Role::Switch, name.into(), press, cx), on)
     }
 
+    fn remote_rates(&self, now: u32, cx: &mut Context<Self>) -> Div {
+        let rates = RATES.map(|rate| {
+            let press = move |this: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
+                this.remote.change(|s| s.meters = rate);
+                cx.notify();
+            };
+            let on = rate == now;
+            let label = format!("Meters: {rate} per second");
+            self.pressable(format!("remote-meters-{rate}"), Role::RadioButton, label, press, cx)
+                .aria_toggled(if on { Toggled::True } else { Toggled::False })
+                .w(px(28.))
+                .h(px(20.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(3.))
+                .text_size(px(11.))
+                .when(on, |d| d.bg(rgb(LIT.0)).text_color(rgb(LIT.1)).font_weight(gpui::FontWeight::SEMIBOLD))
+                .when(!on, |d| d.hover(|s| s.bg(rgb(HIGHLIGHT))))
+                .focus_visible(|s| s.border_1().border_color(rgb(PHYSICAL.0)))
+                .child(rate.to_string())
+        });
+        let rates = div()
+            .flex_none()
+            .h(px(24.))
+            .p(px(1.))
+            .flex()
+            .rounded(px(5.))
+            .border_1()
+            .border_color(rgb(POPUP_BORDER))
+            .bg(rgb(WINDOW))
+            .children(rates);
+        row("Meters").child(rates).child(small("per second", SECONDARY).pl(px(8.)))
+    }
+
     pub fn remote_panel(&self, focus: &FocusHandle, cx: &mut Context<Self>) -> AnyElement {
         let Control { settings, status, problem, address, wrong, .. } = &self.remote;
         let wrong = |what| {
@@ -218,6 +255,7 @@ impl Mixer {
                 .child(row("Address").child(here))
                 .child(row("Port").child(self.remote_field(Setting::Port, settings.port.to_string(), 70., cx)))
                 .children(wrong(Setting::Port))
+                .child(self.remote_rates(settings.meters, cx))
                 .child(div().h(px(28.)).flex().items_center().justify_between().child("Allow other computers").child(
                     self.remote_switch("remote-network", "Allow other computers", settings.network, network, cx),
                 ));

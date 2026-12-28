@@ -1,6 +1,6 @@
 //! A mixer without devices or virtual ones, to try controllers with, also beside a running Busmix:
 //!
-//!     cargo run -p busmix-remote --example serve [port] [seconds]
+//!     cargo run -p busmix-remote --example serve [port] [seconds] [meters per second]
 //!
 //! Only this computer can connect. Its tones aren't heard.
 
@@ -38,8 +38,9 @@ fn main() {
     let mut numbers = std::env::args().skip(1).map(|a| a.parse::<u64>().expect("a number"));
     let port = numbers.next().map_or(8427, |p| p as u16);
     let seconds = numbers.next().unwrap_or(u64::MAX);
+    let meters = numbers.next().map_or(10, |m| m as u32);
     let session = Arc::new(Session::start(&Config::parse(SETUP).unwrap(), None).unwrap());
-    let remote = Remote::start(session, Settings { on: true, port, ..Settings::default() });
+    let remote = Remote::start(session, Settings { on: true, port, meters, ..Settings::default() });
     std::thread::sleep(Duration::from_millis(300));
     println!("{:?}, port {port}", remote.status());
     std::thread::sleep(Duration::from_secs(seconds));
