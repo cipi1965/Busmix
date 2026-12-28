@@ -29,7 +29,7 @@ After the login, and whenever strips are added, removed or moved, or the sound s
 
     {"type": "state", "rate": 48000, "buffer": 480, "inputs": [...], "buses": [...]}
 
-    an input: {"id": "input2", "name": "Music", "level": -10.0, "mute": false, "solo": false,
+    an input: {"id": "input2", "name": "Music", "level": -10.0, "mute": false, "channels": 2, "solo": false,
                "sources": [{"id": "app:com.spotify.client", "name": "Spotify", "level": 0.0, "mute": false, "problem": null}],
                "effects": {"gate": false, "equalizer": true, "compressor": false},
                "sends": {"physical1": {"on": true, "level": 0.0}, "virtual1": {"on": false, "level": -18.0}},
@@ -39,6 +39,14 @@ After the login, and whenever strips are added, removed or moved, or the sound s
 Inputs are `input1`, `input2` and so on, buses that play to a device `physical1`, and others `virtual1`. A strip keeps its
 ID, whatever its name or place, until it's removed; then the next new one can get it. A bus also gets another one when it
 becomes physical or virtual. `sends` has every bus something can go to, by ID. `problem` says why something isn't working.
+
+`channels` is how many a strip has: 2, 4, 6 or 8. If a strip or the bus has more than 2, or someone has changed which channels
+go where, the send also has its crossings that are on, each with the strip's channel, the bus's channel, both counted from
+1, and the level there:
+
+    "sends": {"physical1": {"on": true, "level": 0.0, "crossings": [[1, 1, 0.0], [2, 2, 0.0], [3, 1, -3.0], [3, 2, -3.0]]}}
+
+Without `crossings`, channel 1 goes to 1 and 2 to 2.
 
 When something else changes, whoever did it, the strips it's on come again, whole, at most about 30 times a second:
 
@@ -51,18 +59,19 @@ When something else changes, whoever did it, the strips it's on come again, whol
 First say what, with `input` or `bus` and an ID. For something of that strip, add one of:
 
 - `"source"`: the ID of a source of the input
-- `"send"`: the ID of a bus it goes to
+- `"send"`: the ID of a bus it goes to. With `"crossing": [3, 1]`, it's about the strip's channel 3 in the bus's channel 1.
 - `"effect"`: `"gate"`, `"equalizer"` or `"compressor"`, only for inputs
 - `"plugin"`: the ID of a plugin
 
 Then say one or more of:
 
-- `"level"`: -60 to 12, or to 0 for a send. More or less than that is taken as the nearest.
+- `"level"`: -60 to 12, or to 0 for a send and a crossing, which has steps of 0.5. More or less than that is taken as the nearest.
 - `"by"`: dB to add to the level instead, such as -3
 - `"fade"`: with either of these, the seconds to take, up to 3600. Something else that moves the level ends the fade.
-- `"mute"`: strips and sources; `"solo"`: inputs; `"on"`: sends, effects and plugins. `true`, `false` or `"toggle"`
+- `"mute"`: strips and sources; `"solo"`: inputs; `"on"`: sends, crossings, effects and plugins. `true`, `false` or `"toggle"`
 
-A send keeps its level while it's off, and setting the level doesn't turn it on.
+A send keeps its level while it's off, and setting the level doesn't turn it on. The same goes for a crossing, until
+the strip or the bus gets another number of channels.
 
     {"type": "set", "input": "input2", "send": "virtual1", "on": "toggle"}
     {"type": "set", "bus": "physical1", "by": -60, "fade": 3}
@@ -74,7 +83,8 @@ of it is done, and there's `{"type": "error", "id": 7, "message": "..."}`, also 
 
     {"type": "meters", "on": true}
 
-From then on, 10 times a second or as often as is set in Busmix (5 to 50), the peaks of the left and right channel since the last ones, after the fader:
+From then on, 10 times a second or as often as is set in Busmix (5 to 50), the peaks of each channel of a strip since the
+last ones, after the fader. There are as many as the strip has, so 2 or more:
 
     {"type": "meters", "inputs": {"input2": [-18.3, -17.9]}, "buses": {"physical1": [-20.0, -19.4]}}
 

@@ -20,7 +20,7 @@ pub mod platform;
 pub use busmix_engine as engine;
 pub use busmix_plugin_link::{Kind, Plugin as FoundPlugin};
 pub use catalog::{Found, Unusable};
-pub use config::{Bus, Config, Crossing, From, Input, Plugin, Sound, Source, new_id};
+pub use config::{Bus, Config, Crossing, From, Input, Plugin, Sound, Source, crossings, new_id};
 pub use effects::{Compressor, Equalizer, Gate};
 pub use plugins::{Condition, PluginPlace, PluginStatus, Strip};
 pub use session::{BusPlace, Goes, InputPlace, Layout, Session, SlotStatus, SourcePlace, Status};

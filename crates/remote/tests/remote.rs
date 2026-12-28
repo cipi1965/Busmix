@@ -434,3 +434,49 @@ fn strips_keep_their_ids() {
     let numbers: Vec<_> = session.config().inputs.iter().map(|i| (i.id.clone(), i.number)).collect();
     assert_eq!(numbers, [("music".to_owned(), 2), ("new".to_owned(), 1)]);
 }
+
+#[test]
+fn crossings_of_wide_strips_can_be_set() {
+    let (session, remote) = start();
+    let mut c = Controller::connect(&remote, "matrix");
+    assert_eq!((&c.state["inputs"][0]["channels"], &c.state["buses"][0]["channels"]), (&json!(2), &json!(2)));
+    let input = session.layout().inputs[0].index;
+    session.set_channels(busmix_io::Strip::Input(input), 4).unwrap();
+    let at = "/inputs/0/sends/virtual1/crossings";
+    let is = |list: Value| move |s: &Value| s.pointer(at) == Some(&list);
+    // all of it, folded into two
+    c.until("four", is(json!([[1, 1, 0.0], [2, 2, 0.0], [3, 1, 0.0], [4, 2, 0.0]])));
+    assert_eq!(c.state["inputs"][0]["channels"], 4);
+    let cross = |i: usize, j: usize, more: Value| {
+        let mut set = json!({ "input": "input1", "send": "virtual1", "crossing": [i, j] });
+        set.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        set
+    };
+    assert_eq!(c.set(cross(3, 1, json!({ "on": "toggle" }))), None);
+    assert_eq!(c.set(cross(4, 1, json!({ "level": -6, "on": true }))), None);
+    c.until("others", is(json!([[1, 1, 0.0], [2, 2, 0.0], [4, 1, -6.0], [4, 2, 0.0]])));
+    // the level alone doesn't turn it on, and is remembered
+    assert_eq!(c.set(cross(3, 1, json!({ "by": -3 }))), None);
+    assert_eq!(c.set(cross(3, 1, json!({ "on": true }))), None);
+    c.until("quieter", is(json!([[1, 1, 0.0], [2, 2, 0.0], [3, 1, -3.0], [4, 1, -6.0], [4, 2, 0.0]])));
+    assert_eq!(c.set(cross(3, 1, json!({ "level": -20, "fade": 0.3 }))), None);
+    c.until("faded", is(json!([[1, 1, 0.0], [2, 2, 0.0], [3, 1, -20.0], [4, 1, -6.0], [4, 2, 0.0]])));
+    assert_eq!(session.config().inputs[0].grids["main"].len(), 5);
+    // back as it was: nothing is left of it
+    for set in [cross(3, 1, json!({ "level": 0 })), cross(4, 1, json!({ "on": false }))] {
+        assert_eq!(c.set(set), None);
+    }
+    until("as usual", || session.config().inputs[0].grids.is_empty());
+    for wrong in
+        [cross(5, 1, json!({ "on": true })), cross(1, 3, json!({ "on": true })), cross(0, 1, json!({ "on": true }))]
+    {
+        assert!(c.set(wrong).unwrap().contains("4 and 2 channels"));
+    }
+    assert!(c.set(cross(1, 1, json!({ "mute": true }))).unwrap().contains("no mute"));
+    let without = json!({ "input": "input1", "crossing": [1, 1], "on": true });
+    assert!(c.set(without).unwrap().contains("needs a send"));
+    // and as many meters as channels
+    assert_eq!(c.ask(json!({ "type": "meters", "on": true })), None);
+    while c.next()["type"] != "meters" {}
+    assert_eq!(c.meters.as_ref().unwrap()["inputs"]["input1"].as_array().unwrap().len(), 4);
+}

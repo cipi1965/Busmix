@@ -64,7 +64,7 @@ fn is_two(channels: &usize) -> bool {
 pub struct Crossing(pub usize, pub usize, pub f32);
 
 /// The crossings that are on
-pub(crate) fn crossings(grid: &Grid) -> Vec<Crossing> {
+pub fn crossings(grid: &Grid) -> Vec<Crossing> {
     let all = (0..CHANNELS).flat_map(|from| (0..CHANNELS).map(move |to| (from, to)));
     let on = all.map(|(from, to)| (from, to, grid.cell(from, to))).filter(|c| c.2.on);
     on.map(|(from, to, cell)| Crossing(from + 1, to + 1, cell.db)).collect()

@@ -1,8 +1,8 @@
 //! What controllers can do. A command is checked as a whole first: either all of it happens, or none.
 
 use crate::state::{bus_id, input_id, plugin_ids, source_id};
-use busmix_io::engine::{Controls, Level, Routes};
-use busmix_io::{Layout, Result, Session};
+use busmix_io::engine::{Cell, Controls, Level};
+use busmix_io::{Layout, Result, Session, Strip as Side};
 use serde::Deserialize;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard};
@@ -18,6 +18,8 @@ pub struct Set {
     pub source: Option<String>,
     /// The bus it goes to
     pub send: Option<String>,
+    /// With that: a channel of the strip and one of the bus, both counted from 1
+    pub crossing: Option<[usize; 2]>,
     pub effect: Option<Effect>,
     pub plugin: Option<String>,
 
@@ -69,30 +71,16 @@ impl Switch {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Side {
-    Input(usize),
-    Bus(usize),
+fn level_of(side: Side, controls: &Controls) -> &Level {
+    match side {
+        Side::Input(i) => &controls.inputs[i].level,
+        Side::Bus(b) => &controls.buses[b].level,
+    }
 }
-
-impl Side {
-    fn level(self, controls: &Controls) -> &Level {
-        match self {
-            Side::Input(i) => &controls.inputs[i].level,
-            Side::Bus(b) => &controls.buses[b].level,
-        }
-    }
-    fn routes(self, controls: &Controls) -> &Routes {
-        match self {
-            Side::Input(i) => &controls.inputs[i].routes,
-            Side::Bus(b) => &controls.buses[b].routes,
-        }
-    }
-    fn routed(self, controls: &Controls, to: usize) -> bool {
-        match self {
-            Side::Input(i) => controls.inputs[i].routed(to),
-            Side::Bus(b) => controls.buses[b].routed(to),
-        }
+fn routed(side: Side, controls: &Controls, to: usize) -> bool {
+    match side {
+        Side::Input(i) => controls.inputs[i].routed(to),
+        Side::Bus(b) => controls.buses[b].routed(to),
     }
 }
 
@@ -102,25 +90,32 @@ enum Spot {
     Strip(Side),
     Source(usize),
     Send(Side, usize),
+    /// Both channels counted from 0
+    Crossing(Side, usize, (usize, usize)),
     Effect(usize, Effect),
     /// By key
     Plugin(u64, bool),
 }
 
 impl Spot {
-    fn db(self, controls: &Controls) -> Option<f32> {
+    fn db(self, layout: &Layout, controls: &Controls) -> Option<f32> {
         match self {
-            Spot::Strip(side) => Some(side.level(controls).db()),
+            Spot::Strip(side) => Some(level_of(side, controls).db()),
             Spot::Source(s) => Some(controls.sources[s].db()),
             Spot::Send(side, to) => Some(side.routes(controls).db(to)),
+            Spot::Crossing(side, to, at) => Some(layout.grid(controls, side, to).cell(at.0, at.1).db),
             Spot::Effect(..) | Spot::Plugin(..) => None,
         }
     }
-    fn set_db(self, controls: &Controls, db: f32) {
+    fn set_db(self, layout: &Layout, controls: &Controls, db: f32) {
         match self {
-            Spot::Strip(side) => side.level(controls).set_db(db),
+            Spot::Strip(side) => level_of(side, controls).set_db(db),
             Spot::Source(s) => controls.sources[s].set_db(db),
             Spot::Send(side, to) => side.routes(controls).set_db(to, db),
+            Spot::Crossing(side, to, at) => {
+                let now = layout.grid(controls, side, to).cell(at.0, at.1);
+                layout.set_cell(controls, side, to, at, Cell { db, ..now });
+            }
             Spot::Effect(..) | Spot::Plugin(..) => {}
         }
     }
@@ -134,7 +129,7 @@ impl Spot {
         };
         let of = match self {
             Spot::Strip(strip) => [side(strip), None],
-            Spot::Send(from, to) => [side(from), bus(to)],
+            Spot::Send(from, to) | Spot::Crossing(from, to, _) => [side(from), bus(to)],
             Spot::Source(s) => {
                 let input = layout.inputs.iter().find(|i| i.sources.iter().any(|o| o.index == s));
                 [input.map(|i| i.id.clone()), None]
@@ -144,7 +139,7 @@ impl Spot {
         of.into_iter().flatten().collect()
     }
     fn loudest(self) -> f32 {
-        if matches!(self, Spot::Send(..)) { 0.0 } else { Level::MAX_DB }
+        if matches!(self, Spot::Send(..) | Spot::Crossing(..)) { 0.0 } else { Level::MAX_DB }
     }
 }
 
@@ -165,6 +160,9 @@ fn find(set: &Set, layout: &Layout) -> Result<Spot> {
         }
         _ => return Err("say which input or bus, one of them".into()),
     };
+    if set.crossing.is_some() && set.send.is_none() {
+        return Err("a crossing needs a send".into());
+    }
     match (&set.source, &set.send, set.effect, &set.plugin) {
         (None, None, None, None) => Ok(Spot::Strip(side)),
         (Some(id), None, None, None) => {
@@ -173,7 +171,19 @@ fn find(set: &Set, layout: &Layout) -> Result<Spot> {
         }
         (None, Some(id), None, None) => match bus(id)?.index {
             to if side == Side::Bus(to) => Err("a bus can't go to itself".into()),
-            to => Ok(Spot::Send(side, to)),
+            to => match set.crossing {
+                None => Ok(Spot::Send(side, to)),
+                Some([i, j]) => {
+                    let widths = (layout.channels(side), layout.channels(Side::Bus(to)));
+                    if !(1..=widths.0).contains(&i) || !(1..=widths.1).contains(&j) {
+                        return Err(format!(
+                            "these have {} and {} channels, so there's no crossing {i}, {j}",
+                            widths.0, widths.1
+                        ));
+                    }
+                    Ok(Spot::Crossing(side, to, (i - 1, j - 1)))
+                }
+            },
         },
         (None, None, Some(effect), None) => match side {
             Side::Input(i) => Ok(Spot::Effect(i, effect)),
@@ -221,12 +231,12 @@ impl Fades {
         let (layout, controls) = (session.layout(), session.controls());
         fades.retain_mut(|f| {
             let here = find(&f.what, &layout) == Ok(f.spot) && f.spot.strips(&layout) == f.strips;
-            if !here || f.spot.db(controls).is_none_or(|now| (now - f.last).abs() > 0.02) {
+            if !here || f.spot.db(&layout, controls).is_none_or(|now| (now - f.last).abs() > 0.02) {
                 return false;
             }
             let part = (f.start.elapsed().as_secs_f32() / f.time.as_secs_f32()).min(1.0);
-            f.spot.set_db(controls, f.from + (f.to - f.from) * part);
-            f.last = f.spot.db(controls).unwrap_or(f.to);
+            f.spot.set_db(&layout, controls, f.from + (f.to - f.from) * part);
+            f.last = f.spot.db(&layout, controls).unwrap_or(f.to);
             part < 1.0
         });
     }
@@ -264,7 +274,7 @@ pub fn set(set: &Set, session: &Session, fades: &Fades) -> Result<()> {
     // held until the end, so that toggles and loops are looked at by one controller at a time
     let mut fades = fades.lock();
     if let (Spot::Send(side, to), Some(on)) = (spot, set.on) {
-        let on = on.from(side.routed(controls, to));
+        let on = on.from(routed(side, controls, to));
         match side {
             Side::Input(i) => controls.inputs[i].route(to, on),
             Side::Bus(b) => {
@@ -274,7 +284,11 @@ pub fn set(set: &Set, session: &Session, fades: &Fades) -> Result<()> {
             }
         }
     }
-    if let Some(now) = spot.db(controls)
+    if let (Spot::Crossing(side, to, at), Some(on)) = (spot, set.on) {
+        let now = layout.grid(controls, side, to).cell(at.0, at.1);
+        layout.set_cell(controls, side, to, at, Cell { on: on.from(now.on), ..now });
+    }
+    if let Some(now) = spot.db(&layout, controls)
         && (set.level.is_some() || set.by.is_some())
     {
         // steps during a fade count from where it's going
@@ -295,12 +309,12 @@ pub fn set(set: &Set, session: &Session, fades: &Fades) -> Result<()> {
                     last: now,
                 });
             }
-            _ => spot.set_db(controls, to),
+            _ => spot.set_db(&layout, controls, to),
         }
     }
     match spot {
         Spot::Strip(side) => {
-            set.mute.iter().for_each(|m| m.set(&side.level(controls).mute));
+            set.mute.iter().for_each(|m| m.set(&level_of(side, controls).mute));
             if let (Side::Input(i), Some(solo)) = (side, set.solo) {
                 solo.set(&controls.inputs[i].solo);
             }
@@ -316,7 +330,7 @@ pub fn set(set: &Set, session: &Session, fades: &Fades) -> Result<()> {
             set.on.iter().for_each(|on| on.set(switch));
         }
         Spot::Plugin(key, now) => set.on.iter().for_each(|on| session.set_plugin_on(key, on.from(now))),
-        Spot::Send(..) => {}
+        Spot::Send(..) | Spot::Crossing(..) => {}
     }
     Ok(())
 }

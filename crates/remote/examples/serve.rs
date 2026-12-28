@@ -23,6 +23,12 @@ const SETUP: &str = r#"
     to = ["main", "call"]
     levels = { call = -18.0 }
     source = [{ from = { tone = 331.0 } }, { from = { app = "no-such-app" }, gain = -20.0 }]
+    [[input]]
+    id = "film"
+    name = "Film"
+    channels = 6
+    to = ["main"]
+    source = [{ from = { tone = 110.0 } }]
     [[bus]]
     id = "main"
     name = "Main"

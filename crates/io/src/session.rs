@@ -8,7 +8,8 @@ use crate::stream::{InputFn, OutputFn, Shape, Stream};
 use crate::{ASIO, Cable, Compressor, Device, Equalizer, Gate, Result, clock, platform};
 use busmix_daw_link::{Name, Server};
 use busmix_engine::{
-    BUSES, Controls, Engine, INPUTS, LinkStats, Master, Patch, Routes, SOURCES, Tap, direct, engine, link_wide,
+    BUSES, Cell, Controls, Engine, Grid, INPUTS, LinkStats, Master, Patch, Routes, SOURCES, Tap, direct, engine,
+    link_wide,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
@@ -83,6 +84,15 @@ pub struct Layout {
     pub version: u64,
 }
 
+impl Strip {
+    pub fn routes(self, controls: &Controls) -> &Routes {
+        match self {
+            Strip::Input(index) => &controls.inputs[index].routes,
+            Strip::Bus(index) => &controls.buses[index].routes,
+        }
+    }
+}
+
 impl Goes {
     pub fn is_physical(&self) -> bool {
         matches!(self, Goes::Device(_))
@@ -129,6 +139,20 @@ impl Layout {
     }
     fn all_plugins(&mut self) -> impl Iterator<Item = &mut Vec<PluginPlace>> {
         self.inputs.iter_mut().map(|i| &mut i.plugins).chain(self.buses.iter_mut().map(|b| &mut b.plugins))
+    }
+
+    /// How a strip's channels go into those of a bus now.
+    pub fn grid(&self, controls: &Controls, from: Strip, to: usize) -> Grid {
+        let usual = Grid::usual(self.channels(from), self.channels(Strip::Bus(to)));
+        from.routes(controls).grid(to).unwrap_or(usual)
+    }
+    /// Changes a crossing, with both channels counted from 0. A grid that's as at first isn't kept as a changed one.
+    pub fn set_cell(&self, controls: &Controls, from: Strip, to: usize, (i, j): (usize, usize), cell: Cell) {
+        let mut now = self.grid(controls, from, to);
+        now.set(i, j, cell);
+        let usual = Grid::usual(self.channels(from), self.channels(Strip::Bus(to)));
+        let same = config::crossings(&now) == config::crossings(&usual);
+        from.routes(controls).set_grid(to, (!same).then_some(now));
     }
 
     /// A name nothing else has: this one, or with a number after it.

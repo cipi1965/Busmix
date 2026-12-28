@@ -6,8 +6,8 @@ use crate::look::*;
 use crate::mixer::{Fader, Held, List, Mixer, position, route_position};
 use crate::plugins::line;
 use crate::strips::icon;
-use busmix_io::engine::{Cell, Grid};
-use busmix_io::{From, Goes, Layout, SlotStatus, Strip};
+use busmix_io::engine::Cell;
+use busmix_io::{From, Goes, SlotStatus, Strip};
 use gpui::{
     AccessibleAction, AnyElement, Background, ClickEvent, Context, Div, FocusHandle, KeyDownEvent, MouseButton,
     MouseDownEvent, Role, SharedString, Stateful, Toggled, Window, anchored, deferred, div, linear_color_stop,
@@ -20,12 +20,6 @@ pub const CELL: f32 = 40.0;
 const STEP: (f32, f32) = (CELL + 4.0, 28.0);
 /// What's beside the crossings
 const SIDE: f32 = 58.0;
-
-/// What a strip or a bus has now on the way to a bus.
-pub fn grid(layout: &Layout, routes: &busmix_io::engine::Routes, from: Fader, to: usize) -> Grid {
-    let widths = (from.strip().map_or(2, |s| layout.channels(s)), layout.channels(Strip::Bus(to)));
-    routes.grid(to).unwrap_or(Grid::usual(widths.0, widths.1))
-}
 
 /// Such as `3-4`, `1` or `2, 5`.
 fn names(channels: &[usize]) -> String {
@@ -137,24 +131,14 @@ impl Mixer {
         self.open_menu(List::Matrix(from), window, cx);
     }
 
-    /// Changes a crossing. A grid that's as at first isn't kept as a changed one.
-    pub fn set_cell(&mut self, from: Fader, to: usize, (i, j): (usize, usize), cell: Cell) {
-        let controls = self.session.controls();
-        let Some(routes) = from.routes(controls) else { return };
-        let mut now = grid(&self.layout, routes, from, to);
-        now.set(i, j, cell);
-        let usual =
-            Grid::usual(from.strip().map_or(2, |s| self.layout.channels(s)), self.layout.channels(Strip::Bus(to)));
-        let same = (0..8).all(|i| {
-            (0..8).all(|j| {
-                let (a, b) = (now.cell(i, j), usual.cell(i, j));
-                a.on == b.on && (!a.on || a.db == b.db)
-            })
-        });
-        routes.set_grid(to, (!same).then_some(now));
+    /// Changes a crossing.
+    pub fn set_cell(&mut self, from: Fader, to: usize, at: (usize, usize), cell: Cell) {
+        if let Some(strip) = from.strip() {
+            self.layout.set_cell(self.session.controls(), strip, to, at, cell);
+        }
     }
     pub fn cell(&self, from: Fader, to: usize, (i, j): (usize, usize)) -> Cell {
-        from.routes(self.controls()).map_or(Cell::default(), |r| grid(&self.layout, r, from, to).cell(i, j))
+        from.strip().map_or(Cell::default(), |s| self.layout.grid(self.controls(), s, to).cell(i, j))
     }
 
     fn nudge_cell(&mut self, from: Fader, to: usize, at: (usize, usize), by: f32, cx: &mut Context<Self>) {
@@ -358,7 +342,7 @@ impl Mixer {
         let colours = if bus.is_some_and(|b| b.2) { PHYSICAL } else { VIRTUAL };
         let rows = from.strip().map_or(2, |s| self.layout.channels(s));
         let columns = self.layout.channels(Strip::Bus(to));
-        let now = grid(&self.layout, routes, from, to);
+        let now = from.strip().map_or(Default::default(), |s| self.layout.grid(self.controls(), s, to));
         let peaks = self.meter(from);
         let number = |n: usize| div().text_size(px(11.)).child(n.to_string());
         let heads = (1..=columns).map(|n| number(n).w(px(CELL)).flex().justify_center());

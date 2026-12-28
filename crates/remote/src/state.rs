@@ -1,7 +1,10 @@
 //! What controllers are told about the mixer.
 
-use busmix_io::engine::{Level, Routes};
-use busmix_io::{BusPlace, Condition, From, InputPlace, Layout, PluginPlace, Session, SlotStatus, SourcePlace};
+use busmix_io::Strip as Of;
+use busmix_io::engine::{Controls, Level};
+use busmix_io::{
+    BusPlace, Condition, Crossing, From, InputPlace, Layout, PluginPlace, Session, SlotStatus, SourcePlace, crossings,
+};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering::Relaxed;
@@ -21,6 +24,8 @@ pub struct Strip {
     /// In dB; -60 is silence
     pub level: f32,
     pub mute: bool,
+    /// 2, 4, 6 or 8
+    pub channels: usize,
     /// Only inputs have the next three
     #[serde(skip_serializing_if = "Option::is_none")]
     pub solo: Option<bool>,
@@ -42,6 +47,9 @@ pub struct Strip {
 pub struct Send {
     pub on: bool,
     pub level: f32,
+    /// Which channels go where. Not there if that's 1 to 1 and 2 to 2, and there are no others.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub crossings: Option<Vec<Crossing>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -152,7 +160,8 @@ impl State {
                     input_id(i),
                     &i.name,
                     &strip.level,
-                    sends(&layout, &strip.routes, |b| strip.routed(b), None),
+                    i.channels,
+                    sends(&layout, controls, Of::Input(i.index)),
                 )
             }
         });
@@ -162,12 +171,7 @@ impl State {
                 physical: Some(b.goes.is_physical()),
                 plugins: plugins(&b.plugins),
                 problem: problem(status.buses.get(b.index)),
-                ..Strip::new(
-                    bus_id(b),
-                    &b.name,
-                    &bus.level,
-                    sends(&layout, &bus.routes, |t| bus.routed(t), Some(b.index)),
-                )
+                ..Strip::new(bus_id(b), &b.name, &bus.level, b.channels, sends(&layout, controls, Of::Bus(b.index)))
             }
         });
         Self { rate: layout.sound.rate, buffer: layout.sound.buffer, inputs: inputs.collect(), buses: buses.collect() }
@@ -195,23 +199,29 @@ pub struct Changes {
     pub buses: Vec<Strip>,
 }
 
-fn sends(
-    layout: &Layout,
-    routes: &Routes,
-    routed: impl Fn(usize) -> bool,
-    own: Option<usize>,
-) -> BTreeMap<String, Send> {
-    let others = layout.buses.iter().filter(|b| Some(b.index) != own);
-    others.map(|b| (bus_id(b), Send { on: routed(b.index), level: round(routes.db(b.index)) })).collect()
+fn sends(layout: &Layout, controls: &Controls, from: Of) -> BTreeMap<String, Send> {
+    let routes = from.routes(controls);
+    let others = layout.buses.iter().filter(|b| Of::Bus(b.index) != from);
+    let send = |b: &BusPlace| {
+        let on = match from {
+            Of::Input(i) => controls.inputs[i].routed(b.index),
+            Of::Bus(i) => controls.buses[i].routed(b.index),
+        };
+        let plain = layout.channels(from) == 2 && b.channels == 2 && routes.grid(b.index).is_none();
+        let crossings = (!plain).then(|| crossings(&layout.grid(controls, from, b.index)));
+        Send { on, level: round(routes.db(b.index)), crossings }
+    };
+    others.map(|b| (bus_id(b), send(b))).collect()
 }
 
 impl Strip {
-    fn new(id: String, name: &str, level: &Level, sends: BTreeMap<String, Send>) -> Self {
+    fn new(id: String, name: &str, level: &Level, channels: usize, sends: BTreeMap<String, Send>) -> Self {
         Self {
             id,
             name: name.into(),
             level: round(level.db()),
             mute: level.mute.load(Relaxed),
+            channels,
             solo: None,
             sources: None,
             effects: None,
