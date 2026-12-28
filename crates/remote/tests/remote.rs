@@ -378,19 +378,19 @@ fn one_that_doesnt_listen_is_dropped() {
 
 #[test]
 fn settings_are_kept_for_this_user_only() {
-    let _session = session();
-    assert!(!Settings::load().unwrap().on);
+    let folder = std::env::temp_dir().join(format!("busmix-remote-settings-{}", std::process::id()));
+    let file = Settings::beside(&folder.join("setup.toml"));
+    assert!(!Settings::load(&file).unwrap().on);
     let settings = Settings { on: true, network: true, port: 9000, password: "correct horse".into() };
-    settings.save().unwrap();
-    assert_eq!(Settings::load().unwrap(), settings);
-    assert!(Settings { password: "x".into(), ..settings }.save().is_err());
-    let file = Settings::file().unwrap();
+    settings.save(&file).unwrap();
+    assert_eq!(Settings::load(&file).unwrap(), settings);
+    assert!(Settings { password: "x".into(), ..settings }.save(&file).is_err());
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
     }
     std::fs::write(&file, "port = 9000\npassword = \"correct horse\"\ncolour = 3").unwrap();
-    assert!(Settings::load().unwrap_err().contains("colour"));
-    std::fs::remove_file(file).unwrap();
+    assert!(Settings::load(&file).unwrap_err().contains("colour"));
+    std::fs::remove_dir_all(folder).unwrap();
 }

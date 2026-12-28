@@ -146,7 +146,7 @@ fn small(button: Stateful<Div>, text: &'static str) -> Stateful<Div> {
         .child(text)
 }
 
-fn line() -> Div {
+pub fn line() -> Div {
     div().flex_none().h(px(1.)).mx(px(5.)).bg(rgb(POPUP_BORDER))
 }
 

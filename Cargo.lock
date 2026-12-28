@@ -645,6 +645,7 @@ name = "busmix-ui"
 version = "0.5.0"
 dependencies = [
  "busmix-io",
+ "busmix-remote",
  "gpui",
  "gpui_platform",
  "objc2 0.6.5",

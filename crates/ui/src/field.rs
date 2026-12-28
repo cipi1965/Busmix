@@ -26,6 +26,8 @@ pub struct Field {
     ended: bool,
     /// Shown while it's empty. Only a search has it: that isn't over with Enter or a click elsewhere.
     hint: Option<&'static str>,
+    /// For screen readers
+    label: &'static str,
 }
 
 impl EventEmitter<Ended> for Field {}
@@ -37,20 +39,20 @@ fn follows(c: char) -> bool {
 
 impl Field {
     /// With all of the text selected.
-    pub fn new(text: &str, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(text: &str, label: &'static str, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         // a click anywhere else keeps the name, as usual on a Mac
         cx.on_blur(&focus, window, |this, _, cx| this.end(true, cx)).detach();
-        Self::with(text, focus, None)
+        Self::with(text, focus, None, label)
     }
     /// An empty one to search with. The keys that do nothing in it are left to what's around it.
     pub fn search(hint: &'static str, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        Self::with("", focus, Some(hint))
+        Self::with("", focus, Some(hint), hint)
     }
-    fn with(text: &str, focus: FocusHandle, hint: Option<&'static str>) -> Self {
+    fn with(text: &str, focus: FocusHandle, hint: Option<&'static str>, label: &'static str) -> Self {
         Self {
             text: text.into(),
             selected: 0..text.len(),
@@ -60,6 +62,7 @@ impl Field {
             line: None,
             ended: false,
             hint,
+            label,
         }
     }
     pub fn is_focused(&self, window: &Window) -> bool {
@@ -305,7 +308,7 @@ impl Render for Field {
             .id("name")
             .debug_selector(|| "name".into())
             .role(Role::TextInput)
-            .aria_label(self.hint.unwrap_or("Name"))
+            .aria_label(self.label)
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
             .on_mouse_down(
@@ -350,7 +353,7 @@ mod tests {
 
     fn open<'a>(text: &str, cx: &'a mut TestAppContext) -> (gpui::Entity<Field>, &'a mut VisualTestContext) {
         let text = text.to_owned();
-        cx.add_window_view(move |window, cx| Field::new(&text, window, cx))
+        cx.add_window_view(move |window, cx| Field::new(&text, "Name", window, cx))
     }
 
     #[gpui::test]

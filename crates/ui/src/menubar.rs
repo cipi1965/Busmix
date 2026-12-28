@@ -15,7 +15,7 @@ use objc2_app_kit::{
 use objc2_foundation::{
     NSActivityOptions, NSBundle, NSData, NSError, NSPoint, NSProcessInfo, NSRect, NSSize, NSString, ns_string,
 };
-use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
 const ICON: &[u8] = include_bytes!("../app/menubar.svg");
@@ -23,7 +23,7 @@ const DOT: &[u8] =
     br##"<svg xmlns="http://www.w3.org/2000/svg" width="7" height="7"><circle cx="3.5" cy="3.5" r="3.5" fill="#e5484d"/></svg>"##;
 
 struct Ivars {
-    session: Rc<Session>,
+    session: Arc<Session>,
     open: Box<dyn Fn()>,
     quit: Box<dyn Fn()>,
 }
@@ -136,7 +136,7 @@ fn image(svg: &[u8], size: f64) -> Option<Retained<NSImage>> {
 
 impl MenuBar {
     /// `open` and `quit` are called while the menu closes, so what they do has to come later.
-    pub fn new(session: Rc<Session>, open: impl Fn() + 'static, quit: impl Fn() + 'static) -> Option<Self> {
+    pub fn new(session: Arc<Session>, open: impl Fn() + 'static, quit: impl Fn() + 'static) -> Option<Self> {
         let mtm = MainThreadMarker::new()?;
         let target = Target::alloc(mtm).set_ivars(Ivars { session, open: Box::new(open), quit: Box::new(quit) });
         // SAFETY: NSObject's init

@@ -4,7 +4,7 @@ use busmix_io::{Result, files};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::hash::{BuildHasher, RandomState};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const FILE: &str = "remote.toml";
 const PORT: u16 = 8426;
@@ -30,23 +30,31 @@ impl Settings {
     pub const SHORTEST_PASSWORD: usize = 8;
 
     pub fn check(&self) -> Result<()> {
-        if self.port < 1024 {
-            return Err("The port can be 1024 to 65535".into());
-        }
-        let length = self.password.chars().count();
-        if !(Self::SHORTEST_PASSWORD..=128).contains(&length) || self.password.chars().any(char::is_control) {
+        Self::check_port(self.port)?;
+        Self::check_password(&self.password)
+    }
+    pub fn check_port(port: u16) -> Result<()> {
+        if port < 1024 { Err("The port can be 1024 to 65535".into()) } else { Ok(()) }
+    }
+    pub fn check_password(password: &str) -> Result<()> {
+        let length = password.chars().count();
+        if !(Self::SHORTEST_PASSWORD..=128).contains(&length) || password.chars().any(char::is_control) {
             return Err(format!("The password needs {} characters or more", Self::SHORTEST_PASSWORD));
         }
         Ok(())
     }
+    /// The usual place
     pub fn file() -> Result<PathBuf> {
         Ok(files::folder()?.join(FILE))
     }
+    /// The one that goes with a setup
+    pub fn beside(setup: &Path) -> PathBuf {
+        setup.with_file_name(FILE)
+    }
     /// Those of the last time
-    pub fn load() -> Result<Self> {
-        let file = Self::file()?;
+    pub fn load(file: &Path) -> Result<Self> {
         let explain = |e: String| format!("{}: {e}", file.display());
-        match std::fs::read_to_string(&file) {
+        match std::fs::read_to_string(file) {
             Ok(text) => {
                 let settings: Self = toml::from_str(&text).map_err(|e| explain(e.to_string()))?;
                 settings.check().map_err(explain)?;
@@ -56,10 +64,9 @@ impl Settings {
             Err(e) => Err(explain(e.to_string())),
         }
     }
-    pub fn save(&self) -> Result<()> {
+    pub fn save(&self, file: &Path) -> Result<()> {
         self.check()?;
-        let file = Self::file()?;
-        files::write_private(&file, &toml::to_string(self).map_err(|e| e.to_string())?)
+        files::write_private(file, &toml::to_string(self).map_err(|e| e.to_string())?)
     }
 }
 

@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 busmix-io = { path = "../io" }
+busmix-remote = { path = "../remote" }
 toml = "1"
 gpui = "=0.3.0"
 gpui_platform = { version = "=0.3.0", features = ["font-kit"] }

@@ -17,6 +17,7 @@ mod look;
 mod menubar;
 mod mixer;
 mod plugins;
+mod remote;
 mod strips;
 mod timing;
 
@@ -277,7 +278,7 @@ fn add_menu_bar(cx: &mut App) {
 mod tests {
     use super::*;
     use gpui::TestAppContext;
-    use std::rc::Rc;
+    use std::sync::Arc;
 
     const SETUP: &str = r#"
         input = [{ id = "i", name = "Tone", source = [{ from = { tone = 440.0 } }] }]
@@ -331,7 +332,7 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("busmix-close-{}", std::process::id()));
         let file = folder.join(files::SETUP);
         run(false, Some(file.clone()), cx);
-        let session = cx.update(|cx| Rc::downgrade(&cx.global::<Running>().mixer.read(cx).session));
+        let session = cx.update(|cx| Arc::downgrade(&cx.global::<Running>().mixer.read(cx).session));
         session.upgrade().unwrap().rename_input(0, "Last change").unwrap();
         close(cx);
         assert!(cx.update(|cx| !cx.has_global::<Running>()));

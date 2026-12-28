@@ -5,6 +5,7 @@ use crate::effects::{Band, Dial, Shown};
 use crate::field::{Ended, Field};
 use crate::look::ROUTE_WIDTH;
 use crate::plugins::Picker;
+use crate::remote::Control;
 use crate::timing::Timing;
 use busmix_io::engine::{BUSES, Controls, INPUTS, Level, Routes};
 use busmix_io::{
@@ -16,7 +17,6 @@ use gpui::{
     WindowBounds, px,
 };
 use std::path::PathBuf;
-use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
@@ -113,6 +113,8 @@ pub enum List {
     Outputs(Option<usize>),
     /// Buffer and sample rate
     Sound,
+    /// Who may set the mixer from elsewhere
+    Remote,
     /// Not a list, but it opens and closes like one
     Effects(usize),
     /// The plugins of an input or a bus
@@ -131,7 +133,9 @@ pub struct Menu {
 }
 
 pub struct Mixer {
-    pub session: Rc<Session>,
+    /// Before the session, which it has to let go of first
+    pub remote: Control,
+    pub session: Arc<Session>,
     pub layout: Layout,
     pub status: Status,
     pub plugins: PluginStatus,
@@ -217,13 +221,15 @@ impl Mixer {
             })
             .detach();
         }
+        let session = Arc::new(session);
         Self {
+            remote: Control::new(session.clone(), file.as_deref()),
             layout: session.layout(),
             status: session.status(),
             plugins: session.plugin_status(),
             // a file from an older version is saved again in today's form
             saved: Config::default(),
-            session: Rc::new(session),
+            session,
             menu: None,
             picker: None,
             renaming: None,
@@ -281,13 +287,16 @@ impl Mixer {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         self.picker = None;
+        if list == List::Remote {
+            self.remote.look();
+        }
         self.menu = Some(Menu { list, found: None, focus, before });
         self.problem = None;
         if let List::Picker(_) = list {
             self.picker = Some(Picker::new(window, cx));
             self.session.look_for_plugins(false);
         }
-        if matches!(list, List::Sound | List::Plugins(_) | List::Picker(_)) {
+        if matches!(list, List::Sound | List::Remote | List::Plugins(_) | List::Picker(_)) {
             cx.notify();
             return;
         }
@@ -315,6 +324,7 @@ impl Mixer {
 
     pub fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         (self.fresh, self.picker) = (None, None);
+        self.remote.finish(cx);
         if let Some(menu) = self.menu.take() {
             window.focus(menu.before.as_ref().unwrap_or(&self.focus), cx);
             cx.notify();
@@ -346,7 +356,7 @@ impl Mixer {
             Fader::Source(_) => None,
         };
         let Some(name) = name else { return };
-        let field = cx.new(|cx| Field::new(&name, window, cx));
+        let field = cx.new(|cx| Field::new(&name, "Name", window, cx));
         cx.subscribe_in(&field, window, move |this, field, ended, window, cx| {
             if let Ended::With(new) = ended
                 // left empty, it keeps the old name
@@ -510,6 +520,7 @@ impl Mixer {
         self.status = self.session.status();
         self.layout = self.session.layout();
         self.plugins = self.session.plugin_status();
+        self.remote.update();
         if let Some(List::Effects(input)) = self.menu.as_ref().map(|m| m.list) {
             self.shown.update(&self.session.controls().inputs[input].effects, fall);
         }
@@ -797,6 +808,80 @@ mod tests {
             cx.simulate_keystrokes("left");
         }
         assert!(route(cx, tone, 1).0 && (route(cx, tone, 1).1 + 59.0).abs() < 0.01);
+    }
+
+    #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "GPUI knows where things are only in debug builds")]
+    fn remote_control_is_set_in_its_panel(cx: &mut TestAppContext) {
+        use busmix_remote::Settings;
+        let folder = std::env::temp_dir().join(format!("busmix-ui-remote-{}", std::process::id()));
+        let setup = folder.join(files::SETUP);
+        let file = Settings::beside(&setup);
+        let free = || std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let first = Settings { port: free(), ..Settings::default() };
+        first.save(&file).unwrap();
+        let (view, cx) = open(Some(setup), cx);
+        let summary = |cx: &mut VisualTestContext| read(&view, cx, |m| m.remote.summary());
+        let until = |cx: &mut VisualTestContext, wanted: &str| {
+            for _ in 0..300 {
+                std::thread::sleep(Duration::from_millis(10));
+                view.update(cx, |m, cx| {
+                    m.remote.update();
+                    cx.notify();
+                });
+                cx.run_until_parked();
+                if summary(cx).0 == wanted {
+                    return;
+                }
+            }
+            panic!("{:?} instead of {wanted}", summary(cx));
+        };
+        assert_eq!(summary(cx).0, "Remote: off");
+        click(cx, "remote");
+        assert!(cx.debug_bounds("remote-port").is_none());
+        click(cx, "remote-on");
+        assert_eq!(Settings::load(&file).unwrap(), Settings { on: true, ..first.clone() });
+        assert!(cx.debug_bounds("remote-network").is_some() && cx.debug_bounds("remote-password").is_none());
+        let connect = |port: u16| std::net::TcpStream::connect(("127.0.0.1", port)).is_ok();
+        for _ in 0..300 {
+            if connect(first.port) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(connect(first.port));
+        // one that can't be is explained, and changes nothing
+        for wrong in ["80", "a lot", "70000"] {
+            click(cx, "remote-port");
+            cx.simulate_input(wrong);
+            cx.simulate_keystrokes("enter");
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("remote-port").is_some(), "no longer typing");
+            assert_eq!(Settings::load(&file).unwrap().port, first.port);
+        }
+        // taken: it says so until there's another one, which a click elsewhere takes too
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        click(cx, "remote-port");
+        cx.simulate_input(&taken.local_addr().unwrap().port().to_string());
+        cx.simulate_keystrokes("enter");
+        until(cx, "Remote: not on");
+        let other = free();
+        click(cx, "remote-port");
+        cx.simulate_input(&other.to_string());
+        cx.simulate_click(point(px(900.), px(100.)), Modifiers::none());
+        cx.run_until_parked();
+        assert!(read(&view, cx, |m| m.menu.is_none()));
+        until(cx, "Remote: on");
+        assert_eq!(Settings::load(&file).unwrap().port, other);
+        // the keyboard is back where it was, and the panel opens again
+        click(cx, "remote");
+        cx.simulate_keystrokes("escape");
+        assert!(read(&view, cx, |m| m.menu.is_none()));
+        click(cx, "remote");
+        click(cx, "remote-on");
+        assert!(!Settings::load(&file).unwrap().on);
+        until(cx, "Remote: off");
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[gpui::test]

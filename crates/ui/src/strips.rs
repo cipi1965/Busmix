@@ -586,7 +586,7 @@ impl Mixer {
                 ("Sources", rows, 320.)
             }
             // drawn by their own panels
-            List::Effects(_) | List::Plugins(_) | List::Picker(_) => ("", Some(vec![]), 0.),
+            List::Remote | List::Effects(_) | List::Plugins(_) | List::Picker(_) => ("", Some(vec![]), 0.),
             List::Outputs(bus) => {
                 let rows = found.map(|(devices, _)| {
                     let name = || bus.map(|b| self.status.buses[b].name.clone()).unwrap_or_default();
@@ -696,17 +696,25 @@ impl Mixer {
     }
 
     /// A line under the strips: what needs attention, or that all is well.
-    fn footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let main = self.status.master.and_then(|b| self.layout.bus(b));
-        let main = main.map_or("No output connected".into(), |b| format!("Main output: {}", b.name));
-        let in_use = choices::sound_in_use(self.layout.sound, &self.status);
-        let label = format!("{in_use}: buffer and sample rate");
-        let open = |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
-            this.open_menu(List::Sound, window, cx);
+    /// Shows something, and opens its list over it.
+    fn foot_button(
+        &self,
+        id: &str,
+        text: String,
+        label: String,
+        colour: u32,
+        list: List,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let open = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+            this.open_menu(list, window, cx);
         };
-        let list = self.menu.as_ref().filter(|m| m.list == List::Sound).map(|menu| self.list(menu, cx));
+        let shown = self.menu.as_ref().filter(|m| m.list == list).map(|menu| match list {
+            List::Remote => self.remote_panel(&menu.focus, cx),
+            _ => self.list(menu, cx),
+        });
         let button = self
-            .pressable("sound".into(), Role::Button, label, open, cx)
+            .pressable(id.into(), Role::Button, label, open, cx)
             .h(px(21.))
             .px(px(6.))
             .flex()
@@ -715,12 +723,21 @@ impl Mixer {
             .bg(rgb(BUTTON))
             .hover(|s| s.bg(rgb(HIGHLIGHT)))
             .focus_visible(|s| s.bg(rgb(HIGHLIGHT)))
-            .text_color(rgb(TEXT))
-            .child(in_use);
-        let sound = div()
-            .relative()
-            .child(button)
-            .children(list.map(|list| div().absolute().top(px(-6.)).left_0().child(list)));
+            .text_color(rgb(colour))
+            .child(text);
+        let shown = shown.map(|list| div().absolute().top(px(-6.)).left_0().child(list));
+        div().relative().flex_none().child(button).children(shown)
+    }
+
+    fn footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let main = self.status.master.and_then(|b| self.layout.bus(b));
+        let main = main.map_or("No output connected".into(), |b| format!("Main output: {}", b.name));
+        let in_use = choices::sound_in_use(self.layout.sound, &self.status);
+        let label = format!("{in_use}: buffer and sample rate");
+        let sound = self.foot_button("sound", in_use, label, TEXT, List::Sound, cx);
+        let (remote, wrong) = self.remote.summary();
+        let label = format!("{remote}. Opens the settings of remote control");
+        let remote = self.foot_button("remote", remote, label, if wrong { PROBLEM } else { TEXT }, List::Remote, cx);
         let (saving, wrong) = match (&self.problem, &self.save_problem, &self.file) {
             (Some(problem), _, _) => (problem.clone(), true),
             (_, Some(problem), _) => (format!("Changes aren't saved: {problem}"), true),
@@ -736,7 +753,7 @@ impl Mixer {
             .justify_between()
             .text_size(px(11.))
             .text_color(rgb(SECONDARY))
-            .child(div().flex().items_center().gap(px(12.)).child(main).child(sound))
+            .child(div().flex().items_center().gap(px(12.)).child(main).child(sound).child(remote))
             .child(div().when(wrong, |d| d.text_color(rgb(PROBLEM))).child(saving))
     }
 

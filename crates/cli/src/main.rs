@@ -179,10 +179,10 @@ fn describe(s: &SlotStatus, master: bool) -> String {
 
 /// Those of the window, but on. The first time there are none, and the file is made.
 fn remote_settings() -> Result<Settings> {
-    let settings = Settings::load()?;
     let file = Settings::file()?;
+    let settings = Settings::load(&file)?;
     if !file.exists() {
-        settings.save()?;
+        settings.save(&file)?;
     }
     let from = if settings.network { "all computers, with the password" } else { "this computer only" };
     println!("Remote control: port {}, from {from} ({})", settings.port, file.display());
