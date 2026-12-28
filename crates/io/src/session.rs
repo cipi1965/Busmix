@@ -22,6 +22,8 @@ const RETRY: Duration = Duration::from_secs(1);
 pub struct InputPlace {
     pub index: usize,
     pub id: String,
+    /// For controllers, among the inputs
+    pub number: u32,
     pub name: String,
     pub sources: Vec<SourcePlace>,
     /// In the order the sound goes through them
@@ -48,6 +50,8 @@ pub enum Goes {
 pub struct BusPlace {
     pub index: usize,
     pub id: String,
+    /// For controllers, among those of its kind
+    pub number: u32,
     pub name: String,
     pub goes: Goes,
     pub plugins: Vec<PluginPlace>,
@@ -63,7 +67,24 @@ pub struct Layout {
     pub version: u64,
 }
 
+impl Goes {
+    pub fn is_physical(&self) -> bool {
+        matches!(self, Goes::Device(_))
+    }
+}
+
+/// The wanted number if it's free
+fn number(wanted: u32, used: impl Iterator<Item = u32> + Clone) -> u32 {
+    if wanted > 0 && used.clone().all(|u| u != wanted) { wanted } else { config::free_number(used) }
+}
+
 impl Layout {
+    fn input_numbers(&self) -> impl Iterator<Item = u32> + Clone {
+        self.inputs.iter().map(|i| i.number)
+    }
+    fn bus_numbers(&self, physical: bool) -> impl Iterator<Item = u32> + Clone {
+        self.buses.iter().filter(move |b| b.goes.is_physical() == physical).map(|b| b.number)
+    }
     pub fn input(&self, index: usize) -> Option<&InputPlace> {
         self.inputs.iter().find(|i| i.index == index)
     }
@@ -247,6 +268,7 @@ impl Session {
         let manager = Manager::new(shared.clone(), catalog.clone(), heard, events.clone());
         let threads = vec![];
         let mut session = Self { shared: shared.clone(), events, catalog, next_key: AtomicU64::new(1), threads };
+        let config = &config.clone().numbered();
         // first all buses, so that everything can be sent to them
         let buses = config.buses.iter().map(|b| session.add_bus(&Bus { to: vec![], ..b.clone() }));
         let buses = buses.collect::<Result<Vec<_>>>()?;
@@ -314,8 +336,11 @@ impl Session {
         set_levels(&strip.routes, &input.levels, &layout);
         layout.buses.iter().filter(|b| input.to.contains(&b.id)).for_each(|b| strip.route(b.index, true));
         let plugins = self.places(&input.plugins);
-        let place = InputPlace { index, id: input.id.clone(), name: input.name.clone(), sources: vec![], plugins };
-        self.edit(|l| l.inputs.push(place));
+        let (id, name) = (input.id.clone(), input.name.clone());
+        self.edit(|l| {
+            let number = number(input.number, l.input_numbers());
+            l.inputs.push(InputPlace { index, id, number, name, sources: vec![], plugins });
+        });
         let added = input.sources.iter().try_for_each(|s| self.add_source(index, s).map(drop));
         added.inspect_err(|_| self.remove_input(index))?;
         Ok(index)
@@ -374,7 +399,10 @@ impl Session {
             None => Goes::Virtual { microphone: bus.microphone },
         };
         let (id, name, plugins) = (bus.id.clone(), bus.name.clone(), self.places(&bus.plugins));
-        self.edit(|l| l.buses.push(BusPlace { index, id, name, goes, plugins }));
+        self.edit(|l| {
+            let number = number(bus.number, l.bus_numbers(goes.is_physical()));
+            l.buses.push(BusPlace { index, id, number, name, goes, plugins });
+        });
         self.send(index, bus);
         Ok(index)
     }
@@ -394,7 +422,16 @@ impl Session {
         Ok(())
     }
     pub fn set_goes(&self, index: usize, goes: Goes) {
-        self.edit(|l| l.buses.iter_mut().filter(|b| b.index == index).for_each(|b| b.goes = goes.clone()));
+        self.edit(|l| {
+            // of the other kind, it needs one of those
+            let other = number(0, l.bus_numbers(goes.is_physical()));
+            for bus in l.buses.iter_mut().filter(|b| b.index == index) {
+                if bus.goes.is_physical() != goes.is_physical() {
+                    bus.number = other;
+                }
+                bus.goes = goes.clone();
+            }
+        });
     }
     pub fn remove_bus(&self, index: usize) {
         self.edit(|l| l.buses.retain(|b| b.index != index));
@@ -531,6 +568,7 @@ impl Session {
             let strip = &controls.inputs[i.index];
             Input {
                 id: i.id.clone(),
+                number: i.number,
                 name: i.name.clone(),
                 gain: round(strip.level.db()),
                 mute: strip.level.mute.load(Relaxed),
@@ -552,6 +590,7 @@ impl Session {
             };
             Bus {
                 id: b.id.clone(),
+                number: b.number,
                 name: b.name.clone(),
                 device,
                 microphone,

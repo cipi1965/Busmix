@@ -246,7 +246,14 @@ mod tests {
         };
         let mut input = |(index, all): (usize, &&[From])| {
             let sources = all.iter().map(&mut source).collect();
-            InputPlace { index, id: index.to_string(), name: format!("Input {index}"), sources, plugins: vec![] }
+            InputPlace {
+                index,
+                id: index.to_string(),
+                number: 0,
+                name: format!("Input {index}"),
+                sources,
+                plugins: vec![],
+            }
         };
         Layout { inputs: inputs.iter().enumerate().map(&mut input).collect(), ..Default::default() }
     }
@@ -293,6 +300,7 @@ mod tests {
     #[test]
     fn a_bus_keeps_a_device_that_is_gone() {
         let bus = |d: &str| BusPlace {
+            number: 0,
             index: 3,
             id: "x".into(),
             name: "X".into(),

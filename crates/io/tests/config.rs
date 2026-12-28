@@ -66,6 +66,7 @@ fn ids_are_new_each_time() {
     assert_eq!(ids.len(), 1000);
     let bus = |id| Bus {
         id,
+        number: 0,
         name: "x".into(),
         device: None,
         microphone: true,
@@ -87,6 +88,7 @@ fn old_files_still_work() {
     assert_eq!(buses, [("a1", "A1", false), ("b1", "Busmix B1", true)]);
     assert_eq!(old.buses[0].device.as_deref(), Some("default"));
     let last = Input {
+        number: 3,
         to: vec!["a1".into()],
         sources: vec![Source::new(From::Output)],
         ..Input::new("in1".into(), "Busmix In 1".into())
@@ -115,4 +117,20 @@ fn sound_settings_are_optional_and_checked() {
     assert!(of("[sound]\nrate = 12345").unwrap_err().contains("44100"));
     assert!(of("[sound]\nbuffer = 5").is_err() && of("[sound]\nbufer = 5").is_err());
     assert_eq!(toml::to_string(&Config::default()).unwrap(), "");
+}
+
+#[test]
+fn strips_get_numbers() {
+    let text = r#"
+        input = [{ id = "a", name = "A" }, { id = "b", name = "B", number = 1 }, { id = "c", name = "C", number = 1 }]
+        bus = [
+            { id = "d", name = "D", device = "default" }, { id = "e", name = "E" },
+            { id = "f", name = "F", number = 4 }, { id = "g", name = "G", device = "other" }
+        ]
+    "#;
+    let config = Config::parse(text).unwrap();
+    // those that have one keep it, and each kind of bus has its own
+    assert_eq!(config.inputs.iter().map(|i| i.number).collect::<Vec<_>>(), [2, 1, 3]);
+    assert_eq!(config.buses.iter().map(|b| b.number).collect::<Vec<_>>(), [1, 1, 4, 2]);
+    assert_eq!(Config::parse(&toml::to_string(&config).unwrap()), Ok(config));
 }

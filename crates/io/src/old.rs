@@ -65,6 +65,7 @@ pub fn parse(text: &str) -> Result<Option<Config>> {
     let old: Old = toml::from_str(text).map_err(|e| e.to_string())?;
     let mut config = Config::default();
     let bus = |name: &str| Bus {
+        number: 0,
         // the IDs the virtual devices had then, so that applications keep them
         id: name.to_lowercase(),
         name: name.to_uppercase(),

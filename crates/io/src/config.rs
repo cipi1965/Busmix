@@ -86,6 +86,9 @@ impl Plugin {
 pub struct Input {
     /// Never changes. A virtual output is known to applications by it.
     pub id: String,
+    /// What controllers know it by: input1, input2. It keeps it until it's removed. 0 if it has none yet.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub number: u32,
     pub name: String,
     #[serde(default, skip_serializing_if = "is_default")]
     pub gain: f32,
@@ -118,6 +121,7 @@ impl Input {
     pub fn new(id: String, name: String) -> Self {
         Self {
             id,
+            number: 0,
             name,
             gain: 0.0,
             mute: false,
@@ -139,6 +143,9 @@ impl Input {
 pub struct Bus {
     /// Never changes. A virtual microphone is known to applications by it.
     pub id: String,
+    /// What controllers know it by: physical1, virtual1. Each kind has its own.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub number: u32,
     pub name: String,
     /// What it plays to: a device's ID or name, or `default`
     #[serde(default, skip_serializing_if = "is_default")]
@@ -213,6 +220,11 @@ pub fn new_id() -> String {
     format!("{:012x}", RandomState::new().hash_one(0) >> 16)
 }
 
+/// The lowest that isn't used
+pub(crate) fn free_number(used: impl Iterator<Item = u32> + Clone) -> u32 {
+    (1..).find(|n| used.clone().all(|u| u != *n)).unwrap_or_default()
+}
+
 pub(crate) fn check_name(name: &str) -> Result<()> {
     let fits = !name.trim().is_empty() && name.chars().count() <= 64 && !name.chars().any(char::is_control);
     if fits { Ok(()) } else { Err(format!("{name:?} can't be a name: use 1 to 64 characters")) }
@@ -226,7 +238,27 @@ impl Config {
             None => toml::from_str(text).map_err(|e| e.to_string())?,
         };
         config.check()?;
-        Ok(config)
+        Ok(config.numbered())
+    }
+
+    /// Gives a number to strips without one, and to those with one that's there already.
+    pub(crate) fn numbered(mut self) -> Self {
+        fn number<'a>(all: impl Iterator<Item = &'a mut u32>) {
+            let (mut used, mut without) = (vec![], vec![]);
+            for number in all {
+                if *number > 0 && !used.contains(number) { used.push(*number) } else { without.push(number) }
+            }
+            for number in without {
+                *number = free_number(used.iter().copied());
+                used.push(*number);
+            }
+        }
+        number(self.inputs.iter_mut().map(|i| &mut i.number));
+        for physical in [true, false] {
+            let buses = self.buses.iter_mut().filter(|b| b.device.is_some() == physical);
+            number(buses.map(|b| &mut b.number));
+        }
+        self
     }
 
     pub fn check(&self) -> Result<()> {

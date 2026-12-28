@@ -29,14 +29,16 @@ After the login, and whenever strips are added, removed or moved, or the sound s
 
     {"type": "state", "rate": 48000, "buffer": 480, "inputs": [...], "buses": [...]}
 
-    an input: {"id": "music", "name": "Music", "level": -10.0, "mute": false, "solo": false,
+    an input: {"id": "input2", "name": "Music", "level": -10.0, "mute": false, "solo": false,
                "sources": [{"id": "app:com.spotify.client", "name": "Spotify", "level": 0.0, "mute": false, "problem": null}],
                "effects": {"gate": false, "equalizer": true, "compressor": false},
-               "sends": {"main": {"on": true, "level": 0.0}, "call": {"on": false, "level": -18.0}},
+               "sends": {"physical1": {"on": true, "level": 0.0}, "virtual1": {"on": false, "level": -18.0}},
                "plugins": [{"id": "...", "name": "LoudMax", "on": true, "problem": null}], "problem": null}
     a bus:    the same without solo, sources and effects, but with "physical": whether it plays to a device
 
-IDs never change; names can. `sends` has every bus something can go to, by ID. `problem` says why something isn't working.
+Inputs are `input1`, `input2` and so on, buses that play to a device `physical1`, and others `virtual1`. A strip keeps its
+ID, whatever its name or place, until it's removed; then the next new one can get it. A bus also gets another one when it
+becomes physical or virtual. `sends` has every bus something can go to, by ID. `problem` says why something isn't working.
 
 When something else changes, whoever did it, the strips it's on come again, whole, at most about 30 times a second:
 
@@ -44,7 +46,7 @@ When something else changes, whoever did it, the strips it's on come again, whol
 
 ## Setting things
 
-    {"type": "set", "input": "music", "level": -20}
+    {"type": "set", "input": "input2", "level": -20}
 
 First say what, with `input` or `bus` and an ID. For something of that strip, add one of:
 
@@ -62,8 +64,8 @@ Then say one or more of:
 
 A send keeps its level while it's off, and setting the level doesn't turn it on.
 
-    {"type": "set", "input": "music", "send": "call", "on": "toggle"}
-    {"type": "set", "bus": "main", "by": -60, "fade": 3}
+    {"type": "set", "input": "input2", "send": "virtual1", "on": "toggle"}
+    {"type": "set", "bus": "physical1", "by": -60, "fade": 3}
 
 Any message can have an `id`, a text or number that comes back in `{"type": "done", "id": 7}`. If it doesn't work, nothing
 of it is done, and there's `{"type": "error", "id": 7, "message": "..."}`, also without an `id`.
@@ -74,7 +76,7 @@ of it is done, and there's `{"type": "error", "id": 7, "message": "..."}`, also 
 
 From then on, 10 times a second or as often as is set in Busmix (5 to 50), the peaks of the left and right channel since the last ones, after the fader:
 
-    {"type": "meters", "inputs": {"music": [-18.3, -17.9]}, "buses": {"main": [-20.0, -19.4]}}
+    {"type": "meters", "inputs": {"input2": [-18.3, -17.9]}, "buses": {"physical1": [-20.0, -19.4]}}
 
 ## Limits
 

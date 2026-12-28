@@ -1,7 +1,7 @@
 //! What controllers are told about the mixer.
 
 use busmix_io::engine::{Level, Routes};
-use busmix_io::{Condition, From, Layout, PluginPlace, Session, SlotStatus, SourcePlace};
+use busmix_io::{BusPlace, Condition, From, InputPlace, Layout, PluginPlace, Session, SlotStatus, SourcePlace};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering::Relaxed;
@@ -74,6 +74,14 @@ fn round(db: f32) -> f32 {
     (db * 10.0).round() / 10.0 + 0.0
 }
 
+/// Not the ID in the setup: that's for the system, and nothing to read or type.
+pub fn input_id(input: &InputPlace) -> String {
+    format!("input{}", input.number)
+}
+pub fn bus_id(bus: &BusPlace) -> String {
+    format!("{}{}", if bus.goes.is_physical() { "physical" } else { "virtual" }, bus.number)
+}
+
 /// A source has no ID in the setup, but it's only once in an input.
 pub fn source_id(from: &From) -> String {
     match from {
@@ -138,16 +146,26 @@ impl State {
                     compressor: on.compressor.on.load(Relaxed),
                 }),
                 plugins: plugins(&i.plugins),
-                ..Strip::new(&i.id, &i.name, &strip.level, sends(&layout, &strip.routes, |b| strip.routed(b), None))
+                ..Strip::new(
+                    input_id(i),
+                    &i.name,
+                    &strip.level,
+                    sends(&layout, &strip.routes, |b| strip.routed(b), None),
+                )
             }
         });
         let buses = layout.buses.iter().map(|b| {
             let bus = &controls.buses[b.index];
             Strip {
-                physical: Some(matches!(b.goes, busmix_io::Goes::Device(_))),
+                physical: Some(b.goes.is_physical()),
                 plugins: plugins(&b.plugins),
                 problem: problem(status.buses.get(b.index)),
-                ..Strip::new(&b.id, &b.name, &bus.level, sends(&layout, &bus.routes, |t| bus.routed(t), Some(b.index)))
+                ..Strip::new(
+                    bus_id(b),
+                    &b.name,
+                    &bus.level,
+                    sends(&layout, &bus.routes, |t| bus.routed(t), Some(b.index)),
+                )
             }
         });
         Self { rate: layout.sound.rate, buffer: layout.sound.buffer, inputs: inputs.collect(), buses: buses.collect() }
@@ -182,13 +200,13 @@ fn sends(
     own: Option<usize>,
 ) -> BTreeMap<String, Send> {
     let others = layout.buses.iter().filter(|b| Some(b.index) != own);
-    others.map(|b| (b.id.clone(), Send { on: routed(b.index), level: round(routes.db(b.index)) })).collect()
+    others.map(|b| (bus_id(b), Send { on: routed(b.index), level: round(routes.db(b.index)) })).collect()
 }
 
 impl Strip {
-    fn new(id: &str, name: &str, level: &Level, sends: BTreeMap<String, Send>) -> Self {
+    fn new(id: String, name: &str, level: &Level, sends: BTreeMap<String, Send>) -> Self {
         Self {
-            id: id.into(),
+            id,
             name: name.into(),
             level: round(level.db()),
             mute: level.mute.load(Relaxed),
@@ -215,8 +233,8 @@ impl Meters {
         let (layout, controls) = (session.layout(), session.controls());
         let peaks = |l: &Level| l.take_remote_peaks().map(|p| round((20.0 * p.log10()).max(Level::MIN_DB)));
         Self {
-            inputs: layout.inputs.iter().map(|i| (i.id.clone(), peaks(&controls.inputs[i.index].level))).collect(),
-            buses: layout.buses.iter().map(|b| (b.id.clone(), peaks(&controls.buses[b.index].level))).collect(),
+            inputs: layout.inputs.iter().map(|i| (input_id(i), peaks(&controls.inputs[i.index].level))).collect(),
+            buses: layout.buses.iter().map(|b| (bus_id(b), peaks(&controls.buses[b.index].level))).collect(),
         }
     }
 }

@@ -64,6 +64,7 @@ impl App {
 fn devices_follow_the_setup_while_in_use() {
     let microphone = |id: &str, name: &str| Bus {
         id: id.into(),
+        number: 0,
         name: name.into(),
         device: None,
         microphone: true,

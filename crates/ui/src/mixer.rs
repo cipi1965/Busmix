@@ -418,6 +418,7 @@ impl Mixer {
         let microphone = device.is_none();
         let bus = Bus {
             id: new_id(),
+            number: 0,
             name,
             device,
             microphone,

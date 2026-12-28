@@ -1,6 +1,6 @@
 //! What controllers can do. A command is checked as a whole first: either all of it happens, or none.
 
-use crate::state::{plugin_ids, source_id};
+use crate::state::{bus_id, input_id, plugin_ids, source_id};
 use busmix_io::engine::{Controls, Level, Routes};
 use busmix_io::{Layout, Result, Session};
 use serde::Deserialize;
@@ -124,6 +124,25 @@ impl Spot {
             Spot::Effect(..) | Spot::Plugin(..) => {}
         }
     }
+    /// The IDs in the setup of the strips it's of, which nothing else gets
+    fn strips(self, layout: &Layout) -> Vec<String> {
+        let input = |i| layout.input(i).map(|i| i.id.clone());
+        let bus = |b| layout.bus(b).map(|b| b.id.clone());
+        let side = |side| match side {
+            Side::Input(i) => input(i),
+            Side::Bus(b) => bus(b),
+        };
+        let of = match self {
+            Spot::Strip(strip) => [side(strip), None],
+            Spot::Send(from, to) => [side(from), bus(to)],
+            Spot::Source(s) => {
+                let input = layout.inputs.iter().find(|i| i.sources.iter().any(|o| o.index == s));
+                [input.map(|i| i.id.clone()), None]
+            }
+            Spot::Effect(..) | Spot::Plugin(..) => [None, None],
+        };
+        of.into_iter().flatten().collect()
+    }
     fn loudest(self) -> f32 {
         if matches!(self, Spot::Send(..)) { 0.0 } else { Level::MAX_DB }
     }
@@ -131,12 +150,12 @@ impl Spot {
 
 fn find(set: &Set, layout: &Layout) -> Result<Spot> {
     let bus = |id: &str| {
-        let bus = layout.buses.iter().find(|b| b.id == id);
+        let bus = layout.buses.iter().find(|b| bus_id(b) == id);
         bus.ok_or_else(|| format!("there is no bus with the ID {id}"))
     };
     let (side, sources, plugins) = match (&set.input, &set.bus) {
         (Some(id), None) => {
-            let input = layout.inputs.iter().find(|i| i.id == *id);
+            let input = layout.inputs.iter().find(|i| input_id(i) == *id);
             let input = input.ok_or_else(|| format!("there is no input with the ID {id}"))?;
             (Side::Input(input.index), &*input.sources, &*input.plugins)
         }
@@ -171,8 +190,9 @@ fn find(set: &Set, layout: &Layout) -> Result<Spot> {
 
 /// A level on its way
 struct Fade {
-    /// To see that it's still there, as places are used again
+    /// To see that it's still there, as places and the IDs of controllers are used again
     what: Set,
+    strips: Vec<String>,
     spot: Spot,
     from: f32,
     to: f32,
@@ -200,7 +220,7 @@ impl Fades {
         }
         let (layout, controls) = (session.layout(), session.controls());
         fades.retain_mut(|f| {
-            let here = find(&f.what, &layout) == Ok(f.spot);
+            let here = find(&f.what, &layout) == Ok(f.spot) && f.spot.strips(&layout) == f.strips;
             if !here || f.spot.db(controls).is_none_or(|now| (now - f.last).abs() > 0.02) {
                 return false;
             }
@@ -264,7 +284,16 @@ pub fn set(set: &Set, session: &Session, fades: &Fades) -> Result<()> {
         match set.fade {
             Some(seconds) if seconds > 0.0 => {
                 let time = Duration::from_secs_f32(seconds);
-                fades.push(Fade { what: set.clone(), spot, from: now, to, start: Instant::now(), time, last: now });
+                fades.push(Fade {
+                    what: set.clone(),
+                    strips: spot.strips(&layout),
+                    spot,
+                    from: now,
+                    to,
+                    start: Instant::now(),
+                    time,
+                    last: now,
+                });
             }
             _ => spot.set_db(controls, to),
         }

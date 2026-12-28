@@ -65,6 +65,7 @@ fn everything_can_change_while_it_runs() {
     // another input, through another bus
     let bus = Bus {
         id: new_id(),
+        number: 0,
         name: "New".into(),
         device: None,
         microphone: false,
@@ -167,6 +168,7 @@ fn there_is_room_for_many() {
     let session = Session::start(&Config::default(), None).unwrap();
     let bus = |n: usize| Bus {
         id: format!("b{n}"),
+        number: 0,
         name: format!("Bus {n}"),
         device: None,
         microphone: false,
