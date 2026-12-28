@@ -1,9 +1,9 @@
 //! Real virtual devices, seen from an application. These replace the ones there are, so no mixer may run, and the next
 //! one brings its own back. Nothing is audible.
 
-use busmix_io::{Bus, Config, Device, From, Goes, Input, Session, Sound, Source, files, platform};
-use std::sync::Arc;
+use busmix_io::{Bus, Config, Device, From, Goes, Input, Session, Sound, Source, Strip, files, platform};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const HZ: f32 = 997.0;
@@ -72,7 +72,7 @@ fn devices_follow_the_setup_while_in_use() {
     let config =
         Config { sound: Sound::default(), inputs: vec![input], buses: vec![microphone("test-mic", "Test Mic")] };
     let session = Session::start(&config, Some(files::only_one().unwrap())).unwrap();
-    let first = until("the microphone appears", 15, || named("Test Mic"));
+    let first = until("the microphone appears", 15, || named("Test Mic").filter(|d| d.inputs == 2));
     let mut app = App::new(&first.id);
     std::thread::sleep(Duration::from_secs(3));
     assert_eq!(app.state(), (0, None), "before anything changes");
@@ -111,7 +111,7 @@ fn devices_follow_the_sample_rate() {
          [[bus]]\nid = \"test-mic\"\nname = \"Test Mic\"\nmicrophone = true\n"
     );
     let session = Session::start(&Config::parse(&text).unwrap(), Some(files::only_one().unwrap())).unwrap();
-    let first = until("the microphone appears", 15, || named("Test Mic"));
+    let first = until("the microphone appears", 15, || named("Test Mic").filter(|d| d.inputs == 2));
     for rate in [48_000, 96_000, 44_100, 48_000] {
         session.set_sound(Sound { rate, buffer: 256 }).unwrap();
         let both = || named("Test Mic").filter(|d| d.rate == rate && named("Test Out").is_some_and(|d| d.rate == rate));
@@ -127,5 +127,85 @@ fn devices_follow_the_sample_rate() {
         assert_eq!(app.stream.shape.rate, rate);
         assert!(app.stream.activity.heard.load(Relaxed), "only silence");
         assert_eq!(app.state(), (0, None), "at {rate} Hz");
+    }
+}
+
+/// A tone of its own for each channel, so that none can be another's.
+fn hz(channel: usize) -> f64 {
+    431.0 + 170.0 * channel as f64
+}
+
+/// Plays them to all channels of a device, like an application would.
+fn play(device: &str) -> busmix_io::Stream {
+    let make = |shape: busmix_io::Shape| -> busmix_io::OutputFn {
+        let (mut n, pairs) = (0u64, shape.pairs());
+        let step = move |channel: usize| hz(channel) / shape.rate as f64;
+        Box::new(move |frames, _| {
+            for frame in frames.chunks_exact_mut(pairs) {
+                for (i, x) in frame.iter_mut().flatten().enumerate() {
+                    *x = ((n as f64 * step(i)).fract() * std::f64::consts::TAU).sin() as f32 * 0.25;
+                }
+                n += 1;
+            }
+        })
+    };
+    platform::open_output(device, Sound::default(), make).unwrap()
+}
+
+#[test]
+#[ignore = "replaces the virtual devices of this computer"]
+fn every_channel_of_wide_devices_arrives() {
+    let text = "[[input]]\nid = \"test-out\"\nname = \"Test Out\"\nchannels = 8\nto = [\"test-mic\"]\n\
+         source = [{ from = \"output\" }]\n\
+         [[bus]]\nid = \"test-mic\"\nname = \"Test Mic\"\nmicrophone = true\nchannels = 8\n";
+    let session = Session::start(&Config::parse(text).unwrap(), Some(files::only_one().unwrap())).unwrap();
+    let both = |n: usize| {
+        let (out, mic) = (named("Test Out")?, named("Test Mic")?);
+        ((out.outputs, mic.inputs) == (n as u32, n as u32)).then_some((out, mic))
+    };
+    let first = until("8 channels", 20, || both(8));
+    for n in [8, 6, 4, 2, 8] {
+        let layout = session.layout();
+        for strip in [Strip::Input(layout.inputs[0].index), Strip::Bus(layout.buses[0].index)] {
+            session.set_channels(strip, n).unwrap();
+        }
+        let (out, mic) = until(&format!("{n} channels"), 20, || both(n));
+        assert_eq!((&out.id, &mic.id), (&first.0.id, &first.1.id), "applications would lose them");
+        assert_eq!(session.status().cables, None);
+        // what the mixer had open may just have ended with the old channels
+        std::thread::sleep(Duration::from_secs(2));
+        let mut player = play(&out.id);
+        assert_eq!(player.shape.channels, n);
+        std::thread::sleep(Duration::from_secs(1));
+        let results = Arc::new(Mutex::new((0u64, vec![0u64; n], vec![0f32; n])));
+        let shared = results.clone();
+        let mut recorder = platform::open_input(&mic.id, Sound::default(), |shape| {
+            assert_eq!(shape.channels, n);
+            let ks: Vec<_> = (0..n).map(|c| 2.0 * (hz(c) / shape.rate as f64 * std::f64::consts::TAU).cos()).collect();
+            let mut last = vec![[0f64; 2]; n];
+            Box::new(move |frames, _| {
+                let (count, wrong, loudest) = &mut *shared.lock().unwrap();
+                for frame in frames.chunks_exact(shape.pairs()) {
+                    *count += 1;
+                    for (c, x) in frame.iter().flatten().enumerate() {
+                        let [a, b] = last[c];
+                        // after a second for it to settle
+                        if *count > shape.rate as u64 {
+                            wrong[c] += ((*x as f64 - ks[c] * a + b).abs() > 1e-3) as u64;
+                            loudest[c] = loudest[c].max(x.abs());
+                        }
+                        last[c] = [*x as f64, a];
+                    }
+                }
+            })
+        })
+        .unwrap();
+        std::thread::sleep(Duration::from_secs(4));
+        assert_eq!((recorder.failure(), player.failure()), (None, None));
+        let (count, wrong, loudest) = &*results.lock().unwrap();
+        println!("  {count} frames, wrong {wrong:?}, loudest {loudest:?}");
+        assert!(*count > 100_000, "{count}");
+        assert!(wrong.iter().all(|w| *w == 0), "{wrong:?}");
+        assert!(loudest.iter().all(|l| (l - 0.25).abs() < 0.01), "{loudest:?}");
     }
 }

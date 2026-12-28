@@ -106,6 +106,7 @@ busmix-ui -p busmix-plugin-host`) also needs shaders compiled once on Windows, b
     cargo test -p busmix-ui                                          the window, with a simulated mouse
     cargo test --release -p busmix-io --test virtual_devices -- --ignored      renaming devices in use. Replaces yours
     tools/test-asio.ps1 exact|odd|bad|restart                        ASIO both ways on Windows, without a device; see there
+    tools/test-wide.ps1 [-Channels 8] [-Seconds 600]                 strips with 8 channels on Windows, for 10 minutes
     tools/test-mac.sh 60, tools/test-windows.ps1 -Seconds 60         the whole path, sample by sample. Replaces yours
 
 ## Not done yet
