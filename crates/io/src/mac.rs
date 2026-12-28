@@ -461,8 +461,8 @@ pub fn open_app(app: &str, mute: bool, make: impl FnOnce(u32) -> InputFn) -> Res
         (kAudioAggregateDeviceIsPrivateKey, yes),
         (kAudioAggregateDeviceMainSubDeviceKey, &output_uid),
         (kAudioAggregateDeviceSubDeviceListKey, &sub_devices),
+        // without kAudioAggregateDeviceTapAutoStartKey, which gives no callbacks at all until the application plays
         (kAudioAggregateDeviceTapListKey, &taps),
-        (kAudioAggregateDeviceTapAutoStartKey, yes),
     ]);
     let status =
         unsafe { AudioHardwareCreateAggregateDevice(description.as_opaque(), NonNull::from(&mut tap.aggregate)) };

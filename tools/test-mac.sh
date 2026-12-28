@@ -8,6 +8,7 @@ exe=target/release/busmix
 dir=$(mktemp -d)
 trap 'kill $(jobs -p) 2>/dev/null; rm -rf "$dir"' EXIT
 cp $exe "$dir/busmix-player"
+cp $exe "$dir/busmix-idle"
 cat > "$dir/test.toml" <<'T'
 [[input]]
 source = { tone = 997.0 }
@@ -22,6 +23,10 @@ to = ["B3"]
 [[input]]
 source = { virtual = 2 }
 to = []
+# Uses audio but plays nothing: capturing it must not fail and start over
+[[input]]
+source = { app = "busmix-idle" }
+to = ["B3"]
 [[output]]
 bus = "A1"
 device = "default"
@@ -36,6 +41,7 @@ T
 before=$($exe devices | grep -B0 default)
 $exe play "Busmix In 1" --seconds $((seconds + 14)) > "$dir/p1" 2>&1 &
 "$dir/busmix-player" play "Busmix In 2" --seconds $((seconds + 14)) > "$dir/p2" 2>&1 &
+"$dir/busmix-idle" listen "Busmix B2" --seconds $((seconds + 14)) > /dev/null 2>&1 &
 sleep 1
 $exe run "$dir/test.toml" --plain --seconds $((seconds + 10)) > "$dir/mixer" 2>&1 &
 sleep 2
@@ -53,7 +59,8 @@ for b in B1 B2 B3; do
     i=$((i + 1))
 done
 wait
-tail -9 "$dir/mixer"
+tail -10 "$dir/mixer"
+if tail -10 "$dir/mixer" | grep -q "opened"; then echo "something was reopened"; failed=1; fi
 cat "$dir/p1" "$dir/p2"
 [ "$before" = "$($exe devices | grep default)" ] && echo "default devices unchanged"
 exit $failed
