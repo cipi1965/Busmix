@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 busmix-engine = { path = "../engine" }
+busmix-plugin-link = { path = "../plugin-link" }
 serde = { version = "1", features = ["derive"] }
 toml = "1"
 

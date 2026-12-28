@@ -73,6 +73,7 @@ pub fn parse(text: &str) -> Result<Option<Config>> {
         gain: 0.0,
         mute: false,
         to: vec![],
+        plugins: vec![],
     };
     for o in old.output {
         let device = o.device.ok_or(format!("{} has no device", o.bus))?;

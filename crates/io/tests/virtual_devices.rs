@@ -70,6 +70,7 @@ fn devices_follow_the_setup_while_in_use() {
         gain: 0.0,
         mute: false,
         to: vec![],
+        plugins: vec![],
     };
     let input = Input {
         to: vec!["test-mic".into()],

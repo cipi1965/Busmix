@@ -71,6 +71,7 @@ fn everything_can_change_while_it_runs() {
         gain: 0.0,
         mute: false,
         to: vec!["b1".into()],
+        plugins: vec![],
     };
     let new = session.add_bus(&bus).unwrap();
     assert!(!session.controls().send_bus(0, new, true), "b1 goes to b0");
@@ -151,6 +152,7 @@ fn there_is_room_for_many() {
         microphone: false,
         gain: 0.0,
         mute: false,
+        plugins: vec![],
         to: (n > 0).then(|| format!("b{}", n - 1)).into_iter().collect(),
     };
     for round in 0..3 {

@@ -8,6 +8,7 @@
 mod controls;
 mod effects;
 mod engine;
+mod insert;
 mod link;
 mod master;
 mod resample;
@@ -15,6 +16,7 @@ mod resample;
 pub use controls::{Bus, Controls, Level, Strip};
 pub use effects::{Compressor, Effects, Equalizer, Gate, Param};
 pub use engine::{Disconnected, Engine, MAX_BLOCK, Patch, PatchError, engine};
+pub use insert::{Insert, Seam};
 pub use link::{LinkStats, Receiver, Sender, State, link, link_with};
 pub use master::Master;
 pub use resample::Quality;

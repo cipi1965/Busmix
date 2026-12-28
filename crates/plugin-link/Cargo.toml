@@ -1,0 +1,22 @@
+[package]
+name = "busmix-plugin-link"
+description = "What the mixer and the program that runs its plugins share: audio in shared memory, and messages"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+busmix-engine = { path = "../engine" }
+serde = { version = "1", features = ["derive"] }
+toml = "1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+] }

@@ -1,5 +1,6 @@
 use crate::{Compressor, Equalizer, Gate, Result, old};
 use busmix_engine::{BUSES, INPUTS, SOURCES};
+use busmix_plugin_link::Kind;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
@@ -40,6 +41,46 @@ impl Source {
     }
 }
 
+/// The most a strip can have
+pub(crate) const PLUGINS: usize = 32;
+
+fn yes() -> bool {
+    true
+}
+
+/// A plugin that a strip's sound goes through.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Plugin {
+    pub kind: Kind,
+    /// Its maker's ID for it, the same on every computer
+    pub id: String,
+    /// To show it where it isn't installed
+    pub name: String,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub maker: String,
+    #[serde(default = "yes")]
+    pub on: bool,
+    /// Its settings, which only it understands
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub state: String,
+}
+
+impl Plugin {
+    /// One with its usual settings
+    pub fn new(plugin: &busmix_plugin_link::Plugin) -> Self {
+        let (id, name, maker) = (plugin.id.clone(), plugin.name.clone(), plugin.maker.clone());
+        Self { kind: plugin.kind, id, name, maker, on: true, state: String::new() }
+    }
+    pub(crate) fn check(&self) -> Result<()> {
+        let text = |t: &str| t.len() <= 256 && !t.chars().any(char::is_control);
+        if self.id.is_empty() || ![&self.id, &self.name, &self.maker].into_iter().all(|t| text(t)) {
+            return Err(format!("{:?} can't be a plugin's ID or name", self.id));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Input {
@@ -62,6 +103,8 @@ pub struct Input {
     pub equalizer: Equalizer,
     #[serde(default, skip_serializing_if = "is_default")]
     pub compressor: Compressor,
+    #[serde(default, rename = "plugin", skip_serializing_if = "Vec::is_empty")]
+    pub plugins: Vec<Plugin>,
     /// All mixed together
     #[serde(default, rename = "source", skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<Source>,
@@ -80,6 +123,7 @@ impl Input {
             gate: Gate::default(),
             equalizer: Equalizer::default(),
             compressor: Compressor::default(),
+            plugins: vec![],
             sources: vec![],
         }
     }
@@ -105,6 +149,9 @@ pub struct Bus {
     /// The IDs of the buses it goes to
     #[serde(default, skip_serializing_if = "is_default")]
     pub to: Vec<String>,
+    /// What its sound goes through, before the fader
+    #[serde(default, rename = "plugin", skip_serializing_if = "Vec::is_empty")]
+    pub plugins: Vec<Plugin>,
 }
 
 /// How the mixer runs.
@@ -196,6 +243,12 @@ impl Config {
             if !ids.insert(id) {
                 return Err(format!("the ID {id} is there twice"));
             }
+        }
+        for plugins in self.inputs.iter().map(|i| &i.plugins).chain(self.buses.iter().map(|b| &b.plugins)) {
+            if plugins.len() > PLUGINS {
+                return Err(format!("{} plugins: there can be {PLUGINS} on a strip", plugins.len()));
+            }
+            plugins.iter().try_for_each(Plugin::check)?;
         }
         let places: HashMap<&str, usize> = self.buses.iter().enumerate().map(|(i, b)| (b.id.as_str(), i)).collect();
         let place = |id: &String| places.get(id.as_str()).copied().ok_or(format!("there is no bus with the ID {id}"));

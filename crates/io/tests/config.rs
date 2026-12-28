@@ -52,7 +52,16 @@ fn effects_are_saved_if_they_were_changed() {
 fn ids_are_new_each_time() {
     let ids: std::collections::HashSet<_> = (0..1000).map(|_| new_id()).collect();
     assert_eq!(ids.len(), 1000);
-    let bus = |id| Bus { id, name: "x".into(), device: None, microphone: true, gain: 0.0, mute: false, to: vec![] };
+    let bus = |id| Bus {
+        id,
+        name: "x".into(),
+        device: None,
+        microphone: true,
+        gain: 0.0,
+        mute: false,
+        to: vec![],
+        plugins: vec![],
+    };
     let config = Config { buses: ids.into_iter().take(64).map(bus).collect(), ..Default::default() };
     assert_eq!(config.check(), Ok(()));
 }

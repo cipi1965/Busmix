@@ -1,4 +1,5 @@
 use crate::effects::Chain;
+use crate::insert::{Insert, Inserted};
 use crate::{BUSES, Controls, Frame, INPUTS, Receiver, SOURCES, Sender};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
@@ -13,6 +14,8 @@ enum Change {
     /// With the input it's part of
     Source(usize, Option<(usize, Receiver)>),
     Bus(usize, Option<Sender>),
+    /// Inputs, then buses
+    Insert(usize, Option<Box<dyn Insert>>),
 }
 
 /// A device's end of a link that the engine no longer uses. Drop it anywhere but on an audio thread.
@@ -41,6 +44,14 @@ impl Patch {
     pub fn bus(&mut self, index: usize, sink: Option<Sender>) -> Result<(), PatchError> {
         self.send(index < BUSES, Change::Bus(index, sink))
     }
+    /// Sets what an input's sound goes through, after its effects.
+    pub fn input_insert(&mut self, index: usize, insert: Option<Box<dyn Insert>>) -> Result<(), PatchError> {
+        self.send(index < INPUTS, Change::Insert(index, insert))
+    }
+    /// Sets what a bus's sound goes through, before its fader.
+    pub fn bus_insert(&mut self, index: usize, insert: Option<Box<dyn Insert>>) -> Result<(), PatchError> {
+        self.send(index < BUSES, Change::Insert(INPUTS + index, insert))
+    }
     fn send(&mut self, valid: bool, change: Change) -> Result<(), PatchError> {
         while self.returned.pop().is_ok() {}
         if !valid {
@@ -64,6 +75,9 @@ pub struct Engine {
     source_gains: [f32; SOURCES],
     effects: Box<[Chain]>,
     sinks: Box<[Option<Sender>]>,
+    /// Inputs, then buses
+    inserts: Box<[Inserted]>,
+    rate: u32,
     /// How much of each input is in each bus now, on its way to what the controls say
     sends: Box<[[f32; BUSES]]>,
     bus_sends: Box<[[f32; BUSES]]>,
@@ -78,7 +92,7 @@ pub struct Engine {
 }
 
 pub fn engine(rate: u32, controls: Arc<Controls>) -> (Engine, Patch) {
-    const CHANGES: usize = 2 * (SOURCES + BUSES);
+    const CHANGES: usize = 2 * (SOURCES + INPUTS + 2 * BUSES);
     let (change, changes) = rtrb::RingBuffer::new(CHANGES);
     // room for everything that can be on its way back
     let (returned, collect) = rtrb::RingBuffer::new(2 * CHANGES);
@@ -92,6 +106,8 @@ pub fn engine(rate: u32, controls: Arc<Controls>) -> (Engine, Patch) {
         source_gains: [0.0; SOURCES],
         effects: (0..INPUTS).map(|_| Chain::new(rate)).collect(),
         sinks: (0..BUSES).map(|_| None).collect(),
+        inserts: (0..INPUTS + BUSES).map(|_| Inserted::default()).collect(),
+        rate,
         sends: vec![[0.0; BUSES]; INPUTS].into(),
         bus_sends: vec![[0.0; BUSES]; BUSES].into(),
         sounding: [0; BUSES],
@@ -152,6 +168,7 @@ impl Engine {
                     Change::Source(i, old)
                 }
                 Change::Bus(i, new) => Change::Bus(i, std::mem::replace(&mut self.sinks[i], new)),
+                Change::Insert(i, new) => Change::Insert(i, self.inserts[i].replace(new)),
             };
             let _ = self.returned.push(old);
         }
@@ -168,6 +185,7 @@ impl Engine {
                 // jump: there is nothing to hear change
                 self.sends[i] = [0.0; BUSES];
                 self.effects[i].reset();
+                self.inserts[i].reset();
                 continue;
             }
             let input = &mut self.input[..frames];
@@ -190,6 +208,7 @@ impl Engine {
             }
             strip.effects.add_peak(peaks(input));
             self.effects[i].run(&strip.effects, input);
+            self.inserts[i].run(self.rate, input);
             let gain = if solo && !strip.solo.load(Relaxed) { 0.0 } else { strip.level.target() };
             strip.level.add_peaks(peaks(input).map(|p| p * gain));
             for bus in bits(open) {
@@ -217,6 +236,7 @@ impl Engine {
             self.bus_gains[b] = 1.0;
             self.bus_sends[b] = [0.0; BUSES];
             self.sounding[b] = 0;
+            self.inserts[INPUTS + b].reset();
             self.bus_sends.iter_mut().chain(self.sends.iter_mut()).for_each(|s| s[b] = 0.0);
         }
         self.was_open = open;
@@ -228,6 +248,7 @@ impl Engine {
         // taking an empty one's place costs no memory
         let mut whole = std::mem::take(&mut self.mix[b]);
         let mix = &mut whole[..frames];
+        self.inserts[INPUTS + b].run(self.rate, mix);
         let target = bus.level.target();
         let gain = &mut self.bus_gains[b];
         for block in mix.chunks_mut(RAMP) {

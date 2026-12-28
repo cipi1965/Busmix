@@ -1,10 +1,12 @@
 //! Connects the engine to audio devices, applications and virtual devices, and keeps it connected.
 
+mod catalog;
 mod clock;
 mod config;
 mod effects;
 pub mod files;
 mod old;
+mod plugins;
 mod session;
 mod stream;
 
@@ -16,8 +18,11 @@ pub mod platform;
 pub mod platform;
 
 pub use busmix_engine as engine;
-pub use config::{Bus, Config, From, Input, Sound, Source, new_id};
+pub use busmix_plugin_link::{Kind, Plugin as FoundPlugin};
+pub use catalog::{Found, Unusable};
+pub use config::{Bus, Config, From, Input, Plugin, Sound, Source, new_id};
 pub use effects::{Compressor, Equalizer, Gate};
+pub use plugins::{Condition, PluginPlace, PluginStatus, Strip};
 pub use session::{BusPlace, Goes, InputPlace, Layout, Session, SlotStatus, SourcePlace, Status};
 pub use stream::{Activity, InputFn, OutputFn, Stream};
 

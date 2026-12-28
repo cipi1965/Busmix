@@ -1,11 +1,15 @@
 //! Runs a mixer: opens what the configuration names, and reopens whatever fails or comes back.
 
-use crate::config::{Bus, Config, From, Input, Sound, Source, check_name, new_id};
+use crate::catalog::{Catalog, Found};
+use crate::config::{self, Bus, Config, From, Input, Sound, Source, check_name, new_id};
 use crate::files::{self, Only};
+use crate::plugins::{Event, Manager, PluginPlace, PluginStatus, Strip};
 use crate::stream::{InputFn, Stream};
 use crate::{Cable, Compressor, Device, Equalizer, Gate, Result, clock, platform};
 use busmix_engine::{BUSES, Controls, Engine, INPUTS, LinkStats, Master, Patch, SOURCES, engine, link};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -20,6 +24,8 @@ pub struct InputPlace {
     pub id: String,
     pub name: String,
     pub sources: Vec<SourcePlace>,
+    /// In the order the sound goes through them
+    pub plugins: Vec<PluginPlace>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -44,6 +50,7 @@ pub struct BusPlace {
     pub id: String,
     pub name: String,
     pub goes: Goes,
+    pub plugins: Vec<PluginPlace>,
 }
 
 /// What there is, in the order it's shown. Levels and routes are in [`Controls`].
@@ -62,6 +69,22 @@ impl Layout {
     }
     pub fn bus(&self, index: usize) -> Option<&BusPlace> {
         self.buses.iter().find(|b| b.index == index)
+    }
+
+    pub fn plugins(&self, strip: Strip) -> &[PluginPlace] {
+        match strip {
+            Strip::Input(index) => self.input(index).map_or(&[], |i| &i.plugins),
+            Strip::Bus(index) => self.bus(index).map_or(&[], |b| &b.plugins),
+        }
+    }
+    fn plugins_mut(&mut self, strip: Strip) -> Option<&mut Vec<PluginPlace>> {
+        match strip {
+            Strip::Input(index) => self.inputs.iter_mut().find(|i| i.index == index).map(|i| &mut i.plugins),
+            Strip::Bus(index) => self.buses.iter_mut().find(|b| b.index == index).map(|b| &mut b.plugins),
+        }
+    }
+    fn all_plugins(&mut self) -> impl Iterator<Item = &mut Vec<PluginPlace>> {
+        self.inputs.iter_mut().map(|i| &mut i.plugins).chain(self.buses.iter_mut().map(|b| &mut b.plugins))
     }
 
     /// A name nothing else has: this one, or with a number after it.
@@ -157,12 +180,18 @@ pub struct Status {
     pub cables: Option<String>,
 }
 
-struct Shared {
-    layout: Mutex<Layout>,
+pub(crate) struct Shared {
+    pub layout: Mutex<Layout>,
     changed: Condvar,
     status: Mutex<Status>,
     stop: AtomicBool,
     engine: Mutex<Engine>,
+    pub patch: Mutex<Patch>,
+    /// Goes up when there's another engine, which has none of what the last one was given
+    pub engines: AtomicU64,
+    /// By key, as text
+    pub plugin_states: Mutex<HashMap<u64, String>>,
+    pub plugin_status: Mutex<PluginStatus>,
     /// Which stream runs the engine: 0 is the timer
     clock: AtomicU64,
     controls: Arc<Controls>,
@@ -170,10 +199,13 @@ struct Shared {
 
 pub struct Session {
     shared: Arc<Shared>,
+    events: Sender<Event>,
+    catalog: Catalog,
+    next_key: AtomicU64,
     threads: Vec<JoinHandle<()>>,
 }
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -198,10 +230,18 @@ impl Session {
             }),
             stop: AtomicBool::new(false),
             engine: Mutex::new(engine),
+            patch: Mutex::new(patch),
+            engines: AtomicU64::new(0),
+            plugin_states: Mutex::default(),
+            plugin_status: Mutex::default(),
             clock: AtomicU64::new(0),
             controls,
         });
-        let mut session = Self { shared: shared.clone(), threads: vec![] };
+        let (events, heard) = channel();
+        let catalog = Catalog::load();
+        let manager = Manager::new(shared.clone(), catalog.clone(), heard, events.clone());
+        let threads = vec![];
+        let mut session = Self { shared: shared.clone(), events, catalog, next_key: AtomicU64::new(1), threads };
         // first all buses, so that everything can be sent to them
         let buses = config.buses.iter().map(|b| session.add_bus(&Bus { to: vec![], ..b.clone() }));
         let buses = buses.collect::<Result<Vec<_>>>()?;
@@ -211,8 +251,11 @@ impl Session {
         config.inputs.iter().try_for_each(|i| session.add_input(i).map(drop))?;
         let (run, sound) = (shared, config.sound);
         let supervisor = std::thread::Builder::new().name("supervisor".into());
-        let supervisor = supervisor.spawn(move || Supervisor::new(run, patch, sound, only).run());
+        let supervisor = supervisor.spawn(move || Supervisor::new(run, sound, only).run());
         session.threads.push(supervisor.map_err(|e| e.to_string())?);
+        let plugins = std::thread::Builder::new().name("plugins".into()).spawn(move || manager.run());
+        session.threads.push(plugins.map_err(|e| e.to_string())?);
+        session.tell(Event::Changed);
         Ok(session)
     }
 
@@ -232,7 +275,13 @@ impl Session {
         let result = change(&mut layout);
         layout.version += 1;
         self.shared.changed.notify_all();
+        drop(layout);
+        self.tell(Event::Changed);
         result
+    }
+    fn tell(&self, event: Event) {
+        // it's gone only when the session is
+        let _ = self.events.send(event);
     }
 
     /// Changes the sample rate or the buffer. The sound stops for a moment.
@@ -258,7 +307,8 @@ impl Session {
         input.equalizer.apply(&strip.effects.equalizer);
         input.compressor.apply(&strip.effects.compressor);
         layout.buses.iter().filter(|b| input.to.contains(&b.id)).for_each(|b| strip.route(b.index, true));
-        let place = InputPlace { index, id: input.id.clone(), name: input.name.clone(), sources: vec![] };
+        let plugins = self.places(&input.plugins);
+        let place = InputPlace { index, id: input.id.clone(), name: input.name.clone(), sources: vec![], plugins };
         self.edit(|l| l.inputs.push(place));
         let added = input.sources.iter().try_for_each(|s| self.add_source(index, s).map(drop));
         added.inspect_err(|_| self.remove_input(index))?;
@@ -317,7 +367,8 @@ impl Session {
             Some(device) => Goes::Device(device.clone()),
             None => Goes::Virtual { microphone: bus.microphone },
         };
-        self.edit(|l| l.buses.push(BusPlace { index, id: bus.id.clone(), name: bus.name.clone(), goes }));
+        let (id, name, plugins) = (bus.id.clone(), bus.name.clone(), self.places(&bus.plugins));
+        self.edit(|l| l.buses.push(BusPlace { index, id, name, goes, plugins }));
         self.send(index, &bus.to);
         Ok(index)
     }
@@ -341,6 +392,75 @@ impl Session {
     pub fn remove_bus(&self, index: usize) {
         self.edit(|l| l.buses.retain(|b| b.index != index));
         self.controls().close_bus(index);
+    }
+
+    fn places(&self, plugins: &[config::Plugin]) -> Vec<PluginPlace> {
+        let mut states = lock(&self.shared.plugin_states);
+        let place = |p: &config::Plugin| {
+            let key = self.next_key.fetch_add(1, Relaxed);
+            if !p.state.is_empty() {
+                states.insert(key, p.state.clone());
+            }
+            PluginPlace::new(key, p)
+        };
+        plugins.iter().map(place).collect()
+    }
+    /// Adds a plugin at the end of a strip's. Returns its key.
+    pub fn add_plugin(&self, strip: Strip, plugin: &config::Plugin) -> Result<u64> {
+        plugin.check()?;
+        let place = self.places(std::slice::from_ref(plugin)).remove(0);
+        let key = place.key;
+        self.edit(|l| {
+            let plugins = l.plugins_mut(strip).ok_or("the strip is gone")?;
+            if plugins.len() >= config::PLUGINS {
+                return Err(format!("there can be {} plugins on a strip", config::PLUGINS));
+            }
+            plugins.push(place);
+            Ok(key)
+        })
+    }
+    pub fn remove_plugin(&self, key: u64) {
+        self.edit(|l| l.all_plugins().for_each(|all| all.retain(|p| p.key != key)));
+    }
+    pub fn set_plugin_on(&self, key: u64, on: bool) {
+        self.edit(|l| l.all_plugins().flatten().filter(|p| p.key == key).for_each(|p| p.on = on));
+    }
+    /// Moves a plugin to another place among those of its strip.
+    pub fn move_plugin(&self, key: u64, to: usize) {
+        self.edit(|l| {
+            for all in l.all_plugins() {
+                if let Some(at) = all.iter().position(|p| p.key == key) {
+                    let plugin = all.remove(at);
+                    all.insert(to.min(all.len()), plugin);
+                }
+            }
+        });
+    }
+    /// Shows a plugin's own window.
+    pub fn open_plugin(&self, key: u64) {
+        self.tell(Event::Open(key));
+    }
+    /// Starts one again that stopped working too often, or didn't start.
+    pub fn retry_plugin(&self, key: u64) {
+        self.tell(Event::Retry(key));
+    }
+    pub fn plugin_status(&self) -> PluginStatus {
+        lock(&self.shared.plugin_status).clone()
+    }
+    /// The plugins on this computer, as far as known. [`Session::look_for_plugins`] finds out more.
+    pub fn found_plugins(&self) -> Found {
+        self.catalog.found()
+    }
+    /// With `again`, those that didn't work are tried again too.
+    pub fn look_for_plugins(&self, again: bool) {
+        self.tell(Event::Look(again));
+    }
+    /// Asks plugins for settings that have just changed, so that [`Session::config`] has them.
+    pub fn update_plugins(&self) {
+        let (done, saved) = channel();
+        self.tell(Event::Save(done));
+        // it's dropped when they're all here
+        let _ = saved.recv_timeout(Duration::from_secs(1));
     }
 
     /// Adds a copy of a bus with its level and sends, and everything that's sent to it.
@@ -379,6 +499,15 @@ impl Session {
         let to = |routed: &dyn Fn(usize) -> bool| {
             layout.buses.iter().filter(|b| routed(b.index)).map(|b| b.id.clone()).collect()
         };
+        let states = lock(&self.shared.plugin_states);
+        let plugin = |p: &PluginPlace| config::Plugin {
+            kind: p.kind,
+            id: p.id.clone(),
+            name: p.name.clone(),
+            maker: p.maker.clone(),
+            on: p.on,
+            state: states.get(&p.key).cloned().unwrap_or_default(),
+        };
         let source = |s: &SourcePlace| {
             let level = &controls.sources[s.index];
             let (gain, mute) = (round(level.db()), level.mute.load(Relaxed));
@@ -396,6 +525,7 @@ impl Session {
                 gate: Gate::of(&strip.effects.gate),
                 equalizer: Equalizer::of(&strip.effects.equalizer),
                 compressor: Compressor::of(&strip.effects.compressor),
+                plugins: i.plugins.iter().map(plugin).collect(),
                 sources: i.sources.iter().map(source).collect(),
             }
         };
@@ -413,6 +543,7 @@ impl Session {
                 gain: round(bus.level.db()),
                 mute: bus.level.mute.load(Relaxed),
                 to: to(&|t| bus.routed(t)),
+                plugins: b.plugins.iter().map(plugin).collect(),
             }
         };
         Config {
@@ -426,6 +557,7 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         self.shared.stop.store(true, SeqCst);
+        self.tell(Event::Stop);
         self.shared.changed.notify_all();
         for t in self.threads.drain(..) {
             let _ = t.join();
@@ -488,7 +620,6 @@ impl Slot {
 
 struct Supervisor {
     shared: Arc<Shared>,
-    patch: Patch,
     timer: Option<Timer>,
     /// What everything open was opened with
     sound: Sound,
@@ -576,11 +707,10 @@ fn label(want: &Want, devices: &[Device]) -> String {
 }
 
 impl Supervisor {
-    fn new(shared: Arc<Shared>, patch: Patch, sound: Sound, only: Option<Only>) -> Self {
+    fn new(shared: Arc<Shared>, sound: Sound, only: Option<Only>) -> Self {
         Self {
             timer: Some(Timer::start(shared.clone(), sound.rate)),
             shared,
-            patch,
             sound,
             slots: (0..SOURCES + BUSES).map(|_| Slot::default()).collect(),
             master: None,
@@ -623,7 +753,11 @@ impl Supervisor {
             // no audio thread is left that uses the engine
             self.timer = None;
             let (engine, patch) = engine(sound.rate, self.shared.controls.clone());
-            (*lock(&self.shared.engine), self.patch) = (engine, patch);
+            {
+                let mut last = lock(&self.shared.patch);
+                (*lock(&self.shared.engine), *last) = (engine, patch);
+                self.shared.engines.fetch_add(1, Release);
+            }
             self.timer = Some(Timer::start(self.shared.clone(), sound.rate));
         }
         self.sound = sound;
@@ -702,7 +836,7 @@ impl Supervisor {
                 }
             }
         }
-        while self.patch.collect().is_some() {}
+        while lock(&self.shared.patch).collect().is_some() {}
         self.report();
     }
 
@@ -717,7 +851,8 @@ impl Supervisor {
             self.shared.clock.store(0, Release);
         } else if was_open {
             // if the engine doesn't take it, the link just stays silent until it's replaced
-            let _ = if i < SOURCES { self.patch.source(i, None) } else { self.patch.bus(i - SOURCES, None) };
+            let mut patch = lock(&self.shared.patch);
+            let _ = if i < SOURCES { patch.source(i, None) } else { patch.bus(i - SOURCES, None) };
         }
     }
 
@@ -748,7 +883,7 @@ impl Supervisor {
                 };
                 let receiver = receiver.ok_or("the device didn't start")?;
                 self.slots[i].link = Some(receiver.stats());
-                self.patch.source(i, Some((*input, receiver))).map_err(busy)?;
+                lock(&self.shared.patch).source(i, Some((*input, receiver))).map_err(busy)?;
                 let slot = &mut self.slots[i];
                 (slot.name, slot.device, slot.stream) = (name, device, Some(stream));
             }
@@ -803,7 +938,7 @@ impl Supervisor {
         }))?;
         let sender = sender.ok_or("the device didn't start")?;
         self.slots[i].link = Some(sender.stats());
-        let patched = self.patch.bus(i - SOURCES, Some(sender));
+        let patched = lock(&self.shared.patch).bus(i - SOURCES, Some(sender));
         patched.map_err(|e| format!("the mixer isn't running: {e:?}"))?;
         Ok(stream)
     }

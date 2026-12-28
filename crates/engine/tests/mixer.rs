@@ -348,3 +348,32 @@ fn a_receiver_that_paused_hears_nothing_old() {
     assert_eq!((rx.stats().underruns(), rx.stats().resyncs()), (0, 0));
     assert!(out[0][0] > 0.39);
 }
+
+/// Turns the sound upside down, or stops giving anything.
+struct Upside(bool);
+impl Insert for Upside {
+    fn run(&mut self, audio: &mut [Frame]) -> bool {
+        audio.iter_mut().for_each(|f| *f = f.map(|s| -s));
+        std::mem::take(&mut self.0)
+    }
+    fn reset(&mut self) {}
+}
+
+#[test]
+fn inserts_come_before_the_fader_and_change_without_a_click() {
+    let mut r = Rig::new(&[0.2]);
+    r.controls.inputs[0].route(0, true);
+    near(r.settled(0), 0.2);
+    r.patch.input_insert(0, Some(Box::new(Upside(false)))).unwrap();
+    let changing = r.run(10, Some(0));
+    let step = changing.windows(2).map(|w| (w[1][0] - w[0][0]).abs()).fold(0.0, f32::max);
+    assert!(step < 0.01, "a click of {step}");
+    near(r.settled(0), -0.2);
+    r.patch.bus_insert(0, Some(Box::new(Upside(false)))).unwrap();
+    r.controls.buses[0].level.set_db(-20.0);
+    near(r.settled(0), 0.02);
+    // its fader has nothing to do with what the insert gets
+    r.patch.input_insert(0, None).unwrap();
+    near(r.settled(0), -0.02);
+    assert!(r.patch.collect().is_some());
+}
