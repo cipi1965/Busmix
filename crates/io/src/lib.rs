@@ -2,6 +2,7 @@
 
 mod clock;
 mod config;
+pub mod files;
 mod session;
 mod stream;
 
@@ -38,6 +39,8 @@ pub struct Device {
     pub default_output: bool,
     /// One of the mixer's virtual devices
     pub own: bool,
+    /// Part of the computer. Windows doesn't say, so it's never set there.
+    pub built_in: bool,
 }
 
 /// An application that can be recorded.
@@ -47,6 +50,8 @@ pub struct App {
     pub id: String,
     pub name: String,
     pub playing: bool,
+    /// Something a person would call an application, not a part of the system
+    pub regular: bool,
 }
 
 /// A virtual device, as applications see it. Numbered from 0.

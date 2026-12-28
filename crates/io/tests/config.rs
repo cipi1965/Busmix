@@ -21,3 +21,15 @@ fn mistakes_are_explained() {
     let config = Config::parse("[[input]]\nsource = { device = \"default\" }\ngain = -6.0").unwrap();
     assert_eq!(config.inputs[0].source, Source::Device("default".into()));
 }
+
+#[test]
+fn strips_keep_their_places() {
+    let input = "[[input]]\nsource = { tone = 440.0 }\n";
+    let places = |text: &str| Config::parse(text).map(|c| c.strips().map(|(i, _)| i).collect::<Vec<_>>());
+    assert_eq!(places(&format!("{input}{input}strip = 5\n{input}")), Ok(vec![0, 4, 5]));
+    for wrong in
+        ["strip = 0\n".to_owned(), "strip = 9\n".into(), format!("strip = 8\n{input}"), format!("{input}strip = 1\n")]
+    {
+        assert!(places(&format!("{input}{wrong}")).is_err(), "{wrong}");
+    }
+}

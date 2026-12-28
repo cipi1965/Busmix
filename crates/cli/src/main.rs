@@ -99,7 +99,7 @@ fn command() -> Result<()> {
         "apps" => {
             args.done()?;
             for a in platform::apps()? {
-                println!("{}{}", a.id, if a.playing { "    (playing)" } else { "" });
+                println!("{}  {}{}", a.id, a.name, if a.playing { "    (playing)" } else { "" });
             }
         }
         "run" => {
@@ -107,6 +107,7 @@ fn command() -> Result<()> {
             let file = args.next("configuration file")?;
             args.done()?;
             let text = std::fs::read_to_string(&file).map_err(|e| format!("{file}: {e}"))?;
+            let _only = busmix_io::files::only_one()?;
             run(&Config::parse(&text).map_err(|e| format!("{file}: {e}"))?, seconds, plain)?;
         }
         "play" => {

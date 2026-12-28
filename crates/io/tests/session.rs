@@ -33,6 +33,19 @@ fn the_mixer_runs_without_any_output() {
 }
 
 #[test]
+fn a_saved_setup_comes_back_the_same() {
+    let text = "[[input]]\nstrip = 3\nsource = { tone = 440.0 }\nto = [\"B2\"]\ngain = -8.7\n\
+                [[input]]\nstrip = 7\nsource = { app = \"no.such.app\" }\nmute = true";
+    let config = Config::parse(text).unwrap();
+    let session = Session::start(&config).unwrap();
+    assert_eq!(session.config(), config);
+    let again = Config::parse(&toml::to_string(&session.config()).unwrap()).unwrap();
+    assert_eq!(again, config);
+    until(&session, "names are known", |s| !s.status().inputs[2].name.is_empty());
+    assert!(session.status().inputs[0].unused && session.status().inputs[6].name == "no.such.app");
+}
+
+#[test]
 fn a_missing_device_is_reported_and_harms_nothing() {
     let text = "[[input]]\nsource = { tone = 440.0 }\nto = [\"A1\"]\n[[input]]\nsource = { device = \"nothing\" }\n\
                 [[input]]\nsource = { app = \"no.such.app\" }\n[[output]]\nbus = \"A1\"\ndevice = \"nothing\"";

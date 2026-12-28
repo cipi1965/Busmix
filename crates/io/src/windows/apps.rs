@@ -66,6 +66,11 @@ fn sessions() -> Result<Vec<(u32, bool)>> {
     Ok(found)
 }
 
+/// A program's name without `.exe`.
+pub fn app_name(app: &str) -> String {
+    app.rsplit_once('.').map_or(app, |(name, _)| name).to_owned()
+}
+
 pub fn apps() -> Result<Vec<App>> {
     let all = processes();
     let mut apps: Vec<App> = vec![];
@@ -74,8 +79,7 @@ pub fn apps() -> Result<Vec<App>> {
         match apps.iter_mut().find(|a| a.id.eq_ignore_ascii_case(name)) {
             Some(app) => app.playing |= playing,
             None => {
-                let short = name.rsplit_once('.').map_or(name.as_str(), |(n, _)| n);
-                apps.push(App { id: name.clone(), name: short.to_owned(), playing });
+                apps.push(App { id: name.clone(), name: app_name(name), playing, regular: true });
             }
         }
     }

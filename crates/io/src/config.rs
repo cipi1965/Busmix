@@ -19,6 +19,9 @@ pub enum Source {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Input {
+    /// Its place in the mixer, 1 to 8, if that isn't the one after the previous input's
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strip: Option<usize>,
     pub source: Source,
     /// For an application: keep playing it directly too
     #[serde(default)]
@@ -83,6 +86,16 @@ pub fn bus_index(name: &str) -> Result<usize> {
 }
 
 impl Config {
+    /// The inputs with their places, counted from 0. These can be too high or taken twice until `check`.
+    pub fn strips(&self) -> impl Iterator<Item = (usize, &Input)> {
+        let mut next = 0;
+        self.inputs.iter().map(move |input| {
+            let place = input.strip.map_or(next, |s| s.wrapping_sub(1));
+            next = place.wrapping_add(1);
+            (place, input)
+        })
+    }
+
     pub fn parse(text: &str) -> Result<Self> {
         let config: Self = toml::from_str(text).map_err(|e| e.to_string())?;
         config.check()?;
@@ -92,6 +105,13 @@ impl Config {
     pub fn check(&self) -> Result<()> {
         if self.inputs.len() > INPUTS {
             return Err(format!("{} inputs: there can be {INPUTS}", self.inputs.len()));
+        }
+        let mut strips = [false; INPUTS];
+        for (i, _) in self.strips() {
+            let strip = strips.get_mut(i).ok_or(format!("there is no such strip: they are 1 to {INPUTS}"))?;
+            if std::mem::replace(strip, true) {
+                return Err(format!("strip {} is there twice", i + 1));
+            }
         }
         let mut used = [false; BUSES];
         let outputs = self.outputs.iter().map(|o| (&o.bus, false));

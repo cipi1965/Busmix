@@ -5,6 +5,7 @@ use crate::{App, Cable, Device, Result};
 use busmix_engine::{Frame, MAX_BLOCK, now_ns};
 use objc2::AnyThread;
 use objc2::rc::{Retained, autoreleasepool};
+use objc2_app_kit::{NSApplicationActivationPolicy, NSRunningApplication, NSWorkspace};
 use objc2_core_audio::*;
 use objc2_core_audio_types::*;
 use objc2_core_foundation::*;
@@ -98,6 +99,7 @@ pub fn devices() -> Result<Vec<Device>> {
                 rate: get::<f64>(id, kAudioDevicePropertyNominalSampleRate, GLOBAL)? as u32,
                 default_input: id == input,
                 default_output: id == output,
+                built_in: get(id, kAudioDevicePropertyTransportType, GLOBAL) == Some(kAudioDeviceTransportTypeBuiltIn),
             })
         })
         .collect())
@@ -154,13 +156,36 @@ fn belongs(bundle: &str, app: &str) -> bool {
     bundle.strip_prefix(&app).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
 }
 
+fn running(app: &str) -> Option<Retained<NSRunningApplication>> {
+    autoreleasepool(|_| {
+        NSRunningApplication::runningApplicationsWithBundleIdentifier(&NSString::from_str(app)).firstObject()
+    })
+}
+
+/// The name people know an application by, even if it isn't running.
+pub fn app_name(app: &str) -> String {
+    let installed = || {
+        let url = NSWorkspace::sharedWorkspace().URLForApplicationWithBundleIdentifier(&NSString::from_str(app))?;
+        url.URLByDeletingPathExtension()?.lastPathComponent()
+    };
+    autoreleasepool(|_| {
+        let name = running(app).and_then(|a| a.localizedName()).or_else(installed);
+        // some start with an invisible direction mark
+        name.map_or_else(|| app.to_owned(), |n| n.to_string().trim_matches('\u{200e}').to_owned())
+    })
+}
+
 pub fn apps() -> Result<Vec<App>> {
     let mut apps: Vec<App> = vec![];
     for p in processes() {
         let id = p.bundle.split(".helper").next().unwrap_or(&p.bundle).to_owned();
         match apps.iter_mut().find(|a| a.id == id) {
             Some(app) => app.playing |= p.playing,
-            None => apps.push(App { name: id.rsplit('.').next().unwrap_or(&id).to_owned(), id, playing: p.playing }),
+            None => {
+                let regular =
+                    running(&id).is_some_and(|a| a.activationPolicy() == NSApplicationActivationPolicy::Regular);
+                apps.push(App { name: app_name(&id), id, playing: p.playing, regular });
+            }
         }
     }
     apps.sort_by(|a, b| b.playing.cmp(&a.playing).then_with(|| a.id.cmp(&b.id)));

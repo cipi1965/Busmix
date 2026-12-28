@@ -73,6 +73,7 @@ pub fn devices() -> Result<Vec<Device>> {
                 let (id, input) = (id(&device)?, flow == eCapture);
                 Some(Device {
                     own: super::virtual_usb::is_own(&name),
+                    built_in: false,
                     inputs: if input { channels } else { 0 },
                     outputs: if input { 0 } else { channels },
                     default_input: input && default.as_ref() == Some(&id),

@@ -2,7 +2,7 @@
 
 use crate::config::{Config, Input, Output, Source, Virtual, bus_index, bus_name};
 use crate::stream::{InputFn, Stream};
-use crate::{Device, PHYSICAL, RATE, Result, VIRTUAL, clock, platform};
+use crate::{Device, PHYSICAL, RATE, Result, VIRTUAL, clock, files, platform};
 use busmix_engine::{BUSES, Controls, Engine, INPUTS, LinkStats, Master, Patch, engine, link};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -89,7 +89,7 @@ impl Session {
             controls,
         });
         let mut session = Self { shared: shared.clone(), threads: vec![] };
-        for (i, input) in config.inputs.iter().enumerate() {
+        for (i, input) in config.strips() {
             let strip = &session.controls().inputs[i];
             strip.level.set_db(input.gain);
             strip.level.mute.store(input.mute, Relaxed);
@@ -151,16 +151,40 @@ impl Session {
         self.want(INPUTS + PHYSICAL + n, on.then_some(Want::Microphone(n)));
     }
 
+    /// An input's source, and whether an application is also heard directly.
+    pub fn input(&self, index: usize) -> Option<(Source, bool)> {
+        match &lock(&self.shared.wants)[index] {
+            Some(Want::Input(source, unmuted)) => Some((source.clone(), *unmuted)),
+            _ => None,
+        }
+    }
+    /// The device chosen for bus A1 to A5 (0 to 4).
+    pub fn output(&self, bus: usize) -> Option<String> {
+        match &lock(&self.shared.wants)[INPUTS + bus] {
+            Some(Want::Output(device)) => Some(device.clone()),
+            _ => None,
+        }
+    }
+    pub fn microphone(&self, n: usize) -> bool {
+        lock(&self.shared.wants)[INPUTS + PHYSICAL + n].is_some()
+    }
+
     /// The setup as it is now, for saving.
     pub fn config(&self) -> Config {
         let (controls, wants) = (self.controls(), lock(&self.shared.wants).clone());
         let mut config = Config::default();
-        for (strip, want) in controls.inputs.iter().zip(&wants) {
+        // what a fader shows; exact values would never look tidy
+        let round = |db: f32| (db * 10.0).round() / 10.0;
+        let mut next = 0;
+        for (i, (strip, want)) in controls.inputs.iter().zip(&wants).enumerate() {
             let Some(Want::Input(source, unmuted)) = want else { continue };
+            let place = (i != next).then_some(i + 1);
+            next = i + 1;
             config.inputs.push(Input {
+                strip: place,
                 source: source.clone(),
                 unmuted: *unmuted,
-                gain: strip.level.db(),
+                gain: round(strip.level.db()),
                 mute: strip.level.mute.load(Relaxed),
                 solo: strip.solo.load(Relaxed),
                 to: (0..BUSES).filter(|b| strip.routed(*b)).map(bus_name).collect(),
@@ -168,7 +192,7 @@ impl Session {
         }
         for (b, want) in wants[INPUTS..].iter().enumerate() {
             let level = &controls.buses[b].level;
-            let (bus, gain, mute) = (bus_name(b), level.db(), level.mute.load(Relaxed));
+            let (bus, gain, mute) = (bus_name(b), round(level.db()), level.mute.load(Relaxed));
             match want {
                 Some(Want::Output(device)) => {
                     config.outputs.push(Output { bus, device: device.clone(), gain, mute });
@@ -252,7 +276,7 @@ fn resolve<'a>(devices: &'a [Device], wanted: &str, input: bool) -> Result<&'a D
 }
 
 /// Windows makes an output that has just appeared the default, and so may the user, to send everything to the mixer.
-/// The mixer itself must still play to a real one: the last default before that.
+/// The mixer itself must still use a real one: the last default before that or, if that's gone, a built-in one.
 fn real_defaults(devices: &mut [Device], last: &mut [Option<String>; 2]) {
     fn flag(d: &mut Device, output: bool) -> &mut bool {
         if output { &mut d.default_output } else { &mut d.default_input }
@@ -262,16 +286,49 @@ fn real_defaults(devices: &mut [Device], last: &mut [Option<String>; 2]) {
         let Some(current) = devices.iter_mut().position(|d| *flag(d, output)) else { continue };
         if !devices[current].own {
             *last = Some(devices[current].id.clone());
-        } else if let Some(real) = devices.iter().position(|d| Some(&d.id) == last.as_ref()) {
+            continue;
+        }
+        let built_in = |d: &Device| d.built_in && !d.own && if output { d.outputs > 0 } else { d.inputs > 0 };
+        let real = devices.iter().position(|d| Some(&d.id) == last.as_ref());
+        if let Some(real) = real.or_else(|| devices.iter().position(built_in)) {
             *flag(&mut devices[current], output) = false;
             *flag(&mut devices[real], output) = true;
         }
     }
 }
 
+const DEFAULTS: &str = "last-devices";
+
+/// The last real defaults of an earlier run: ours may already be the default when this one starts. Without them it
+/// works too, only less well, so problems with the file aren't reported.
+fn load_defaults() -> [Option<String>; 2] {
+    let text = files::folder().ok().and_then(|f| std::fs::read_to_string(f.join(DEFAULTS)).ok()).unwrap_or_default();
+    let mut lines = text.lines().map(|l| Some(l.to_owned()).filter(|l| !l.is_empty()));
+    [(); 2].map(|()| lines.next().flatten())
+}
+fn save_defaults(last: &[Option<String>; 2]) {
+    let [input, output] = last.each_ref().map(|d| d.as_deref().unwrap_or_default());
+    let _ = files::folder().and_then(|f| files::write(&f.join(DEFAULTS), &format!("{input}\n{output}\n")));
+}
+
+/// What to call something before it's connected.
+fn label(want: &Want, devices: &[Device]) -> String {
+    let device = |d: &str, input| resolve(devices, d, input).map_or_else(|_| d.to_owned(), |d| d.name.clone());
+    match want {
+        Want::Input(Source::Device(d), _) if d == "default" => "Default input".into(),
+        Want::Output(d) if d == "default" => "Default output".into(),
+        Want::Input(Source::Device(d), _) => device(d, true),
+        Want::Output(d) => device(d, false),
+        Want::Input(Source::App(app), _) => platform::app_name(app),
+        Want::Input(Source::Virtual(n), _) => format!("Busmix In {n}"),
+        Want::Input(Source::Tone(hz), _) => format!("{hz} Hz tone"),
+        Want::Microphone(n) => format!("Busmix B{}", n + 1),
+    }
+}
+
 impl Supervisor {
     fn new(shared: Arc<Shared>, patch: Patch) -> Self {
-        Self { shared, patch, slots: Default::default(), master: None, generation: 0, defaults: [None, None] }
+        Self { shared, patch, slots: Default::default(), master: None, generation: 0, defaults: load_defaults() }
     }
 
     fn run(mut self) {
@@ -289,12 +346,17 @@ impl Supervisor {
     fn step(&mut self) {
         let wants = lock(&self.shared.wants).clone();
         let mut devices = platform::devices().unwrap_or_default();
+        let before = self.defaults.clone();
         real_defaults(&mut devices, &mut self.defaults);
+        if self.defaults != before {
+            save_defaults(&self.defaults);
+        }
         let devices = devices;
         for (i, want) in wants.into_iter().enumerate() {
             if self.slots[i].want != want {
                 self.close(i);
-                self.slots[i] = Slot { want, ..Default::default() };
+                let name = want.as_ref().map_or_else(String::new, |w| label(w, &devices));
+                self.slots[i] = Slot { want, name, ..Default::default() };
             }
             let slot = &mut self.slots[i];
             let Some(stream) = &mut slot.stream else { continue };
@@ -371,9 +433,9 @@ impl Supervisor {
                         device = Some(d.id.clone());
                         (d.name.clone(), platform::open_input(&d.id, make)?)
                     }
-                    Source::App(app) => (app.clone(), platform::open_app(app, !unmuted, make)?),
-                    Source::Virtual(n) => (format!("Busmix In {n}"), platform::open_virtual_output(n - 1, make)?),
-                    Source::Tone(hz) => (format!("{hz} Hz tone"), clock::tone(*hz, make)),
+                    Source::App(app) => (label(want, devices), platform::open_app(app, !unmuted, make)?),
+                    Source::Virtual(n) => (label(want, devices), platform::open_virtual_output(n - 1, make)?),
+                    Source::Tone(hz) => (label(want, devices), clock::tone(*hz, make)),
                 };
                 let receiver = receiver.ok_or("the device didn't start")?;
                 self.slots[i].link = Some(receiver.stats());
@@ -411,7 +473,7 @@ impl Supervisor {
             Want::Microphone(n) => {
                 let stream = self.open_follower(i, |make| platform::open_virtual_microphone(*n, make))?;
                 let slot = &mut self.slots[i];
-                (slot.name, slot.stream) = (format!("Busmix B{}", n + 1), Some(stream));
+                slot.stream = Some(stream);
             }
         }
         Ok(())
@@ -477,6 +539,7 @@ mod tests {
             default_input: false,
             default_output: default,
             own,
+            built_in: false,
         }
     }
     fn default(devices: &[Device]) -> Result<&str> {
@@ -504,5 +567,26 @@ mod tests {
         assert_eq!(resolve(&now, "speakers name", false).unwrap().id, "speakers");
         assert!(resolve(&now, "busmix", false).is_err());
         assert!(resolve(&now, "speakers", true).is_err(), "it has no inputs");
+        // a built-in one stands in, but isn't remembered: the last one may come back
+        now[0].default_output = false;
+        now[1].default_output = true;
+        now[0].built_in = true;
+        real_defaults(&mut now, &mut last);
+        assert_eq!(default(&now), Ok("speakers"));
+        assert_eq!(last[1].as_deref(), Some("tv"));
+    }
+
+    /// On this computer's real devices, if the driver is installed.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_real_microphone_stands_in_for_ours() {
+        let mut now = platform::devices().unwrap();
+        let has_real = now.iter().any(|d| d.built_in && d.inputs > 0);
+        let Some(ours) = now.iter().position(|d| d.own && d.inputs > 0).filter(|_| has_real) else { return };
+        now.iter_mut().for_each(|d| d.default_input = false);
+        now[ours].default_input = true;
+        assert!(resolve(&now, "default", true).is_err());
+        real_defaults(&mut now, &mut [None, None]);
+        assert!(resolve(&now, "default", true).unwrap().built_in);
     }
 }
