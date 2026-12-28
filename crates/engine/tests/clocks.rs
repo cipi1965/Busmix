@@ -32,6 +32,8 @@ struct Simulation {
     hz: f64,
     /// the sender does nothing from and until
     pause: Option<(f64, f64)>,
+    /// the receiver does nothing from and until
+    away: Option<(f64, f64)>,
 }
 
 struct Outcome {
@@ -74,6 +76,9 @@ fn run(s: Simulation) -> Outcome {
             }
             sends += 1;
             next_send = sends as f64 * send_every + late(&mut random, s.sender);
+        } else if s.away.is_some_and(|(from, to)| (from..to).contains(&next_pull)) {
+            pulls += 1;
+            next_pull = (pulls as f64 - 0.63) * pull_every;
         } else {
             rx.pull(&mut out, (next_pull * 1e9) as u64);
             for [x, _] in &out {
@@ -117,7 +122,7 @@ fn each_pair(seconds: f64, quality: Quality, hz: f64) {
             // the draft filter can't triple a rate cleanly
             let quality = if receiver.rate > 2 * sender.rate { Quality::HIGH } else { quality };
             scope.spawn(move || {
-                let o = run(Simulation { sender, receiver, seconds, quality, hz, pause: None });
+                let o = run(Simulation { sender, receiver, seconds, quality, hz, pause: None, away: None });
                 let off = o.stats.drift_ppm() - (sender.ppm - receiver.ppm);
                 println!(
                     "pair {n}: delay {:.1} to {:.1} ms, drift off by {off:.1} ppm, {} glitches",
@@ -147,8 +152,15 @@ fn different_clocks_never_glitch_for_a_day() {
 #[test]
 fn a_device_that_stops_and_returns_recovers_without_a_click() {
     let (sender, receiver) = PAIRS[1];
-    let sim =
-        |seconds| Simulation { sender, receiver, seconds, quality: Quality::HIGH, hz: 997.0, pause: Some((5.0, 9.0)) };
+    let sim = |seconds| Simulation {
+        sender,
+        receiver,
+        seconds,
+        quality: Quality::HIGH,
+        hz: 997.0,
+        pause: Some((5.0, 9.0)),
+        away: None,
+    };
     let during = run(sim(8.0));
     assert!(during.silent_at_end);
     let after = run(sim(20.0));
@@ -162,7 +174,32 @@ fn a_device_that_stops_and_returns_recovers_without_a_click() {
 fn very_late_callbacks_are_learned_from() {
     let (mut sender, receiver) = PAIRS[1];
     sender.jitter_ms = 9.0;
-    let o = run(Simulation { sender, receiver, seconds: 300.0, quality: Quality::DRAFT, hz: 100.0, pause: None });
+    let o = run(Simulation {
+        sender,
+        receiver,
+        seconds: 300.0,
+        quality: Quality::DRAFT,
+        hz: 100.0,
+        pause: None,
+        away: None,
+    });
     println!("{} underruns, delay up to {:.1} ms", o.stats.underruns(), o.delay_ms.1);
     assert!(o.stats.underruns() <= 5, "{} underruns", o.stats.underruns());
+}
+
+/// As Core Audio does after a device's sample rate has changed. Catching up must not go too far.
+#[test]
+fn a_receiver_that_misses_a_moment_doesnt_run_dry_later() {
+    for (n, (sender, receiver)) in PAIRS.into_iter().enumerate() {
+        // the draft filter can't triple a rate cleanly
+        let quality = if receiver.rate > 2 * sender.rate { Quality::HIGH } else { Quality::DRAFT };
+        for ms in [10.0, 31.0, 60.0] {
+            let away = Some((0.4, 0.4 + ms / 1e3));
+            let o = run(Simulation { sender, receiver, seconds: 90.0, quality, hz: 100.0, pause: None, away });
+            let off = o.stats.drift_ppm() - (sender.ppm - receiver.ppm);
+            println!("pair {n}, {ms} ms: {} underruns, {} glitches, {off:.0} ppm off", o.stats.underruns(), o.glitches);
+            assert_eq!((o.stats.underruns(), o.stats.resyncs(), o.glitches), (0, 0, 0), "pair {n}, {ms} ms");
+            assert!(off.abs() < 60.0, "pair {n}, {ms} ms: {off} ppm off");
+        }
+    }
 }

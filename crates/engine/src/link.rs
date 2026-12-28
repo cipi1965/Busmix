@@ -12,6 +12,8 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::*, fence};
 const SETTLE_SECONDS: f64 = 5.0;
 /// Real clocks are within 0.02 % of each other. More than this means something else is wrong.
 const MAX_CORRECTION: f64 = 0.005;
+/// How far apart the two sides may be for the correction to learn from it at full speed.
+const CLOCK_SECONDS: f64 = 0.0005;
 /// Room for callbacks that come late, to begin with and at most.
 const MARGIN_SECONDS: f64 = 0.002;
 const MAX_MARGIN_SECONDS: f64 = 0.1;
@@ -212,7 +214,11 @@ impl Receiver {
             let error = delay - target;
             self.smoothed += (error - self.smoothed) * (seconds / 0.2).min(1.0);
             let gain = 1.0 / (SETTLE_SECONDS * self.in_rate);
-            self.integral += self.smoothed * gain * seconds / (4.0 * SETTLE_SECONDS);
+            // Clocks differ so little that this is all they cause. More comes from a side that stood still for a moment:
+            // taking that for a difference would go too far when catching up, and run dry.
+            let most = CLOCK_SECONDS * self.in_rate;
+            let learned = self.smoothed.clamp(-most, most);
+            self.integral += learned * gain * seconds / (4.0 * SETTLE_SECONDS);
             self.integral = self.integral.clamp(-MAX_CORRECTION, MAX_CORRECTION);
         }
         let gain = 1.0 / (SETTLE_SECONDS * self.in_rate);
