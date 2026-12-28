@@ -209,7 +209,7 @@ fn real_plugins_work() {
     println!("can't be used: {:?}", found.unusable);
     let only = std::env::var("BUSMIX_ONLY").unwrap_or_default();
     let mut problems = vec![];
-    for plugin in found.plugins.iter().filter(|p| p.name.contains(&only)) {
+    for plugin in found.plugins.iter().filter(|p| only.split(',').any(|o| p.name.contains(o))) {
         let key = session.add_plugin(INPUT, &Plugin::new(plugin)).unwrap();
         let started = Instant::now();
         let mut condition = Condition::Starting;
@@ -263,4 +263,49 @@ fn windows_open() {
         std::thread::sleep(Duration::from_millis(300));
     }
     assert_eq!(session.plugin_status().crashes, 0);
+}
+
+/// Plays silently for `BUSMIX_SECONDS` through plugins named in `BUSMIX_ONLY`, on an input and a bus.
+#[test]
+#[ignore = "opens the default output (silently), for a while"]
+fn long_run() {
+    let session = start("", "device = \"default\"\nmute = true");
+    session.look_for_plugins(false);
+    until(&session, "all were found", 120.0, |s| s.found_plugins().complete);
+    let only = std::env::var("BUSMIX_ONLY").unwrap_or_default();
+    let found = session.found_plugins();
+    let wanted: Vec<_> = found.plugins.iter().filter(|p| only.split(',').any(|o| p.name == o)).collect();
+    assert!(!wanted.is_empty(), "none of them is here");
+    let keys = [INPUT, BUS]
+        .map(|s| wanted.iter().map(|p| session.add_plugin(s, &Plugin::new(p)).unwrap()).collect::<Vec<_>>());
+    for key in keys.iter().flatten() {
+        until(&session, "one works", 20.0, is(*key, Condition::Works));
+    }
+    std::thread::sleep(Duration::from_secs(2));
+    let count = |s: &Session| {
+        let now = s.status();
+        (now.sources[0].glitches + now.buses[0].glitches, s.plugin_status().late)
+    };
+    let before = count(&session);
+    println!("running: {} plugins, delays {:?} ms, {before:?}", wanted.len() * 2, session.plugin_status().delays_ms);
+    let seconds: u64 = std::env::var("BUSMIX_SECONDS").ok().and_then(|s| s.parse().ok()).unwrap_or(30);
+    let (mut last, mut told) = (before, 0);
+    for second in 1..=seconds {
+        std::thread::sleep(Duration::from_secs(1));
+        let now = count(&session);
+        if now != last && told < 40 {
+            println!("after {second} s: {} glitches, {} times late", now.0 - before.0, now.1 - before.1);
+            told += 1;
+        }
+        last = now;
+    }
+    let bus = session.status().buses[0].clone();
+    println!(
+        "{seconds} s with {} frames at {} Hz: {} glitches, {} times late",
+        bus.block,
+        bus.rate,
+        last.0 - before.0,
+        last.1 - before.1
+    );
+    assert_eq!((last, session.plugin_status().crashes), (before, 0));
 }

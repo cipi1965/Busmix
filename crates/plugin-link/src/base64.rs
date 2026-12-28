@@ -14,7 +14,7 @@ pub fn encode(data: &[u8]) -> String {
 
 pub fn decode(text: &str) -> Option<Vec<u8>> {
     let letters = text.trim_end_matches('=').as_bytes();
-    if text.len() % 4 != 0 || text.len() - letters.len() > 2 {
+    if !text.len().is_multiple_of(4) || text.len() - letters.len() > 2 {
         return None;
     }
     let mut data = Vec::with_capacity(letters.len() * 3 / 4);

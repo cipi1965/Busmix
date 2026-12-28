@@ -3,11 +3,12 @@
 use crate::choices::Act;
 use crate::effects::{Band, Dial, Shown};
 use crate::field::{Ended, Field};
+use crate::plugins::Picker;
 use crate::timing::Timing;
 use busmix_io::engine::{BUSES, Controls, INPUTS, Level};
 use busmix_io::{
-    App, Bus, Config, Device, From, Goes, Input, Layout, Session, SlotStatus, Source, SourcePlace, Status, files,
-    new_id, platform,
+    App, Bus, Config, Device, From, Goes, Input, Layout, PluginStatus, Session, SlotStatus, Source, SourcePlace,
+    Status, files, new_id, platform,
 };
 use gpui::{
     AppContext, Context, Entity, FocusHandle, KeyDownEvent, MouseButton, MouseMoveEvent, Pixels, Point, Window,
@@ -28,6 +29,12 @@ pub enum Fader {
     Input(usize),
     Bus(usize),
     Source(usize),
+}
+
+impl Drag {
+    pub fn held(&self) -> Held {
+        self.held
+    }
 }
 
 impl Fader {
@@ -56,6 +63,8 @@ pub enum Held {
     Dial(usize, Dial),
     /// A point of an input's equalizer
     Point(usize, Band),
+    /// A plugin in its list, by key
+    Plugin(u64),
 }
 
 pub struct Drag {
@@ -78,6 +87,10 @@ pub enum List {
     Sound,
     /// Not a list, but it opens and closes like one
     Effects(usize),
+    /// The plugins of an input or a bus
+    Plugins(Fader),
+    /// Those that can be added there
+    Picker(Fader),
 }
 
 pub struct Menu {
@@ -93,7 +106,10 @@ pub struct Mixer {
     pub session: Rc<Session>,
     pub layout: Layout,
     pub status: Status,
+    pub plugins: PluginStatus,
     pub menu: Option<Menu>,
+    /// While its list is open
+    pub picker: Option<Picker>,
     /// What's getting another name
     pub renaming: Option<(Fader, Entity<Field>)>,
     /// An input that was just added: its first source names it
@@ -148,6 +164,8 @@ impl Mixer {
     pub fn new(session: Session, file: Option<PathBuf>, timed: bool, cx: &mut Context<Self>) -> Self {
         if file.is_some() {
             cx.on_app_quit(|this, _| {
+                // something may have been moved in a plugin a moment ago
+                this.session.update_plugins();
                 this.save();
                 async {}
             })
@@ -165,10 +183,12 @@ impl Mixer {
         Self {
             layout: session.layout(),
             status: session.status(),
+            plugins: session.plugin_status(),
             // a file from an older version is saved again in today's form
             saved: Config::default(),
             session: Rc::new(session),
             menu: None,
+            picker: None,
             renaming: None,
             fresh: None,
             focus: cx.focus_handle(),
@@ -188,6 +208,7 @@ impl Mixer {
     /// Shows it in a new window. The one before is closed.
     pub fn show_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         (self.menu, self.renaming, self.fresh, self.drag, self.problem) = (None, None, None, None, None);
+        self.picker = None;
         // what had the keyboard is gone, such as a removed bus: keys must still work
         cx.on_focus_lost(window, |this, window, cx| {
             let focus = this.menu.as_ref().map_or(&this.focus, |m| &m.focus).clone();
@@ -217,11 +238,18 @@ impl Mixer {
     }
 
     pub fn open_menu(&mut self, list: List, window: &mut Window, cx: &mut Context<Self>) {
-        let (focus, before) = (cx.focus_handle(), window.focused(cx));
+        // from one to the next, it stays what had the keyboard before the first
+        let before = self.menu.take().map_or_else(|| window.focused(cx), |m| m.before);
+        let focus = cx.focus_handle();
         window.focus(&focus, cx);
+        self.picker = None;
         self.menu = Some(Menu { list, found: None, focus, before });
         self.problem = None;
-        if list == List::Sound {
+        if let List::Picker(_) = list {
+            self.picker = Some(Picker::new(window, cx));
+            self.session.look_for_plugins(false);
+        }
+        if matches!(list, List::Sound | List::Plugins(_) | List::Picker(_)) {
             cx.notify();
             return;
         }
@@ -248,7 +276,7 @@ impl Mixer {
     }
 
     pub fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.fresh = None;
+        (self.fresh, self.picker) = (None, None);
         if let Some(menu) = self.menu.take() {
             window.focus(menu.before.as_ref().unwrap_or(&self.focus), cx);
             cx.notify();
@@ -257,6 +285,10 @@ impl Mixer {
 
     pub fn key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let menu = self.menu.is_some();
+        if self.pick_with(e.keystroke.key.as_str(), window, cx) {
+            cx.stop_propagation();
+            return;
+        }
         match e.keystroke.key.as_str() {
             "tab" if e.keystroke.modifiers.shift => window.focus_prev(cx),
             "tab" => window.focus_next(cx),
@@ -336,7 +368,7 @@ impl Mixer {
     fn add_bus(&mut self, name: &str, device: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.session.layout().free_name(&name.chars().take(60).collect::<String>());
         let microphone = device.is_none();
-        let bus = Bus { id: new_id(), name, device, microphone, gain: 0.0, mute: false, to: vec![] };
+        let bus = Bus { id: new_id(), name, device, microphone, gain: 0.0, mute: false, to: vec![], plugins: vec![] };
         match self.session.add_bus(&bus) {
             Ok(index) => self.rename(Fader::Bus(index), window, cx),
             Err(e) => self.problem = Some(e),
@@ -429,6 +461,7 @@ impl Mixer {
         let fall = self.timing.frame().as_secs_f32() * FALL;
         self.status = self.session.status();
         self.layout = self.session.layout();
+        self.plugins = self.session.plugin_status();
         if let Some(List::Effects(input)) = self.menu.as_ref().map(|m| m.list) {
             self.shown.update(&self.session.controls().inputs[input].effects, fall);
         }
@@ -491,6 +524,8 @@ impl Mixer {
                 fader.level(self.controls()).set_db(decibels(position));
             }
             Held::Dial(input, dial) => dial.set_position(&self.controls().inputs[input].effects, across),
+            // counted from the top
+            Held::Plugin(key) => self.session.move_plugin(key, (-up).round().max(0.0) as usize),
             Held::Point(input, band) => band.move_to(&self.controls().inputs[input].effects, across, up),
         }
         cx.notify();
@@ -523,6 +558,13 @@ mod tests {
     "#;
 
     fn open(file: Option<PathBuf>, cx: &mut TestAppContext) -> (Entity<Mixer>, &mut VisualTestContext) {
+        // away from the plugins that this computer's mixer knows
+        static HOME: std::sync::Once = std::sync::Once::new();
+        HOME.call_once(|| {
+            let home = std::env::temp_dir().join(format!("busmix-ui-{}", std::process::id()));
+            // the other tests that read it wait here
+            unsafe { std::env::set_var("BUSMIX_HOME", home) }
+        });
         let session = Session::start(&Config::parse(SETUP).unwrap(), None).unwrap();
         let (view, cx) = cx.add_window_view(|window, cx| {
             let mut mixer = Mixer::new(session, file, false, cx);
@@ -743,6 +785,69 @@ mod tests {
         }
         cx.simulate_keystrokes("escape");
         assert!(read(&view, cx, |m| m.menu.is_none()));
+    }
+
+    #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "GPUI knows where things are only in debug builds")]
+    fn plugins_are_added_moved_and_removed(cx: &mut TestAppContext) {
+        let (view, cx) = open(None, cx);
+        let plugins = |cx: &mut VisualTestContext| -> Vec<(String, bool)> {
+            config(&view, cx).inputs[0].plugins.iter().map(|p| (p.name.clone(), p.on)).collect()
+        };
+        let list = |cx: &mut VisualTestContext| read(&view, cx, |m| m.menu.as_ref().map(|m| m.list));
+        let (ours, picker) = (Some(List::Plugins(Fader::Input(0))), Some(List::Picker(Fader::Input(0))));
+        for name in ["one", "two", "three"] {
+            click(cx, if name == "one" { "plugins-input-0" } else { "add-plugin" });
+            if name == "one" {
+                click(cx, "add-plugin");
+            }
+            assert_eq!(list(cx), picker);
+            let plugin = busmix_io::FoundPlugin {
+                kind: busmix_io::Kind::Test,
+                id: "gain".into(),
+                name: name.into(),
+                maker: String::new(),
+                path: String::new(),
+                version: String::new(),
+            };
+            view.update_in(cx, |m, window, cx| m.pick(&plugin, window, cx));
+            assert_eq!(list(cx), ours, "back in the list of the strip");
+        }
+        let on = |names: [&str; 3]| names.map(|n| (n.to_owned(), true)).to_vec();
+        assert_eq!(plugins(cx), on(["one", "two", "three"]));
+
+        // two rows down, and one back up with the keyboard
+        cx.run_until_parked();
+        let from = cx.debug_bounds("plugin-move-1").unwrap().center();
+        cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(point(from.x + px(30.), from.y + px(50.)), MouseButton::Left, Modifiers::none());
+        assert_eq!(plugins(cx), on(["two", "one", "three"]));
+        cx.simulate_mouse_move(point(from.x, from.y + px(400.)), MouseButton::Left, Modifiers::none());
+        assert_eq!(plugins(cx), on(["two", "three", "one"]));
+        cx.simulate_mouse_move(point(from.x, from.y - px(400.)), MouseButton::Left, Modifiers::none());
+        assert_eq!(plugins(cx), on(["one", "two", "three"]));
+        cx.simulate_mouse_up(from, MouseButton::Left, Modifiers::none());
+
+        click(cx, "plugin-on-2");
+        click(cx, "plugin-remove-1");
+        assert_eq!(plugins(cx), [("two".to_owned(), false), ("three".into(), true)]);
+
+        // typing goes to the search, and Escape goes back one step at a time
+        click(cx, "add-plugin");
+        cx.simulate_input("no such plugin");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("down up enter");
+        assert_eq!((list(cx), plugins(cx).len()), (picker, 2));
+        cx.simulate_keystrokes("escape");
+        assert_eq!(list(cx), ours);
+        cx.simulate_keystrokes("escape");
+        assert_eq!(list(cx), None);
+        // buses have them too, and a click beside closes all
+        click(cx, "plugins-bus-1");
+        click(cx, "add-plugin");
+        click(cx, "mute-input-0");
+        assert_eq!(list(cx), None);
+        assert!(!config(&view, cx).inputs[0].mute);
     }
 
     #[test]

@@ -24,7 +24,7 @@ fn text(chars: &[char8]) -> String {
     String::from_utf8_lossy(&bytes).trim().to_owned()
 }
 fn wide(chars: &[char16]) -> String {
-    let chars: Vec<u16> = chars.iter().take_while(|c| **c != 0).map(|c| *c as u16).collect();
+    let chars: Vec<u16> = chars.iter().copied().take_while(|c| *c != 0).collect();
     String::from_utf16_lossy(&chars).trim().to_owned()
 }
 
@@ -459,7 +459,8 @@ impl Running {
         context.tempo = 120.0;
         (context.timeSigNumerator, context.timeSigDenominator) = (4, 4);
         use ProcessContext_::StatesAndFlags_::*;
-        context.state = kPlaying | kTempoValid | kTimeSigValid | kContTimeValid;
+        // another type on Windows
+        context.state = (kPlaying | kTempoValid | kTimeSigValid | kContTimeValid) as _;
         let changes = || {
             let changes = ComWrapper::new(Changes::new());
             let pointer = changes.to_com_ptr::<IParameterChanges>().expect("it is one");

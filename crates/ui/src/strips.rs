@@ -29,7 +29,7 @@ pub fn icon(side: f32, colour: u32, lines: &'static [&'static [(f32, f32)]]) -> 
     canvas(|_, _, _| (), draw).size(px(side)).flex_none()
 }
 const DOWN: &[&[(f32, f32)]] = &[&[(0.1, 0.3), (0.5, 0.7), (0.9, 0.3)]];
-const PLUS: &[&[(f32, f32)]] = &[&[(0.5, 0.0), (0.5, 1.0)], &[(0.0, 0.5), (1.0, 0.5)]];
+pub const PLUS: &[&[(f32, f32)]] = &[&[(0.5, 0.0), (0.5, 1.0)], &[(0.0, 0.5), (1.0, 0.5)]];
 const TICK: &[&[(f32, f32)]] = &[&[(0.1, 0.55), (0.4, 0.85), (0.9, 0.2)]];
 
 impl Mixer {
@@ -404,6 +404,12 @@ impl Mixer {
             Some(Menu { list: List::Effects(i), focus, .. }) if Fader::Input(*i) == fader => {
                 Some((STRIP_WIDTH + 4., 268., self.panel(*i, name, focus, cx)))
             }
+            Some(Menu { list: List::Plugins(f), focus, .. }) if *f == fader => {
+                Some((STRIP_WIDTH + 4., 320., self.plugin_panel(fader, name, focus, cx)))
+            }
+            Some(Menu { list: List::Picker(f), focus, .. }) if *f == fader => {
+                Some((STRIP_WIDTH + 4., 100., self.picker_panel(fader, name, focus, cx)))
+            }
             _ => None,
         };
         div()
@@ -442,6 +448,7 @@ impl Mixer {
                     .child(div().flex_none().h(px(14.)).line_height(px(14.)).text_size(px(11.)).child(shown))
                     .child(div().flex().flex_none().gap(px(6.)).child(mute).children(solo))
                     .children(effects)
+                    .child(self.plugin_button(fader, name, cx))
                     .child(div().flex_none().h(px(1.)).bg(rgb(LINE)))
                     .child(below),
             )
@@ -505,8 +512,8 @@ impl Mixer {
                 let rows = found.map(|(devices, apps)| choices::sources(&self.layout, input, devices, apps, label));
                 ("Sources", rows, 320.)
             }
-            // drawn by `panel`
-            List::Effects(_) => ("Effects", Some(vec![]), 0.),
+            // drawn by their own panels
+            List::Effects(_) | List::Plugins(_) | List::Picker(_) => ("", Some(vec![]), 0.),
             List::Outputs(bus) => {
                 let rows = found.map(|(devices, _)| {
                     let name = || bus.map(|b| self.status.buses[b].name.clone()).unwrap_or_default();

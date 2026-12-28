@@ -1,6 +1,6 @@
 //! A line of text to edit, for names. Works with input methods, which GPUI leaves to each program.
 
-use crate::look::{TEXT, VIRTUAL};
+use crate::look::{OFF, TEXT, TRACK, VIRTUAL};
 use gpui::{
     Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, EventEmitter, FocusHandle, KeyDownEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, Role, ShapedLine, TextAlign, TextRun, UTF16Selection,
@@ -24,6 +24,8 @@ pub struct Field {
     focus: FocusHandle,
     line: Option<(ShapedLine, Bounds<Pixels>)>,
     ended: bool,
+    /// Shown while it's empty. Only a search has it: that isn't over with Enter or a click elsewhere.
+    hint: Option<&'static str>,
 }
 
 impl EventEmitter<Ended> for Field {}
@@ -40,6 +42,15 @@ impl Field {
         window.focus(&focus, cx);
         // a click anywhere else keeps the name, as usual on a Mac
         cx.on_blur(&focus, window, |this, _, cx| this.end(true, cx)).detach();
+        Self::with(text, focus, None)
+    }
+    /// An empty one to search with. The keys that do nothing in it are left to what's around it.
+    pub fn search(hint: &'static str, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        Self::with("", focus, Some(hint))
+    }
+    fn with(text: &str, focus: FocusHandle, hint: Option<&'static str>) -> Self {
         Self {
             text: text.into(),
             selected: 0..text.len(),
@@ -48,7 +59,14 @@ impl Field {
             focus,
             line: None,
             ended: false,
+            hint,
         }
+    }
+    pub fn is_focused(&self, window: &Window) -> bool {
+        self.focus.is_focused(window)
+    }
+    pub fn text(&self) -> &str {
+        &self.text
     }
 
     pub fn end(&mut self, keep: bool, cx: &mut Context<Self>) {
@@ -101,6 +119,7 @@ impl Field {
         let (at, some) = (self.cursor(), !self.selected.is_empty());
         let far = if cfg!(target_os = "macos") { m.platform } else { false };
         match e.keystroke.key.as_str() {
+            "enter" | "tab" | "escape" | "up" | "down" if self.hint.is_some() => return,
             "enter" | "tab" => self.end(true, cx),
             "escape" => self.end(false, cx),
             "home" | "up" => self.go(0, m.shift, cx),
@@ -241,6 +260,8 @@ impl EntityInputHandler for Field {
 impl Render for Field {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let field = cx.entity();
+        let search = self.hint.is_some();
+        let hint = self.hint.filter(|_| self.text.is_empty());
         let text = canvas(
             |_, _, _| (),
             move |bounds, (), window, cx| {
@@ -284,7 +305,7 @@ impl Render for Field {
             .id("name")
             .debug_selector(|| "name".into())
             .role(Role::TextInput)
-            .aria_label("Name")
+            .aria_label(self.hint.unwrap_or("Name"))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
             .on_mouse_down(
@@ -305,17 +326,19 @@ impl Render for Field {
             }))
             .occlude()
             .cursor_text()
+            .relative()
             .w_full()
             .h(px(22.))
             .px(px(4.))
             .py(px(2.))
             .text_size(px(13.))
-            .font_weight(gpui::FontWeight::SEMIBOLD)
             .overflow_hidden()
-            .rounded(px(5.))
-            .border_2()
-            .border_color(rgb(VIRTUAL.0))
-            .bg(rgb(0x0f1012))
+            // a search is drawn by what's around it
+            .when(!search, |d| {
+                let d = d.font_weight(gpui::FontWeight::SEMIBOLD).rounded(px(5.));
+                d.border_2().border_color(rgb(VIRTUAL.0)).bg(rgb(TRACK))
+            })
+            .children(hint.map(|h| div().absolute().left(px(4.)).top(px(3.)).text_color(rgb(OFF)).child(h)))
             .child(text.size_full())
     }
 }

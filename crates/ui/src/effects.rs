@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 const SIDE: f32 = 180.0;
 const GRAPH: [f32; 2] = [340.0, 140.0];
-const CROSS: &[&[(f32, f32)]] = &[&[(0.0, 0.0), (1.0, 1.0)], &[(1.0, 0.0), (0.0, 1.0)]];
+pub const CROSS: &[&[(f32, f32)]] = &[&[(0.0, 0.0), (1.0, 1.0)], &[(1.0, 0.0), (0.0, 1.0)]];
 /// The reduction that fills the compressor's meter, in dB
 const MOST: f32 = 24.0;
 
@@ -257,9 +257,24 @@ impl Effect {
     }
 }
 
-fn bar(top: f32, left: f32, width: f32, height: f32, colour: u32) -> Div {
+pub fn bar(top: f32, left: f32, width: f32, height: f32, colour: u32) -> Div {
     let bar = div().absolute().top(px(top)).left(px(left)).w(px(width)).h(px(height));
     bar.rounded(px(height / 2.0)).bg(rgb(colour))
+}
+
+/// Makes something to press look like a switch.
+pub fn drawn_switch(what: Stateful<Div>, on: bool) -> Stateful<Div> {
+    what.aria_toggled(if on { Toggled::True } else { Toggled::False })
+        .relative()
+        .flex_none()
+        .w(px(28.))
+        .h(px(16.))
+        .rounded(px(8.))
+        .border_1()
+        .border_color(rgb(if on { LIT.0 } else { HIGHLIGHT }))
+        .focus_visible(|s| s.border_color(rgb(PHYSICAL.0)))
+        .bg(rgb(if on { LIT.0 } else { HIGHLIGHT }))
+        .child(bar(1., if on { 13. } else { 1. }, 12., 12., if on { LIT.1 } else { SECONDARY }))
 }
 
 impl Mixer {
@@ -382,18 +397,7 @@ impl Mixer {
                 effect.on(e).fetch_xor(true, Relaxed);
             });
         };
-        let switch = self
-            .pressable(format!("switch-{id}"), Role::Switch, name.into(), press, cx)
-            .aria_toggled(if on { Toggled::True } else { Toggled::False })
-            .relative()
-            .w(px(28.))
-            .h(px(16.))
-            .rounded(px(8.))
-            .border_1()
-            .border_color(rgb(if on { LIT.0 } else { HIGHLIGHT }))
-            .focus_visible(|s| s.border_color(rgb(PHYSICAL.0)))
-            .bg(rgb(if on { LIT.0 } else { HIGHLIGHT }))
-            .child(bar(1., if on { 13. } else { 1. }, 12., 12., if on { LIT.1 } else { SECONDARY }));
+        let switch = drawn_switch(self.pressable(format!("switch-{id}"), Role::Switch, name.into(), press, cx), on);
         div()
             .flex_none()
             .h(px(18.))

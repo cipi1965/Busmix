@@ -246,7 +246,7 @@ mod tests {
         };
         let mut input = |(index, all): (usize, &&[From])| {
             let sources = all.iter().map(&mut source).collect();
-            InputPlace { index, id: index.to_string(), name: format!("Input {index}"), sources }
+            InputPlace { index, id: index.to_string(), name: format!("Input {index}"), sources, plugins: vec![] }
         };
         Layout { inputs: inputs.iter().enumerate().map(&mut input).collect(), ..Default::default() }
     }
@@ -292,7 +292,13 @@ mod tests {
 
     #[test]
     fn a_bus_keeps_a_device_that_is_gone() {
-        let bus = |d: &str| BusPlace { index: 3, id: "x".into(), name: "X".into(), goes: Goes::Device(d.into()) };
+        let bus = |d: &str| BusPlace {
+            index: 3,
+            id: "x".into(),
+            name: "X".into(),
+            goes: Goes::Device(d.into()),
+            plugins: vec![],
+        };
         let devices = [device("4", "Speakers", 0, false), device("1", "Mic", 1, false)];
         let rows = |d: &str| outputs(Some(&bus(d)), &devices, || "Headphones".into());
         assert_eq!(chosen(&rows("Headphones")), ["Headphones"]);

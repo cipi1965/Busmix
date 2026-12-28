@@ -61,7 +61,7 @@ pub struct Unusable {
 /// What's known now.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Found {
-    /// By name
+    /// By name, the system's own last
     pub plugins: Vec<Plugin>,
     pub unusable: Vec<Unusable>,
     /// Still looking: how many were tried, of how many
@@ -131,6 +131,11 @@ fn ask(args: &[&str]) -> Result<Vec<Plugin>> {
     Err(first.unwrap_or_default() + said.as_str())
 }
 
+/// Those come with the system.
+fn is_apples(kind: Kind, id: &str) -> bool {
+    kind == Kind::AudioUnit && id.ends_with(":appl")
+}
+
 fn folders() -> Vec<PathBuf> {
     let from = |name: &str, rest: &str| std::env::var_os(name).map(|v| Path::new(&v).join(rest));
     let usual = if cfg!(windows) {
@@ -171,7 +176,7 @@ impl Catalog {
     pub fn found(&self) -> Found {
         let inner = self.lock();
         let mut plugins: Vec<Plugin> = inner.entries.iter().flat_map(|e| e.plugins.clone()).collect();
-        plugins.sort_by_cached_key(|p| (p.name.to_lowercase(), p.kind));
+        plugins.sort_by_cached_key(|p| (is_apples(p.kind, &p.id), p.name.to_lowercase(), p.kind));
         let file_name = |e: &Entry| Path::new(&e.what).file_stem().map(|n| n.to_string_lossy().into_owned());
         let unusable = inner.entries.iter().filter_map(|e| {
             let problem = e.problem.clone()?;
@@ -252,8 +257,7 @@ impl Catalog {
             let known =
                 before.iter().find(|e| (e.kind, &e.what, &e.version) == (entry.kind, &entry.what, &entry.version));
             let known = known.filter(|e| !again || e.problem.is_none());
-            // Apple's own come with the system
-            let apple = entry.kind == Kind::AudioUnit && entry.what.ends_with(":appl");
+            let apple = is_apples(entry.kind, &entry.what);
             match known {
                 Some(known) => self.lock().entries.push(known.clone()),
                 None if apple => self.lock().entries.push(entry),

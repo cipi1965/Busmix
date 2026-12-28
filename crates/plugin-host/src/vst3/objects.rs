@@ -14,7 +14,16 @@ use vst3::{Class, ComWrapper};
 pub struct Host;
 
 impl Class for Host {
-    type Interfaces = (IHostApplication,);
+    type Interfaces = (IHostApplication, IPlugInterfaceSupport);
+}
+
+/// What of a plugin is used here.
+impl IPlugInterfaceSupportTrait for Host {
+    unsafe fn isPlugInterfaceSupported(&self, id: *const TUID) -> tresult {
+        let ours = [IComponent_iid, IAudioProcessor_iid, IEditController_iid, IConnectionPoint_iid, IPlugView_iid];
+        let used = !id.is_null() && ours.contains(unsafe { &*id });
+        if used { kResultTrue } else { kResultFalse }
+    }
 }
 
 fn same(id: *mut TUID, wanted: &TUID) -> bool {

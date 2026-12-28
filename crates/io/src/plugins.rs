@@ -6,6 +6,7 @@ use crate::session::{Layout, Shared, lock};
 use crate::{Result, Sound};
 use busmix_engine::{INPUTS, Insert};
 use busmix_plugin_link::{FromHelper, Kind, Lane, LaneStats, Memory, Signal, ToHelper, receive, send};
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::process::{Child, ChildStdin, Stdio};
 use std::sync::Arc;
@@ -471,8 +472,8 @@ impl Manager {
                 let (key, title) = (plugin.key, format!("{} - {strip}", plugin.name));
                 let (Some(found), Some(helper)) = (wanted.get(&key), &mut self.helper) else { continue };
                 let last = helper.titles.insert(key, title.clone());
-                if !helper.plugins.contains_key(&key) {
-                    helper.plugins.insert(key, None);
+                if let Entry::Vacant(place) = helper.plugins.entry(key) {
+                    place.insert(None);
                     if helper.loading.is_empty() {
                         helper.loading_since = Instant::now();
                     }

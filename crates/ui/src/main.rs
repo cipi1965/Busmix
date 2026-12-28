@@ -16,6 +16,7 @@ mod field;
 mod look;
 mod menubar;
 mod mixer;
+mod plugins;
 mod strips;
 mod timing;
 

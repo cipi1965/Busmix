@@ -5,8 +5,9 @@ A virtual audio mixer for macOS and Windows. Inputs and buses are added, renamed
 - **Inputs** each mix any number of sources: devices, single applications, and what applications play to the input
   itself, which can show as an output in their lists.
 - **Physical buses** play to a device. **Virtual buses** can show as a microphone in other applications.
-- Each input can have a **gate**, an **equalizer** (low cut and three bands) and a **compressor**, before its fader. For now
-  they're only set in the setup file: `[input.gate]`, `[input.equalizer]`, `[input.compressor]`, each with `on = true`.
+- Each input can have a **gate**, an **equalizer** (low cut and three bands) and a **compressor**, before its fader.
+- Inputs and buses can have effect **plugins**: VST3, and Audio Units on the Mac. They come after the compressor and
+  before the fader. One that crashes only leaves the sound without plugins for a moment.
 - Inputs go to any bus, and buses to any other bus, as long as nothing comes back to itself.
 
 ## Layout
@@ -16,12 +17,19 @@ A virtual audio mixer for macOS and Windows. Inputs and buses are added, renamed
 | `crates/engine` | Mixing, gains, meters, and keeping devices with different clocks in step. No I/O. |
 | `crates/io` | Devices, applications and virtual devices on both systems; `Session` opens them and reopens what fails. |
 | `crates/mac-driver` | The virtual devices on macOS, an AudioServerPlugIn. Windows uses usbip-win2 instead. |
+| `crates/plugin-host` | `busmix-plugins`, the program that runs the plugins and shows their windows. |
+| `crates/plugin-link` | What the mixer and that program share: sound through shared memory, and messages. |
 | `crates/cli` | `busmix`, which runs a mixer from a file. See `examples/`. |
-| `crates/ui` | `busmix-ui`, the window, with GPUI. The design is `Busmix.figcraft`, pages "Version 2 - dynamic", "Mac app", "Effects" and "Sound settings". `app` has what makes it a Mac app. |
+| `crates/ui` | `busmix-ui`, the window, with GPUI. The design is `Busmix.figcraft`, pages "Version 2 - dynamic", "Mac app", "Effects", "Sound settings" and "Plugins". `app` has what makes it a Mac app. |
 
 The first physical bus with a connected device is the clock: its audio callback runs the engine. Every other device is joined by a `link`,
 which resamples very slightly faster or slower to keep a constant delay. Nothing on an audio thread locks, allocates or
 waits.
+
+A strip with plugins hands each block to `busmix-plugins` and takes the result with the next one, so its sound comes one
+block later, plus what the plugins add. What isn't ready in time is heard without plugins. If the program ends or a
+plugin hangs, the mixer starts it again with the last settings; after three times within ten minutes, that plugin stays
+off until someone tries again.
 
 ## Using it
 
@@ -38,6 +46,11 @@ The button at the bottom of the window sets the buffer and the sample rate (`[so
 virtual devices change their rate too, and real devices keep theirs and are converted.
 
 Applications know a virtual device by the ID in the setup, so it can get another name while they use it.
+
+Plugins are looked for in the usual VST3 folders, and in `BUSMIX_VST3` if that's set. Each one is first tried in a
+program of its own; `plugins.toml`, next to the setup, remembers how that went until the plugin changes.
+`busmix-plugins` has to be next to the program that uses it. Not supported: VST2, instruments, side chains, plugins
+that aren't stereo, and Intel plugins on Apple silicon.
 
 `crates/ui/app/build.sh` makes `target/Busmix.app`. On the Mac the mixer goes on in the menu bar when its window is
 closed; `--background` starts it there. Sign it with a certificate (`SIGN=`), or macOS asks for the permissions again after
@@ -59,13 +72,15 @@ Windows makes a new output the default one. `default` in a configuration still m
 ## Building for Windows on a Mac
 
 `./build-windows.sh` uses the Windows SDK that cargo-xwin caches, and `lld-link`. The window (`build --release -p
-busmix-ui`) also needs shaders compiled once on Windows, by `tools/compile-shaders.ps1`, in `target/win/shaders`.
+busmix-ui -p busmix-plugin-host`) also needs shaders compiled once on Windows, by `tools/compile-shaders.ps1`, in `target/win/shaders`.
 
 ## Tests
 
-    cargo test --release                                             everything quick
+    cargo build --release && cargo test --release                    everything quick; the plugin tests need the build
+    cargo test --release -p busmix-io --test plugins -- --ignored real_plugins      all plugins of this computer
+    cargo test --release -p busmix-io --test plugins -- --ignored long_run          silent, with BUSMIX_ONLY="LoudMax"
     cargo test --release -p busmix-engine -- --ignored               24 simulated hours for 8 pairs of devices (2 minutes)
-    cargo test --release -p busmix-io -- --ignored                   unplugging, on the Mac's real output (silent)
+    cargo test --release -p busmix-io --test session -- --ignored    unplugging, on the Mac's real output (silent)
     BUSMIX_BUNDLE=$PWD/target/Busmix.driver cargo test -p busmix-mac-driver    the built driver, without installing it
     cargo test -p busmix-ui                                          the window, with a simulated mouse
     cargo test --release -p busmix-io --test virtual_devices -- --ignored      renaming devices in use. Replaces yours
