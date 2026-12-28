@@ -232,6 +232,8 @@ struct Supervisor {
     slots: [Slot; INPUTS + BUSES],
     master: Option<usize>,
     generation: u64,
+    /// The default input and output last seen that weren't our own
+    defaults: [Option<String>; 2],
 }
 
 fn resolve<'a>(devices: &'a [Device], wanted: &str, input: bool) -> Result<&'a Device> {
@@ -244,14 +246,32 @@ fn resolve<'a>(devices: &'a [Device], wanted: &str, input: bool) -> Result<&'a D
     };
     let device = found.ok_or("not connected")?;
     if device.own {
-        return Err("that's one of the mixer's own virtual devices".into());
+        return Err("that's one of the mixer's own virtual devices: choose a real one".into());
     }
     Ok(device)
 }
 
+/// Windows makes an output that has just appeared the default, and so may the user, to send everything to the mixer.
+/// The mixer itself must still play to a real one: the last default before that.
+fn real_defaults(devices: &mut [Device], last: &mut [Option<String>; 2]) {
+    fn flag(d: &mut Device, output: bool) -> &mut bool {
+        if output { &mut d.default_output } else { &mut d.default_input }
+    }
+    for output in [false, true] {
+        let last = &mut last[output as usize];
+        let Some(current) = devices.iter_mut().position(|d| *flag(d, output)) else { continue };
+        if !devices[current].own {
+            *last = Some(devices[current].id.clone());
+        } else if let Some(real) = devices.iter().position(|d| Some(&d.id) == last.as_ref()) {
+            *flag(&mut devices[current], output) = false;
+            *flag(&mut devices[real], output) = true;
+        }
+    }
+}
+
 impl Supervisor {
     fn new(shared: Arc<Shared>, patch: Patch) -> Self {
-        Self { shared, patch, slots: Default::default(), master: None, generation: 0 }
+        Self { shared, patch, slots: Default::default(), master: None, generation: 0, defaults: [None, None] }
     }
 
     fn run(mut self) {
@@ -268,7 +288,9 @@ impl Supervisor {
 
     fn step(&mut self) {
         let wants = lock(&self.shared.wants).clone();
-        let devices = platform::devices().unwrap_or_default();
+        let mut devices = platform::devices().unwrap_or_default();
+        real_defaults(&mut devices, &mut self.defaults);
+        let devices = devices;
         for (i, want) in wants.into_iter().enumerate() {
             if self.slots[i].want != want {
                 self.close(i);
@@ -438,5 +460,49 @@ impl Supervisor {
             buses: (INPUTS..INPUTS + BUSES).map(one).collect(),
             master: self.master.map(|m| m - INPUTS),
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn device(id: &str, own: bool, default: bool) -> Device {
+        Device {
+            id: id.into(),
+            name: format!("{id} name"),
+            inputs: 0,
+            outputs: 2,
+            rate: RATE,
+            default_input: false,
+            default_output: default,
+            own,
+        }
+    }
+    fn default(devices: &[Device]) -> Result<&str> {
+        resolve(devices, "default", false).map(|d| d.id.as_str())
+    }
+
+    #[test]
+    fn default_never_means_our_own_output() {
+        let mut last = [None, None];
+        let mut now = [device("speakers", false, true), device("busmix", true, false)];
+        real_defaults(&mut now, &mut last);
+        assert_eq!(default(&now), Ok("speakers"));
+        // ours becomes the default: keep the speakers
+        let mut now = [device("speakers", false, false), device("busmix", true, true), device("tv", false, false)];
+        real_defaults(&mut now, &mut last);
+        assert_eq!(default(&now), Ok("speakers"));
+        // the user chooses another real one
+        let mut now = [device("speakers", false, false), device("busmix", true, false), device("tv", false, true)];
+        real_defaults(&mut now, &mut last);
+        assert_eq!(default(&now), Ok("tv"));
+        // ours again, and the last real one is gone
+        let mut now = [device("speakers", false, false), device("busmix", true, true)];
+        real_defaults(&mut now, &mut last);
+        assert!(default(&now).is_err());
+        assert_eq!(resolve(&now, "speakers name", false).unwrap().id, "speakers");
+        assert!(resolve(&now, "busmix", false).is_err());
+        assert!(resolve(&now, "speakers", true).is_err(), "it has no inputs");
     }
 }

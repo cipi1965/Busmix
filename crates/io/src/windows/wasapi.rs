@@ -10,6 +10,7 @@ use std::sync::mpsc::{Receiver, Sender, channel, sync_channel};
 use std::thread::JoinHandle;
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::*;
 use windows::Win32::Media::Multimedia::WAVE_FORMAT_IEEE_FLOAT;
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, STGM_READ};
@@ -86,6 +87,25 @@ pub fn devices() -> Result<Vec<Device>> {
         }
     }
     Ok(devices)
+}
+
+/// A device's volume in dB with its range, and whether it's muted.
+pub fn volume(id: &str) -> Result<(f32, [f32; 3], bool)> {
+    unsafe {
+        let device = enumerator()?.GetDevice(&HSTRING::from(id)).map_err(|_| "not connected")?;
+        let volume: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None).map_err(at("IAudioEndpointVolume"))?;
+        let mut range = [0.0; 3];
+        let [least, most, step] = &mut range;
+        volume.GetVolumeRange(least, most, step).map_err(at("GetVolumeRange"))?;
+        let level = volume.GetMasterVolumeLevel().map_err(at("GetMasterVolumeLevel"))?;
+        Ok((level, range, volume.GetMute().map_err(at("GetMute"))?.as_bool()))
+    }
+}
+
+static RAW: AtomicBool = AtomicBool::new(false);
+/// Whether devices opened from now on skip Windows' own processing (such as noise suppression), if they can.
+pub fn raw(on: bool) {
+    RAW.store(on, Relaxed);
 }
 
 #[derive(Clone, Copy)]
@@ -236,6 +256,16 @@ unsafe fn initialize(device: &str, what: What) -> Result<(IAudioClient, Layout)>
         }
         let device = enumerator()?.GetDevice(&HSTRING::from(device)).map_err(|_| "not connected")?;
         let client: IAudioClient3 = device.Activate(CLSCTX_ALL, None).map_err(at("Activate"))?;
+        if RAW.load(Relaxed) {
+            let properties = AudioClientProperties {
+                cbSize: size_of::<AudioClientProperties>() as u32,
+                bIsOffload: false.into(),
+                eCategory: AudioCategory_Other,
+                Options: AUDCLNT_STREAMOPTIONS_RAW,
+            };
+            // Devices without a raw mode refuse: then it's recorded like everyone else does
+            let _ = client.SetClientProperties(&properties);
+        }
         let format = client.GetMixFormat().map_err(at("GetMixFormat"))?;
         let f = format.read_unaligned();
         let extended = || (&raw const (*format.cast::<WAVEFORMATEXTENSIBLE>()).SubFormat).read_unaligned();

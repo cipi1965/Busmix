@@ -17,7 +17,7 @@ fn device(wanted: &str, input: bool) -> Result<String> {
                 d.default_output
             }
         }
-        _ => d.id == wanted || d.name == wanted || d.name.contains(&format!("({wanted})")),
+        _ => d.id == wanted || d.name == wanted || d.name.ends_with(&format!("{wanted})")),
     });
     Ok(found.ok_or(format!("no device {wanted:?}"))?.id.clone())
 }
@@ -59,22 +59,31 @@ struct Heard {
     peak: AtomicU64,
     /// Seconds into the recording of the first few
     when: Mutex<Vec<f64>>,
+    /// Peak of each second, in dB
+    levels: Mutex<Vec<f64>>,
 }
 
-pub fn listen(name: &str, app: Option<&str>, hz: f64, settle: f64, seconds: f64) -> Result<()> {
+pub fn listen(name: &str, app: Option<&str>, hz: f64, db: f64, settle: f64, seconds: f64) -> Result<()> {
     let heard = Arc::new(Heard::default());
     let shared = heard.clone();
     let make = |rate: u32| -> busmix_io::InputFn {
         // each sample of a tone follows from the two before
         let k = 2.0 * (hz / rate as f64 * TAU).cos();
         let skip = (settle * rate as f64) as u64;
-        let (mut a, mut b, mut peak, mut n) = (0f64, 0f64, 0f64, 0u64);
+        let (mut a, mut b, mut peak, mut second, mut n) = (0f64, 0f64, 0f64, 0f64, 0u64);
         Box::new(move |frames, _| {
             for [x, _] in frames {
                 let x = *x as f64;
                 n += 1;
+                second = second.max(x.abs());
                 if n > skip / 2 {
                     peak = peak.max(x.abs());
+                }
+                if n % rate as u64 == 0 {
+                    if let Ok(mut levels) = shared.levels.try_lock() {
+                        levels.push((20.0 * second.max(1e-9).log10()).round());
+                    }
+                    second = 0.0;
                 }
                 if n > skip {
                     shared.frames.fetch_add(1, Relaxed);
@@ -106,6 +115,11 @@ pub fn listen(name: &str, app: Option<&str>, hz: f64, settle: f64, seconds: f64)
         20.0 * peak.max(1e-9).log10(),
         stream.activity.lost.load(Relaxed),
     );
+    println!("level each second: {:?}", heard.levels.lock().unwrap_or_else(|e| e.into_inner()));
+    let level = 20.0 * peak.max(1e-9).log10();
+    if peak > 0.0 && (level - db).abs() > 0.5 {
+        return Err(format!("the level is {level:.1} dB instead of {db}"));
+    }
     if peak == 0.0 {
         return Err("only silence: nothing plays, or recording isn't allowed".into());
     }

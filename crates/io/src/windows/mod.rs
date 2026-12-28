@@ -6,7 +6,7 @@ mod wasapi;
 
 pub use apps::apps;
 pub use virtual_usb::{open_virtual_microphone, open_virtual_output};
-pub use wasapi::{devices, open_app, open_input, open_output};
+pub use wasapi::{devices, open_app, open_input, open_output, raw, volume};
 
 use std::time::Duration;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};

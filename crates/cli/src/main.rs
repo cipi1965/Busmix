@@ -14,7 +14,7 @@ busmix run <file> [options]       run a mixer; Ctrl-C ends it
 
 For testing, a tone and a check that it arrives without gaps:
 busmix play <device> [--hz 997] [--db -20] [--wait 0] [--seconds <n>]
-busmix listen <device> [--hz 997] [--settle 3] [--seconds 10]
+busmix listen <device> [--hz 997] [--db -20] [--settle 3] [--seconds 10]
 busmix listen --app <application> ...
 A device is `default`, a name or an ID. See examples/ for configuration files.";
 
@@ -88,6 +88,11 @@ fn command() -> Result<()> {
                 if d.default_output {
                     notes.push("default output".into());
                 }
+                #[cfg(windows)]
+                if let Ok((db, [least, most, _], muted)) = platform::volume(&d.id) {
+                    let muted = if muted { ", muted" } else { "" };
+                    notes.push(format!("volume {db:.1} dB of {least:.0} to {most:.0}{muted}"));
+                }
                 println!("{}\n    {}\n    ID: {}", d.name, notes.join(", "), d.id);
             }
         }
@@ -113,12 +118,15 @@ fn command() -> Result<()> {
         }
         "listen" => {
             let hz = args.number("--hz")?.unwrap_or(997.0);
+            let db = args.number("--db")?.unwrap_or(-20.0);
             let settle = args.number("--settle")?.unwrap_or(3.0);
             let seconds = args.number("--seconds")?.unwrap_or(10.0);
             let app = args.text("--app")?;
+            #[cfg(windows)]
+            platform::raw(args.flag("--raw"));
             let device = if app.is_none() { args.next("device")? } else { String::new() };
             args.done()?;
-            tone::listen(&device, app.as_deref(), hz, settle, seconds)?;
+            tone::listen(&device, app.as_deref(), hz, db, settle, seconds)?;
         }
         _ => println!("{HELP}"),
     }

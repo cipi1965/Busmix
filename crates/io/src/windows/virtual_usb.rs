@@ -6,7 +6,7 @@ use busmix_engine::{Frame, MAX_BLOCK, now_ns};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 use usbip_audio::uac2::{Uac2Config, Uac2Device, Uac2Streams};
-use usbip_audio::{MonotonicClock, Server, usbip_exe};
+use usbip_audio::{IsoEndpoint, IsoTiming, MonotonicClock, Notifier, Server, Setup, Speed, UsbDevice, usbip_exe};
 
 const SCALE: f32 = i32::MAX as f32;
 /// A device that returns sooner than this can be invalidated by Windows while it's still removing the old one.
@@ -73,6 +73,60 @@ impl Uac2Streams for Streams {
     }
 }
 
+/// Makes a device call its microphone or speaker a line connector. Windows removes "noise" from what it takes for a
+/// microphone, which ruins music.
+struct Line<D>(D);
+
+/// Changes the terminals in a configuration descriptor, which may be cut short.
+fn line_terminals(mut configuration: Vec<u8>) -> Vec<u8> {
+    const LINE: [u8; 2] = 0x0603u16.to_le_bytes();
+    let mut at = 0;
+    while let Some(&length) = configuration.get(at).filter(|l| **l > 0) {
+        if let Some([_, 0x24, kind, _, low, high]) = configuration.get_mut(at..at + 6) {
+            let is = u16::from_le_bytes([*low, *high]);
+            // input terminals have 17 bytes and output terminals 12: others use the same numbers for something else
+            if (*kind, length, is) == (2, 17, 0x0201) || (*kind, length, is) == (3, 12, 0x0301) {
+                [*low, *high] = LINE;
+            }
+        }
+        at += length as usize;
+    }
+    configuration
+}
+
+impl<D: UsbDevice> UsbDevice for Line<D> {
+    fn configuration_descriptor(&self) -> Vec<u8> {
+        line_terminals(self.0.configuration_descriptor())
+    }
+    fn control(&self, setup: Setup, data: &[u8]) -> std::result::Result<Vec<u8>, i32> {
+        let answer = self.0.control(setup, data)?;
+        // GET_DESCRIPTOR, configuration
+        let configuration = (setup.request_type, setup.request, setup.value >> 8) == (0x80, 6, 2);
+        Ok(if configuration { line_terminals(answer) } else { answer })
+    }
+    fn speed(&self) -> Speed {
+        self.0.speed()
+    }
+    fn device_descriptor(&self) -> Vec<u8> {
+        self.0.device_descriptor()
+    }
+    fn iso_endpoint(&self, address: u8) -> Option<IsoEndpoint> {
+        self.0.iso_endpoint(address)
+    }
+    fn iso_out(&self, address: u8, timing: IsoTiming, packets: &[&[u8]]) {
+        self.0.iso_out(address, timing, packets)
+    }
+    fn iso_in(&self, address: u8, timing: IsoTiming, capacity: &[usize], data: &mut Vec<u8>) -> Vec<usize> {
+        self.0.iso_in(address, timing, capacity, data)
+    }
+    fn interrupt_endpoint(&self, address: u8) -> Option<Notifier> {
+        self.0.interrupt_endpoint(address)
+    }
+    fn interrupt_in(&self, address: u8, capacity: usize) -> Option<Vec<u8>> {
+        self.0.interrupt_in(address, capacity)
+    }
+}
+
 fn server() -> Result<&'static Server> {
     static SERVER: OnceLock<std::result::Result<Server, String>> = OnceLock::new();
     let server = SERVER.get_or_init(|| Server::start(0, Arc::new(MonotonicClock::new())).map_err(|e| e.to_string()));
@@ -109,20 +163,16 @@ impl Drop for Attached {
     }
 }
 
-fn open(cable: Cable, callback: Callback) -> Result<Stream> {
-    let exe = usbip_exe::find().ok_or("usbip-win2 isn't installed")?;
-    let last = removed()[index(cable)];
-    if let Some(left) = last.and_then(|t| PAUSE.checked_sub(t.elapsed())) {
-        std::thread::sleep(left);
-    }
+fn config(cable: Cable) -> Uac2Config {
     let (name, microphone) = (name(cable), matches!(cable, Cable::Microphone(_)));
-    let config = Uac2Config {
+    Uac2Config {
         vendor_id: 0x1209,
         // pid.codes' ID for private tests: a release needs its own
         product_id: 0x0001,
         bcd_device: 0x0100,
         manufacturer: "Busmix".into(),
-        serial: name.to_lowercase().replace(' ', "-"),
+        // Windows remembers a device's kind by it
+        serial: name.to_lowercase().replace(' ', "-") + "-line",
         product: name,
         sample_rate: RATE,
         playback_channels: if microphone { 0 } else { 2 },
@@ -131,12 +181,20 @@ fn open(cable: Cable, callback: Callback) -> Result<Stream> {
         capture_name: None,
         capture_connector: false,
         playback_volume: false,
-    };
+    }
+}
+
+fn open(cable: Cable, callback: Callback) -> Result<Stream> {
+    let exe = usbip_exe::find().ok_or("usbip-win2 isn't installed")?;
+    let last = removed()[index(cable)];
+    if let Some(left) = last.and_then(|t| PAUSE.checked_sub(t.elapsed())) {
+        std::thread::sleep(left);
+    }
     let activity = Arc::new(Activity::default());
     let streams = Streams { callback: Mutex::new((callback, scratch())), activity: activity.clone() };
     let server = server()?;
     let bus_id = format!("1-{}", index(cable) + 1);
-    server.add(&bus_id, Arc::new(Uac2Device::new(config, streams)?));
+    server.add(&bus_id, Arc::new(Line(Uac2Device::new(config(cable), streams)?)));
     let port = usbip_exe::attach(&exe, server.port(), &bus_id).inspect_err(|_| server.remove(&bus_id))?;
     let attached = Attached { exe, port, bus_id, cable };
     // Windows transfers audio only while an application uses the device
@@ -150,4 +208,27 @@ pub fn open_virtual_microphone(n: usize, make: impl FnOnce(u32) -> OutputFn) -> 
 /// Gets what applications play to one of our virtual outputs.
 pub fn open_virtual_output(n: usize, make: impl FnOnce(u32) -> InputFn) -> Result<Stream> {
     open(Cable::Output(n), Callback::Input(make(RATE)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminals_become_line_connectors_and_nothing_else_changes() {
+        for microphone in [true, false] {
+            let callback = Mutex::new((Callback::Input(Box::new(|_, _| ())), scratch()));
+            let streams = Streams { callback, activity: Default::default() };
+            let config = config(if microphone { Cable::Microphone(0) } else { Cable::Output(0) });
+            let device = Uac2Device::new(config, streams).unwrap();
+            let before = device.configuration_descriptor();
+            let after = Line(device).configuration_descriptor();
+            assert_eq!(before.len(), after.len());
+            let changed: Vec<_> = (0..before.len()).filter(|i| before[*i] != after[*i]).collect();
+            assert_eq!(changed.len(), 2, "{changed:?}");
+            assert_eq!(after[changed[0]..=changed[1]], [0x03, 0x06]);
+            // any cut must be harmless
+            (0..before.len()).for_each(|n| drop(line_terminals(before[..n].to_vec())));
+        }
+    }
 }
