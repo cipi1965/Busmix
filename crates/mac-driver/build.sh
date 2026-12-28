@@ -4,11 +4,11 @@
 set -eu
 cd "$(dirname "$0")/../.."
 export MACOSX_DEPLOYMENT_TARGET=14.2
-library=libbusmix_mac_driver.dylib libraries=""
+library=libbusmix_mac_driver.dylib libraries="" targets="${CARGO_TARGET_DIR:-target}"
 for target in aarch64-apple-darwin x86_64-apple-darwin; do
     if rustup target list --installed | grep -qx "$target"; then
         cargo build --quiet --release -p busmix-mac-driver --target "$target"
-        libraries="$libraries target/$target/release/$library"
+        libraries="$libraries $targets/$target/release/$library"
     else
         echo "Skipping $target: run 'rustup target add $target' to include it" >&2
     fi

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+    <title>Busmix VERSION</title>
+    <options customize="never" require-scripts="false" hostArchitectures="arm64,x86_64"/>
+    <domains enable_localSystem="true" enable_anywhere="false" enable_currentUserHome="false"/>
+    <volume-check><allowed-os-versions><os-version min="14.2"/></allowed-os-versions></volume-check>
+    <choices-outline><line choice="all"/></choices-outline>
+    <choice id="all" title="Busmix">
+        <pkg-ref id="dev.busmix.pkg.app"/>
+        <pkg-ref id="dev.busmix.pkg.driver"/>
+    </choice>
+    <pkg-ref id="dev.busmix.pkg.app" version="VERSION">app.pkg</pkg-ref>
+    <pkg-ref id="dev.busmix.pkg.driver" version="VERSION">driver.pkg</pkg-ref>
+    <pkg-ref id="dev.busmix.pkg.app"><must-close><app id="dev.busmix.app"/></must-close></pkg-ref>
+</installer-gui-script>

@@ -1,0 +1,5 @@
+#!/bin/sh
+# Core Audio loads drivers only when it starts. That stops all sound for a second or two, so only for another driver.
+cmp -s "/Library/Audio/Plug-Ins/HAL/Busmix.driver/Contents/MacOS/Busmix" "$INSTALLER_TEMP/busmix-driver-before" ||
+    killall coreaudiod
+exit 0

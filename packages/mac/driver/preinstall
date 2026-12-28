@@ -1,0 +1,4 @@
+#!/bin/sh
+# Remembers the driver that's there, for postinstall.
+cp "/Library/Audio/Plug-Ins/HAL/Busmix.driver/Contents/MacOS/Busmix" "$INSTALLER_TEMP/busmix-driver-before" 2>/dev/null
+exit 0

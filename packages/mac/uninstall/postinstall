@@ -1,0 +1,12 @@
+#!/bin/sh
+# Setups in ~/Library/Application Support/Busmix stay.
+driver=/Library/Audio/Plug-Ins/HAL/Busmix.driver
+rm -rf /Applications/Busmix.app
+if [ -d "$driver" ]; then
+    rm -rf "$driver"
+    killall coreaudiod
+fi
+for part in app driver uninstall; do
+    pkgutil --forget "dev.busmix.pkg.$part" >/dev/null 2>&1
+done
+exit 0

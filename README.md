@@ -95,6 +95,18 @@ of their buffers later, or a little more if theirs are smaller than the mixer's.
 `./build-windows.sh` uses the Windows SDK that cargo-xwin caches, and `lld-link`. The window (`build --release -p
 busmix-ui -p busmix-plugin-host`) also needs shaders compiled once on Windows, by `tools/compile-shaders.ps1`, in `target/win/shaders`.
 
+## Packages
+
+    SIGN="Developer ID Application: ..." SIGN_PACKAGE="Developer ID Installer: ..." NOTARY=<profile> packages/package-mac.sh
+    SIGN_HOST=<ssh name of a Windows computer> packages/package-windows.sh
+    packages/package-source.sh
+
+They end up in `target/packages`. The Mac's has the app and the driver for Apple and Intel Macs; another one removes both.
+Windows' has the window, the command line, the ASIO driver, and the official installer of usbip-win2 for computers that
+don't have it. Busmix uses its low-latency mode: the usual one of 0.9.8.1 can crash Windows
+([#209](https://github.com/vadimgrn/usbip-win2/issues/209)). Removing Busmix leaves setups and usbip-win2. Whoever gets a
+package has a right to the source archive.
+
 ## Tests
 
     cargo build --release && cargo test --release                    everything quick; the plugin tests need the build
@@ -112,7 +124,7 @@ busmix-ui -p busmix-plugin-host`) also needs shaders compiled once on Windows, b
 
 ## Not done yet
 
-changing the order of strips, plugins on strips with more than two channels, tray icon on Windows, VBAN, installers. A release for
+changing the order of strips, plugins on strips with more than two channels, tray icon on Windows, VBAN. A release for
 Windows needs its own USB product ID: the current one is for private tests.
 
 ## Licence

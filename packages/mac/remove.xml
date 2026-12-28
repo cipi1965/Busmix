@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+    <title>Remove Busmix</title>
+    <options customize="never" require-scripts="false" hostArchitectures="arm64,x86_64"/>
+    <domains enable_localSystem="true" enable_anywhere="false" enable_currentUserHome="false"/>
+    <choices-outline><line choice="all"/></choices-outline>
+    <choice id="all" title="Remove Busmix"><pkg-ref id="dev.busmix.pkg.uninstall"/></choice>
+    <pkg-ref id="dev.busmix.pkg.uninstall" version="VERSION">uninstall.pkg</pkg-ref>
+    <pkg-ref id="dev.busmix.pkg.uninstall"><must-close><app id="dev.busmix.app"/></must-close></pkg-ref>
+</installer-gui-script>

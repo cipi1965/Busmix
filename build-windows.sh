@@ -7,7 +7,7 @@ sdk="${XWIN_DIR:-$HOME/Library/Caches/cargo-xwin/xwin}"
 [ -d "$sdk/crt/lib/x86_64" ] || { echo "No Windows SDK in $sdk (set XWIN_DIR)" >&2; exit 1; }
 export LIB="$sdk/crt/lib/x86_64;$sdk/sdk/lib/um/x86_64;$sdk/sdk/lib/ucrt/x86_64"
 export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link
-export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS="-C target-feature=+crt-static -C link-arg=/IGNORE:4099"
+export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS="-C target-feature=+crt-static -C link-arg=/IGNORE:4099 ${REMAP:-}"
 # llvm-rc, for the prototype window's manifest
 export PATH="$PATH:/opt/homebrew/opt/llvm/bin"
 # GPUI's shaders, from tools/compile-shaders.ps1: only Windows can compile them
@@ -15,4 +15,4 @@ export GPUI_SHADERS_DIR="$PWD/target/win/shaders"
 [ $# -gt 0 ] || set -- build --release
 command=$1
 shift
-cargo "$command" --target x86_64-pc-windows-msvc --target-dir target/win "$@"
+cargo "$command" --target x86_64-pc-windows-msvc --target-dir "${CARGO_TARGET_DIR:-target/win}" "$@"
