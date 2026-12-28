@@ -3,6 +3,7 @@ name = "busmix-plugin-host"
 description = "Runs the mixer's plugins in a program of its own, so that the mixer goes on when one of them crashes"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [[bin]]

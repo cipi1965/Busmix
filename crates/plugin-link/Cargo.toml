@@ -3,6 +3,7 @@ name = "busmix-plugin-link"
 description = "What the mixer and the program that runs its plugins share: audio in shared memory, and messages"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [dependencies]

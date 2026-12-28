@@ -98,3 +98,9 @@ busmix-ui -p busmix-plugin-host`) also needs shaders compiled once on Windows, b
 
 more than two channels, changing the order of strips, tray icon on Windows, ASIO, VBAN, installers. A release for
 Windows needs its own USB product ID: the current one is for private tests.
+
+## Licence
+
+Copyright (C) 2026 Matteo Piccina. Busmix is free software under the [GNU General Public License, version 3](LICENSE), without any
+warranty. `tools/licences.py` writes the licences of the libraries in it, and stops at one that may not fit. The Companion
+module is a program of its own, under the MIT licence.

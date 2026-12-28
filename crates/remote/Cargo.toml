@@ -3,6 +3,7 @@ name = "busmix-remote"
 description = "Lets controllers such as Bitfocus Companion set the mixer over the network"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [dependencies]

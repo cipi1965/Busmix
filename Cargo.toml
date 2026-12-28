@@ -8,6 +8,7 @@ default-members = ["crates/cli", "crates/engine", "crates/io", "crates/mac-drive
 [workspace.package]
 version = "0.8.0"
 edition = "2024"
+license = "GPL-3.0-only"
 publish = false
 
 [profile.release]

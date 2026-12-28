@@ -14,6 +14,8 @@ cp crates/ui/app/Info.plist "$app/Contents/"
 cp "$targets/release/busmix-ui" "$app/Contents/MacOS/Busmix"
 cp "$targets/release/busmix-plugins" "$app/Contents/MacOS/"
 strip -x "$app/Contents/MacOS/Busmix" "$app/Contents/MacOS/busmix-plugins"
+cp LICENSE "$app/Contents/Resources/"
+tools/licences.py "$(rustc -vV | sed -n 's/^host: //p')" "$app/Contents/Resources/Libraries.txt"
 icons=$(mktemp -d)
 trap 'rm -rf "$icons"' EXIT
 mkdir "$icons/Busmix.iconset"

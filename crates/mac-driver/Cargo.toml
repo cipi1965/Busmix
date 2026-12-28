@@ -3,6 +3,7 @@ name = "busmix-mac-driver"
 description = "The macOS virtual devices: an AudioServerPlugIn that Core Audio loads"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [lib]
