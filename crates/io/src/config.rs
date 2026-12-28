@@ -1,5 +1,5 @@
-use crate::{Compressor, Equalizer, Gate, Result, old};
-use busmix_engine::{BUSES, INPUTS, SOURCES};
+use crate::{Compressor, Equalizer, Gate, Result, Shape, old};
+use busmix_engine::{BUSES, CHANNELS, Cell, Grid, INPUTS, Level, SOURCES};
 use busmix_plugin_link::Kind;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -26,6 +26,9 @@ fn is_default<T: Default + PartialEq>(value: &T) -> bool {
 #[serde(deny_unknown_fields)]
 pub struct Source {
     pub from: From,
+    /// Which of its channels are used, counted from 1: one is for both sides. Without any, the usual ones.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub channels: Vec<usize>,
     /// For an application: keep playing it directly too
     #[serde(default, skip_serializing_if = "is_default")]
     pub direct: bool,
@@ -37,7 +40,7 @@ pub struct Source {
 
 impl Source {
     pub fn new(from: From) -> Self {
-        Self { from, direct: false, gain: 0.0, mute: false }
+        Self { from, channels: vec![], direct: false, gain: 0.0, mute: false }
     }
 }
 
@@ -46,6 +49,43 @@ pub(crate) const PLUGINS: usize = 32;
 
 fn yes() -> bool {
     true
+}
+fn two() -> usize {
+    2
+}
+fn is_two(channels: &usize) -> bool {
+    *channels == 2
+}
+
+/// A channel of a strip, one of the bus it goes to, both counted from 1, and how loud it is there, in dB up to 0.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Crossing(pub usize, pub usize, pub f32);
+
+/// The crossings that are on
+pub(crate) fn crossings(grid: &Grid) -> Vec<Crossing> {
+    let all = (0..CHANNELS).flat_map(|from| (0..CHANNELS).map(move |to| (from, to)));
+    let on = all.map(|(from, to)| (from, to, grid.cell(from, to))).filter(|c| c.2.on);
+    on.map(|(from, to, cell)| Crossing(from + 1, to + 1, cell.db)).collect()
+}
+pub(crate) fn grid(crossings: &[Crossing]) -> Grid {
+    let mut grid = Grid::default();
+    crossings.iter().for_each(|Crossing(from, to, db)| grid.set(from - 1, to - 1, Cell { on: true, db: *db }));
+    grid
+}
+
+pub(crate) fn check_channels(channels: usize) -> Result<()> {
+    let fits = (2..=CHANNELS).step_by(2).any(|c| c == channels);
+    if fits { Ok(()) } else { Err(format!("a strip can have 2, 4, 6 or 8 channels, not {channels}")) }
+}
+/// Of a device
+pub(crate) fn check_chosen(channels: &[usize], strip: usize) -> Result<()> {
+    let known = channels.iter().all(|c| (1..=Shape::MOST).contains(c));
+    let once = (1..channels.len()).all(|i| !channels[..i].contains(&channels[i]));
+    if known && once && channels.len() <= strip {
+        Ok(())
+    } else {
+        Err(format!("{channels:?} can't be the channels of a device for a strip with {strip}"))
+    }
 }
 
 /// A plugin that a strip's sound goes through.
@@ -90,6 +130,9 @@ pub struct Input {
     #[serde(default, skip_serializing_if = "is_default")]
     pub number: u32,
     pub name: String,
+    /// How many it has: 2, 4, 6 or 8
+    #[serde(default = "two", skip_serializing_if = "is_two")]
+    pub channels: usize,
     #[serde(default, skip_serializing_if = "is_default")]
     pub gain: f32,
     #[serde(default, skip_serializing_if = "is_default")]
@@ -102,6 +145,9 @@ pub struct Input {
     /// How loud it is in them, in dB up to 0, by their IDs. Also remembered for others.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub levels: BTreeMap<String, f32>,
+    /// Which of its channels go to which of theirs, where that's not as usual, by their IDs. Others are off.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub grids: BTreeMap<String, Vec<Crossing>>,
     /// Its effects, in the order the sound goes through them
     #[serde(default, skip_serializing_if = "is_default")]
     pub gate: Gate,
@@ -123,11 +169,13 @@ impl Input {
             id,
             number: 0,
             name,
+            channels: 2,
             gain: 0.0,
             mute: false,
             solo: false,
             to: vec![],
             levels: BTreeMap::new(),
+            grids: BTreeMap::new(),
             gate: Gate::default(),
             equalizer: Equalizer::default(),
             compressor: Compressor::default(),
@@ -147,9 +195,15 @@ pub struct Bus {
     #[serde(default, skip_serializing_if = "is_default")]
     pub number: u32,
     pub name: String,
+    /// How many it has: 2, 4, 6 or 8
+    #[serde(default = "two", skip_serializing_if = "is_two")]
+    pub channels: usize,
     /// What it plays to: a device's ID or name, or `default`
     #[serde(default, skip_serializing_if = "is_default")]
     pub device: Option<String>,
+    /// Which of the device's channels, counted from 1: one gets both sides. Without any, the usual ones.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outputs: Vec<usize>,
     /// Whether applications see a virtual bus as a microphone with its name
     #[serde(default, skip_serializing_if = "is_default")]
     pub microphone: bool,
@@ -163,9 +217,33 @@ pub struct Bus {
     /// How loud it is in them, in dB up to 0, by their IDs. Also remembered for others.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub levels: BTreeMap<String, f32>,
+    /// Which of its channels go to which of theirs, where that's not as usual, by their IDs. Others are off.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub grids: BTreeMap<String, Vec<Crossing>>,
     /// What its sound goes through, before the fader
     #[serde(default, rename = "plugin", skip_serializing_if = "Vec::is_empty")]
     pub plugins: Vec<Plugin>,
+}
+
+impl Bus {
+    /// A virtual one that goes nowhere yet
+    pub fn new(id: String, name: String) -> Self {
+        Self {
+            id,
+            number: 0,
+            name,
+            channels: 2,
+            device: None,
+            outputs: vec![],
+            microphone: false,
+            gain: 0.0,
+            mute: false,
+            to: vec![],
+            levels: BTreeMap::new(),
+            grids: BTreeMap::new(),
+            plugins: vec![],
+        }
+    }
 }
 
 /// How the mixer runs.
@@ -289,8 +367,28 @@ impl Config {
             }
             plugins.iter().try_for_each(Plugin::check)?;
         }
+        let widths = self.inputs.iter().map(|i| i.channels).chain(self.buses.iter().map(|b| b.channels));
+        widths.into_iter().try_for_each(check_channels)?;
+        for input in &self.inputs {
+            input.sources.iter().try_for_each(|s| check_chosen(&s.channels, input.channels))?;
+        }
+        self.buses.iter().try_for_each(|b| check_chosen(&b.outputs, b.channels))?;
         let places: HashMap<&str, usize> = self.buses.iter().enumerate().map(|(i, b)| (b.id.as_str(), i)).collect();
         let place = |id: &String| places.get(id.as_str()).copied().ok_or(format!("there is no bus with the ID {id}"));
+        let grids = self.inputs.iter().map(|i| (&i.name, i.channels, &i.grids));
+        for (name, channels, grids) in grids.chain(self.buses.iter().map(|b| (&b.name, b.channels, &b.grids))) {
+            for (id, crossings) in grids {
+                let bus = &self.buses[place(id)?];
+                let fits = |Crossing(from, to, db): &Crossing| {
+                    (1..=channels).contains(from)
+                        && (1..=bus.channels).contains(to)
+                        && (Level::MIN_DB..=0.0).contains(db)
+                };
+                if !crossings.iter().all(fits) {
+                    return Err(format!("{name} and {} don't have all the channels it sends", bus.name));
+                }
+            }
+        }
         for input in &self.inputs {
             input.to.iter().chain(input.levels.keys()).try_for_each(|id| place(id).map(drop))?;
             if input.sources.iter().filter(|s| s.from == From::Output).count() > 1 {

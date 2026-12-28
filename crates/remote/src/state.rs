@@ -221,20 +221,31 @@ impl Strip {
     }
 }
 
-/// The loudest on each side since the last time, in dB, by strip
+/// The loudest on each channel since the last time, in dB, by strip
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Meters {
-    pub inputs: BTreeMap<String, [f32; 2]>,
-    pub buses: BTreeMap<String, [f32; 2]>,
+    pub inputs: BTreeMap<String, Vec<f32>>,
+    pub buses: BTreeMap<String, Vec<f32>>,
 }
 
 impl Meters {
     pub fn take(session: &Session) -> Self {
         let (layout, controls) = (session.layout(), session.controls());
-        let peaks = |l: &Level| l.take_remote_peaks().map(|p| round((20.0 * p.log10()).max(Level::MIN_DB)));
+        let peaks = |l: &Level, channels: usize| {
+            let peaks = l.take_remote_peaks().into_iter().take(channels);
+            peaks.map(|p| round((20.0 * p.log10()).max(Level::MIN_DB))).collect()
+        };
         Self {
-            inputs: layout.inputs.iter().map(|i| (input_id(i), peaks(&controls.inputs[i.index].level))).collect(),
-            buses: layout.buses.iter().map(|b| (bus_id(b), peaks(&controls.buses[b.index].level))).collect(),
+            inputs: layout
+                .inputs
+                .iter()
+                .map(|i| (input_id(i), peaks(&controls.inputs[i.index].level, i.channels)))
+                .collect(),
+            buses: layout
+                .buses
+                .iter()
+                .map(|b| (bus_id(b), peaks(&controls.buses[b.index].level, b.channels)))
+                .collect(),
         }
     }
 }

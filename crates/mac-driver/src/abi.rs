@@ -354,7 +354,7 @@ unsafe extern "C" fn will_do_io_operation(
     will: *mut u8,
     in_place: *mut u8,
 ) -> i32 {
-    let Some((input, _)) = objects::audio(device) else {
+    let Some((input, ..)) = objects::audio(device) else {
         return kAudioHardwareBadObjectError;
     };
     let does = operation == if input { READ } else { WRITE };
@@ -387,7 +387,7 @@ unsafe extern "C" fn do_io_operation(
     buffer: *mut c_void,
     _: *mut c_void,
 ) -> i32 {
-    let Some((input, ring)) = objects::audio(device) else {
+    let Some((input, pairs, ring)) = objects::audio(device) else {
         return kAudioHardwareBadObjectError;
     };
     if stream != device + 1 {
@@ -396,10 +396,10 @@ unsafe extern "C" fn do_io_operation(
     let (Some(cycle), false) = (unsafe { cycle.as_ref() }, buffer.is_null()) else {
         return ILLEGAL;
     };
-    let audio = unsafe { std::slice::from_raw_parts_mut(buffer.cast::<[f32; 2]>(), frames as usize) };
+    let audio = unsafe { std::slice::from_raw_parts_mut(buffer.cast::<[f32; 2]>(), frames as usize * pairs) };
     match operation {
-        READ if input => ring.read(cycle.input.mSampleTime as i64, audio),
-        WRITE if !input => ring.write(cycle.output.mSampleTime as i64, audio),
+        READ if input => ring.read(cycle.input.mSampleTime as i64, pairs, audio),
+        WRITE if !input => ring.write(cycle.output.mSampleTime as i64, pairs, audio),
         _ => return UNSUPPORTED,
     }
     0

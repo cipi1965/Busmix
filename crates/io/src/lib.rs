@@ -20,11 +20,11 @@ pub mod platform;
 pub use busmix_engine as engine;
 pub use busmix_plugin_link::{Kind, Plugin as FoundPlugin};
 pub use catalog::{Found, Unusable};
-pub use config::{Bus, Config, From, Input, Plugin, Sound, Source, new_id};
+pub use config::{Bus, Config, Crossing, From, Input, Plugin, Sound, Source, new_id};
 pub use effects::{Compressor, Equalizer, Gate};
 pub use plugins::{Condition, PluginPlace, PluginStatus, Strip};
 pub use session::{BusPlace, Goes, InputPlace, Layout, Session, SlotStatus, SourcePlace, Status};
-pub use stream::{Activity, InputFn, OutputFn, Stream};
+pub use stream::{Activity, InputFn, OutputFn, Shape, Stream};
 
 pub type Result<T> = std::result::Result<T, String>;
 
@@ -36,6 +36,9 @@ pub struct Device {
     /// Channels
     pub inputs: u32,
     pub outputs: u32,
+    /// Those for the left and right side, counted from 0
+    pub stereo_inputs: [usize; 2],
+    pub stereo_outputs: [usize; 2],
     pub rate: u32,
     pub default_input: bool,
     pub default_output: bool,
@@ -64,4 +67,6 @@ pub struct Cable {
     pub name: String,
     /// Applications record from it, rather than play to it
     pub microphone: bool,
+    /// 2, 4, 6 or 8
+    pub channels: usize,
 }

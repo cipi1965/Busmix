@@ -348,12 +348,15 @@ fn the_clock_runs_at_48_khz() {
 
 /// One IO operation at a sample time.
 fn io(id: u32, operation: u32, time: f64, audio: &mut [[f32; 2]]) -> i32 {
+    wide_io(id, operation, time, 1, audio)
+}
+fn wide_io(id: u32, operation: u32, time: f64, pairs: u32, audio: &mut [[f32; 2]]) -> i32 {
     let (d, i) = driver();
     let mut cycle: CycleInfo = unsafe { std::mem::zeroed() };
     cycle.input.mSampleTime = time;
     cycle.output.mSampleTime = time;
     let (mut will, mut in_place) = (0, 0);
-    let n = audio.len() as u32;
+    let n = audio.len() as u32 / pairs;
     unsafe {
         assert_eq!((i.will_do_io_operation)(d, id, 0, operation, &mut will, &mut in_place), 0);
         assert_eq!((i.begin_io_operation)(d, id, 0, operation, n, &cycle), 0);
@@ -399,6 +402,42 @@ fn audio_passes_through_every_cable_in_one_direction() {
         io(from, WRITE, 2e6 + 300.0, &mut [[0.25; 2]; 212]);
         io(to, READ, 2e6, &mut block);
         assert_eq!([block[255], block[256], block[299], block[300]], [[0.5; 2], [0.0; 2], [0.0; 2], [0.25; 2]]);
+    }
+}
+
+#[test]
+fn wide_cables_keep_every_channel() {
+    let _lease = lease();
+    let told_before = device("busmix:b1");
+    let text = "mic\tb1\tCall mic\t8\nmic\tb2\tRecording\nout\tin1\tMusic\t6\nout\tin2\tQuad\t4\n";
+    assert_eq!(set_text(text), 0);
+    assert_eq!(string(1, LIST), text);
+    assert_ne!(device("busmix:b1"), told_before, "applications must see that it's another device");
+    for (id, microphone, pairs) in [("b1", true, 4), ("b2", true, 1), ("in1", false, 3), ("in2", false, 2)] {
+        let (theirs, ours) = (device(&format!("busmix:{id}")), device(&format!("busmix:{id}:mixer")));
+        for id in [theirs, ours] {
+            let format: AudioStreamBasicDescription = value(id + 1, kAudioStreamPropertyVirtualFormat);
+            assert_eq!((format.mChannelsPerFrame, format.mBytesPerFrame), (2 * pairs, 8 * pairs));
+            let layout = read(id, kAudioDevicePropertyPreferredChannelLayout, GLOBAL).unwrap();
+            let words: Vec<u32> = layout.as_chunks().0.iter().map(|w| u32::from_ne_bytes(*w)).collect();
+            assert_eq!((words[2], words.len() as u32), (2 * pairs, 3 + 5 * 2 * pairs));
+            assert_eq!(value::<[u32; 2]>(id, kAudioDevicePropertyPreferredChannelsForStereo), [1, 2]);
+        }
+        let (from, to) = if microphone { (ours, theirs) } else { (theirs, ours) };
+        let sample = |t: usize| (0..pairs as usize).map(move |p| [(t * 8 + 2 * p) as f32, (t * 8 + 2 * p + 1) as f32]);
+        for start in (0..40_000).step_by(480) {
+            let mut block: Vec<_> = (start..start + 480).flat_map(sample).collect();
+            assert_eq!(wide_io(from, WRITE, 3e6 + start as f64, pairs, &mut block), 0);
+            // a little behind it, so that both cross the end of the buffer at different times
+            let Some(behind) = start.checked_sub(100) else { continue };
+            let mut heard = vec![[9.0; 2]; 480 * pairs as usize];
+            assert_eq!(wide_io(to, READ, 3e6 + behind as f64, pairs, &mut heard), 0);
+            assert!(heard.into_iter().eq((behind..behind + 480).flat_map(sample)), "{id} at {behind}");
+        }
+    }
+    for bad in ["mic\tb1\tx\t3\n", "mic\tb1\tx\t2\n", "mic\tb1\tx\t10\n", "mic\tb1\tx\t\n", "mic\tb1\tx\t4\t4\n"] {
+        assert_ne!(set_text(bad), 0, "{bad:?}");
+        assert_eq!(string(1, LIST), text);
     }
 }
 

@@ -64,19 +64,8 @@ pub fn parse(text: &str) -> Result<Option<Config>> {
     }
     let old: Old = toml::from_str(text).map_err(|e| e.to_string())?;
     let mut config = Config::default();
-    let bus = |name: &str| Bus {
-        number: 0,
-        // the IDs the virtual devices had then, so that applications keep them
-        id: name.to_lowercase(),
-        name: name.to_uppercase(),
-        device: None,
-        microphone: false,
-        gain: 0.0,
-        mute: false,
-        to: vec![],
-        levels: Default::default(),
-        plugins: vec![],
-    };
+    // the IDs the virtual devices had then, so that applications keep them
+    let bus = |name: &str| Bus::new(name.to_lowercase(), name.to_uppercase());
     for o in old.output {
         let device = o.device.ok_or(format!("{} has no device", o.bus))?;
         config.buses.push(Bus { device: Some(device), gain: o.gain, mute: o.mute, ..bus(&o.bus) });

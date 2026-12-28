@@ -64,18 +64,7 @@ fn routes_have_levels() {
 fn ids_are_new_each_time() {
     let ids: std::collections::HashSet<_> = (0..1000).map(|_| new_id()).collect();
     assert_eq!(ids.len(), 1000);
-    let bus = |id| Bus {
-        id,
-        number: 0,
-        name: "x".into(),
-        device: None,
-        microphone: true,
-        gain: 0.0,
-        mute: false,
-        to: vec![],
-        levels: Default::default(),
-        plugins: vec![],
-    };
+    let bus = |id| Bus { microphone: true, ..Bus::new(id, "x".into()) };
     let config = Config { buses: ids.into_iter().take(64).map(bus).collect(), ..Default::default() };
     assert_eq!(config.check(), Ok(()));
 }
@@ -133,4 +122,46 @@ fn strips_get_numbers() {
     assert_eq!(config.inputs.iter().map(|i| i.number).collect::<Vec<_>>(), [2, 1, 3]);
     assert_eq!(config.buses.iter().map(|b| b.number).collect::<Vec<_>>(), [1, 1, 4, 2]);
     assert_eq!(Config::parse(&toml::to_string(&config).unwrap()), Ok(config));
+}
+
+#[test]
+fn channels_and_grids_are_checked() {
+    let text = |input: &str, bus: &str| {
+        format!(
+            "[[input]]\nid = \"a\"\nname = \"A\"\n{input}\n[[bus]]\nid = \"b\"\nname = \"B\"\ndevice = \"d\"\n{bus}\n"
+        )
+    };
+    let source = |channels: &str| format!("source = [{{ from = {{ device = \"d\" }}, channels = {channels} }}]");
+    let good = [
+        ("channels = 8\nto = [\"b\"]\ngrids = { b = [[8, 1, -12.5], [1, 2, 0.0]] }", "outputs = [3, 4]"),
+        ("channels = 4\ngrids = { b = [] }", "channels = 6\noutputs = [1]"),
+        (&source("[64]"), "channels = 2"),
+    ];
+    for (input, bus) in good {
+        let config = Config::parse(&text(input, bus)).unwrap();
+        assert_eq!(Config::parse(&toml::to_string(&config).unwrap()).unwrap(), config);
+    }
+    let bad = [
+        ("channels = 3", ""),
+        ("channels = 10", ""),
+        ("", "channels = 0"),
+        ("", "outputs = [1, 2, 3]"),
+        ("", "outputs = [0]"),
+        ("", "outputs = [2, 2]"),
+        (&source("[65]"), ""),
+        (&source("[1, 2, 3, 4]"), ""),
+        ("grids = { b = [[3, 1, 0.0]] }", ""),
+        ("channels = 4\ngrids = { b = [[3, 3, 0.0]] }", ""),
+        ("grids = { b = [[0, 1, 0.0]] }", ""),
+        ("grids = { b = [[1, 1, 3.0]] }", ""),
+        ("grids = { b = [[1, 1, nan]] }", ""),
+        ("grids = { x = [[1, 1, 0.0]] }", ""),
+    ];
+    for (input, bus) in bad {
+        assert!(Config::parse(&text(input, bus)).is_err(), "{input} {bus}");
+    }
+    // setups from before have two channels everywhere, and are saved without a word about it
+    let plain = Config::parse(&text("", "")).unwrap();
+    assert_eq!((plain.inputs[0].channels, plain.buses[0].channels), (2, 2));
+    assert!(!toml::to_string(&plain).unwrap().contains("channels"));
 }

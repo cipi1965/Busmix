@@ -228,6 +228,8 @@ mod tests {
             name: name.into(),
             inputs,
             outputs: if inputs > 0 { 0 } else { 2 },
+            stereo_inputs: [0, 1],
+            stereo_outputs: [0, 1],
             rate: 48_000,
             default_input: false,
             default_output: false,
@@ -242,7 +244,7 @@ mod tests {
         let mut count = 0;
         let mut source = |from: &From| {
             count += 1;
-            SourcePlace { index: count - 1, from: from.clone(), direct: false }
+            SourcePlace { index: count - 1, from: from.clone(), channels: vec![], direct: false }
         };
         let mut input = |(index, all): (usize, &&[From])| {
             let sources = all.iter().map(&mut source).collect();
@@ -251,6 +253,7 @@ mod tests {
                 id: index.to_string(),
                 number: 0,
                 name: format!("Input {index}"),
+                channels: 2,
                 sources,
                 plugins: vec![],
             }
@@ -304,7 +307,9 @@ mod tests {
             index: 3,
             id: "x".into(),
             name: "X".into(),
+            channels: 2,
             goes: Goes::Device(d.into()),
+            outputs: vec![],
             plugins: vec![],
         };
         let devices = [device("4", "Speakers", 0, false), device("1", "Mic", 1, false)];

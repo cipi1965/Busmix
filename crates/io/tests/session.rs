@@ -1,6 +1,7 @@
 //! Sessions with devices that come and go. Everything played is silent.
 
-use busmix_io::{Bus, Config, From, Input, Session, SlotStatus, Sound, Source, new_id};
+use busmix_io::engine::{Cell, Grid};
+use busmix_io::{Bus, Config, Crossing, From, Input, Session, SlotStatus, Sound, Source, Strip, new_id};
 use std::time::{Duration, Instant};
 
 fn until(session: &Session, what: &str, ready: impl Fn(&Session) -> bool) {
@@ -63,18 +64,7 @@ fn everything_can_change_while_it_runs() {
     until(&session, "one is left", |s| near(peak(s, 0), LEVEL));
 
     // another input, through another bus
-    let bus = Bus {
-        id: new_id(),
-        number: 0,
-        name: "New".into(),
-        device: None,
-        microphone: false,
-        gain: 0.0,
-        mute: false,
-        to: vec!["b1".into()],
-        levels: Default::default(),
-        plugins: vec![],
-    };
+    let bus = Bus { to: vec!["b1".into()], ..Bus::new(new_id(), "New".into()) };
     let new = session.add_bus(&bus).unwrap();
     assert!(!session.controls().send_bus(0, new, true), "b1 goes to b0");
     // of another pitch: two of the same would add up or cancel, as chance has it
@@ -167,16 +157,8 @@ fn rate_and_buffer_change_while_it_runs() {
 fn there_is_room_for_many() {
     let session = Session::start(&Config::default(), None).unwrap();
     let bus = |n: usize| Bus {
-        id: format!("b{n}"),
-        number: 0,
-        name: format!("Bus {n}"),
-        device: None,
-        microphone: false,
-        gain: 0.0,
-        mute: false,
-        plugins: vec![],
-        levels: Default::default(),
         to: (n > 0).then(|| format!("b{}", n - 1)).into_iter().collect(),
+        ..Bus::new(format!("b{n}"), format!("Bus {n}"))
     };
     for round in 0..3 {
         let all: Vec<_> = (0..64).map(|n| session.add_bus(&bus(n)).unwrap()).collect();
@@ -193,6 +175,58 @@ fn there_is_room_for_many() {
         all.into_iter().rev().for_each(|b| session.remove_bus(b));
         assert_eq!(session.config(), Config::default());
     }
+}
+
+#[test]
+fn strips_get_wider_and_grids_change() {
+    let session = Session::start(&setup(&[TONE], &["", "to = [\"b0\"]"]), None).unwrap();
+    until(&session, "the tone arrives", |s| near(peak(s, 0), LEVEL));
+    let c = session.controls().clone();
+    let peaks = |bus: usize| {
+        c.buses[bus].level.take_peaks();
+        std::thread::sleep(Duration::from_millis(50));
+        c.buses[bus].level.take_peaks().map(|p| (p / LEVEL * 10.0).round() / 10.0)
+    };
+    session.set_channels(Strip::Input(0), 8).unwrap();
+    session.set_channels(Strip::Bus(0), 6).unwrap();
+    until(&session, "a source with 2 fills the first 2", |_| peaks(0) == [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    let mut grid = Grid::default();
+    grid.set(0, 5, Cell { on: true, db: 0.0 });
+    grid.set(1, 2, Cell { on: true, db: -6.0 });
+    c.inputs[0].routes.set_grid(0, Some(grid));
+    until(&session, "they go elsewhere", |_| peaks(0) == [0.0, 0.0, 0.5, 0.0, 0.0, 1.0, 0.0, 0.0]);
+    let saved = session.config();
+    assert_eq!(saved.inputs[0].grids["b0"], [Crossing(1, 6, 0.0), Crossing(2, 3, -6.0)]);
+    assert_eq!((saved.inputs[0].channels, saved.buses[0].channels, saved.buses[1].channels), (8, 6, 2));
+    let text = toml::to_string(&saved).unwrap();
+    assert_eq!(Config::parse(&text).unwrap(), saved, "{text}");
+    let copy = session.duplicate_bus(0).unwrap();
+    assert_eq!(c.inputs[0].routes.grid(copy), Some(grid));
+    until(&session, "so does its copy", |_| peaks(copy) == [0.0, 0.0, 0.5, 0.0, 0.0, 1.0, 0.0, 0.0]);
+    // started again with it
+    let again = Session::start(&saved, None).unwrap();
+    assert_eq!(again.config(), saved);
+    drop(again);
+    // other channels: as usual again, but only where it was
+    session.set_channels(Strip::Bus(0), 2).unwrap();
+    until(&session, "as before", |_| peaks(0) == [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    assert!(c.inputs[0].routes.grid(0).is_none() && c.inputs[0].routes.grid(copy).is_some());
+    for bad in [0, 1, 3, 10] {
+        assert!(session.set_channels(Strip::Bus(0), bad).is_err());
+    }
+    let source = session.layout().inputs[0].sources[0].index;
+    assert!(session.set_source_channels(source, &[3, 3]).is_err());
+    assert!(session.set_source_channels(source, &[0]).is_err());
+    session.set_source_channels(source, &[2, 5]).unwrap();
+    until(&session, "what isn't there is said", |s| {
+        s.status().sources[source].problem.as_deref() == Some("the device has no input 5")
+    });
+    until(&session, "and silent", |_| peaks(0)[..2] == [1.0, 0.0]);
+    session.set_source_channels(source, &[1]).unwrap();
+    until(&session, "one is for both sides", |s| {
+        peaks(0)[..2] == [1.0, 1.0] && s.status().sources[source].problem.is_none()
+    });
+    assert_eq!(session.status().sources[source].opened, 1, "it ran all the time");
 }
 
 #[test]
@@ -298,6 +332,33 @@ mod unplugging {
         for (b, a) in before.sources.iter().chain(&before.buses).zip(after.sources.iter().chain(&after.buses)) {
             assert_eq!(b.glitches, a.glitches, "{a:?}");
         }
+    }
+
+    /// Buses on the same device, which is opened once.
+    #[test]
+    #[ignore = "opens the Mac's default output (silently)"]
+    fn buses_share_a_device() {
+        let _one = Fake::plug_in("busmix-test-4");
+        let bus = |more: &str| format!("device = \"busmix-test-4\"\nmute = true\n{more}");
+        let config = setup(&[TONE], &[&bus("outputs = [1]"), &bus("outputs = [2]"), &bus("")]);
+        let session = Session::start(&config, None).unwrap();
+        let all = |s: &Session| (0..3).all(|b| running(&s.status().buses[b]));
+        until(&session, "all run", all);
+        let status = session.status();
+        assert_eq!(status.master, Some(0));
+        assert_eq!(
+            status.buses[..3].iter().map(|b| b.using.clone()).collect::<Vec<_>>(),
+            [vec![1], vec![2], vec![1, 2]]
+        );
+        assert!(status.buses[..3].iter().all(|b| b.frames.abs_diff(status.buses[0].frames) == 0 && b.delay_ms == 0.0));
+        // without the first one, the others go on undisturbed
+        session.remove_bus(0);
+        until(&session, "the clock is another's", |s| s.status().master == Some(1));
+        session.set_bus_outputs(1, &[2, 1]).unwrap();
+        until(&session, "sides are swapped", |s| s.status().buses[1].using == [2, 1]);
+        let after = session.status();
+        assert_eq!((after.buses[1].opened, after.buses[1].glitches, after.buses[2].opened), (1, 0, 1));
+        assert!(after.buses[1].frames > status.buses[1].frames);
     }
 
     /// How each size does with the real default output, and one that follows it.

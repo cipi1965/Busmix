@@ -1,4 +1,4 @@
-use busmix_io::engine::Level;
+use busmix_io::engine::{CHANNELS, Level};
 use busmix_io::files::Only;
 use busmix_io::{Config, Result, Session, SlotStatus, platform};
 use busmix_remote::{Remote, Settings};
@@ -17,8 +17,8 @@ busmix run <file> [options]       run a mixer; Ctrl-C ends it, and its virtual d
     --remote                      let controllers connect, as remote.toml in Busmix's folder says
 
 For testing, a tone and a check that it arrives without gaps:
-busmix play <device> [--hz 997] [--db -20] [--wait 0] [--seconds <n>]
-busmix listen <device> [--hz 997] [--db -20] [--settle 3] [--seconds 10]
+busmix play <device> [--hz 997] [--apart 0] [--db -20] [--wait 0] [--seconds <n>]
+busmix listen <device> [--hz 997] [--apart 0] [--db -20] [--settle 3] [--seconds 10]
 busmix listen --app <application> ...
 A device is `default`, a name or an ID. See examples/ for configuration files.";
 
@@ -118,15 +118,14 @@ fn command() -> Result<()> {
             run(&config, busmix_io::files::only_one()?, seconds, plain, remote)?;
         }
         "play" => {
-            let (hz, db) = (args.number("--hz")?.unwrap_or(997.0), args.number("--db")?.unwrap_or(-20.0));
+            let tones = tones(&mut args)?;
             let (delay, seconds) = (args.number("--wait")?.unwrap_or(0.0), args.number("--seconds")?);
             let device = args.next("device")?;
             args.done()?;
-            tone::play(&device, hz, db, delay, seconds)?;
+            tone::play(&device, tones, delay, seconds)?;
         }
         "listen" => {
-            let hz = args.number("--hz")?.unwrap_or(997.0);
-            let db = args.number("--db")?.unwrap_or(-20.0);
+            let tones = tones(&mut args)?;
             let settle = args.number("--settle")?.unwrap_or(3.0);
             let seconds = args.number("--seconds")?.unwrap_or(10.0);
             let app = args.text("--app")?;
@@ -134,7 +133,7 @@ fn command() -> Result<()> {
             platform::raw(args.flag("--raw"));
             let device = if app.is_none() { args.next("device")? } else { String::new() };
             args.done()?;
-            tone::listen(&device, app.as_deref(), hz, db, settle, seconds)?;
+            tone::listen(&device, app.as_deref(), tones, settle, seconds)?;
         }
         _ => println!("{HELP}"),
     }
@@ -145,9 +144,17 @@ fn db(peak: f32) -> f32 {
     (20.0 * peak.log10()).max(-99.0)
 }
 
-fn meter(peaks: [f32; 2]) -> String {
+fn tones(args: &mut Args) -> Result<tone::Tones> {
+    Ok(tone::Tones {
+        hz: args.number("--hz")?.unwrap_or(997.0),
+        apart: args.number("--apart")?.unwrap_or(0.0),
+        db: args.number("--db")?.unwrap_or(-20.0),
+    })
+}
+
+fn meter(peaks: &[f32]) -> String {
     const WIDTH: f32 = 24.0;
-    let peak = db(peaks[0].max(peaks[1]));
+    let peak = db(peaks.iter().fold(0.0, |a, b| a.max(*b)));
     let full = ((peak - Level::MIN_DB) / -Level::MIN_DB * WIDTH).clamp(0.0, WIDTH) as usize;
     format!("{:<24} {peak:>5.1} dB", "█".repeat(full))
 }
@@ -201,7 +208,9 @@ fn run(config: &Config, only: Only, seconds: Option<f64>, plain: bool, remote: b
     while wait(every, end) {
         let (layout, status, controls) = (session.layout(), session.status(), session.controls());
         let mut text = String::new();
-        let mut line = |name: &str, peaks, about: &str| text += &format!("{name:<20.20} {}  {about}\n", meter(peaks));
+        let mut line = |name: &str, peaks: [f32; CHANNELS], about: &str| {
+            text += &format!("{name:<20.20} {}  {about}\n", meter(&peaks))
+        };
         for i in &layout.inputs {
             line(&i.name, controls.inputs[i.index].level.take_peaks(), "");
             for s in &i.sources {

@@ -1,9 +1,30 @@
 //! What every kind of audio stream has in common.
 
-use busmix_engine::{Frame, MAX_BLOCK};
+use busmix_engine::{DEVICE_PAIRS, Frame, MAX_BLOCK};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
+
+/// How a stream's blocks look.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Shape {
+    pub rate: u32,
+    /// Those of the device, at most [`Shape::MOST`]
+    pub channels: usize,
+}
+
+impl Shape {
+    pub const MOST: usize = 2 * DEVICE_PAIRS;
+
+    pub fn new(rate: u32, channels: usize) -> Self {
+        Self { rate, channels: channels.clamp(1, Self::MOST) }
+    }
+    /// How many follow one another in a block for each frame. With an odd number of channels, the last has an empty
+    /// place beside it.
+    pub fn pairs(self) -> usize {
+        self.channels.div_ceil(2)
+    }
+}
 
 /// Gets each block recorded, on an audio thread, with the time in nanoseconds ([`busmix_engine::now_ns`]).
 pub type InputFn = Box<dyn FnMut(&[Frame], u64) + Send>;
@@ -24,8 +45,9 @@ pub struct Activity {
 }
 
 impl Activity {
-    pub(crate) fn input(&self, frames: &[Frame]) {
-        self.frames.fetch_add(frames.len() as u64, Relaxed);
+    /// With so many pairs for each frame
+    pub(crate) fn input(&self, frames: &[Frame], pairs: usize) {
+        self.frames.fetch_add((frames.len() / pairs) as u64, Relaxed);
         if !self.heard.load(Relaxed) && frames.iter().any(|f| *f != [0.0; 2]) {
             self.heard.store(true, Relaxed);
         }
@@ -43,7 +65,7 @@ pub(crate) trait Backend: Send {
 
 /// A running stream.
 pub struct Stream {
-    pub rate: u32,
+    pub shape: Shape,
     /// Frames in each block, and the fewest and most the device can have. 0 if that isn't the device's to say.
     pub block: u32,
     pub blocks: [u32; 2],
@@ -54,8 +76,8 @@ pub struct Stream {
 }
 
 impl Stream {
-    pub(crate) fn new(rate: u32, activity: Arc<Activity>, backend: Box<dyn Backend>) -> Self {
-        Self { rate, block: 0, blocks: [0; 2], activity, backend, last: (0, Instant::now()), may_idle: false }
+    pub(crate) fn new(shape: Shape, activity: Arc<Activity>, backend: Box<dyn Backend>) -> Self {
+        Self { shape, block: 0, blocks: [0; 2], activity, backend, last: (0, Instant::now()), may_idle: false }
     }
     pub(crate) fn blocks(mut self, block: u32, least: u32, most: u32) -> Self {
         (self.block, self.blocks) = (block, [least, most]);
@@ -78,6 +100,7 @@ impl Stream {
     }
 }
 
-pub(crate) fn scratch() -> Box<[Frame]> {
-    vec![[0.0; 2]; MAX_BLOCK].into()
+/// Room for the largest block
+pub(crate) fn scratch(pairs: usize) -> Box<[Frame]> {
+    vec![[0.0; 2]; MAX_BLOCK * pairs].into()
 }

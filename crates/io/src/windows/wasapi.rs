@@ -1,7 +1,7 @@
 //! Shared-mode streams: devices, and what one application plays (Windows 10 2004 and later).
 
 use super::{Handle, at, audio_thread, com};
-use crate::stream::{Activity, Backend, InputFn, OutputFn, Stream, scratch};
+use crate::stream::{Activity, Backend, InputFn, OutputFn, Shape, Stream, scratch};
 use crate::{Device, Result, Sound};
 use busmix_engine::{Frame, MAX_BLOCK, now_ns};
 use std::sync::Arc;
@@ -93,6 +93,8 @@ pub fn devices() -> Result<Vec<Device>> {
                     built_in: false,
                     inputs: if input { channels } else { 0 },
                     outputs: if input { 0 } else { channels },
+                    stereo_inputs: [0, 1],
+                    stereo_outputs: [0, 1],
                     default_input: input && default.as_ref() == Some(&id),
                     default_output: !input && default.as_ref() == Some(&id),
                     id,
@@ -114,6 +116,7 @@ pub struct Endpoint {
     pub name: String,
     /// The path of the whole USB device, which ends with its serial number
     pub usb_device: String,
+    pub channels: u32,
     pub rate: u32,
 }
 
@@ -128,8 +131,14 @@ pub fn own_endpoints() -> Result<Vec<Endpoint>> {
         // after `{1}.`
         let path = path.split_once('.').map_or(path.as_str(), |(_, p)| p);
         let format = unsafe { store.GetValue(&DEVICE_FORMAT) }.ok()?;
-        let rate = device_format(&format).map_or(0, |(_, rate)| rate);
-        Some(Endpoint { id: id(&device)?, name: text(&PKEY_Device_DeviceDesc)?, usb_device: parent(path)?, rate })
+        let (channels, rate) = device_format(&format).unwrap_or_default();
+        Some(Endpoint {
+            id: id(&device)?,
+            name: text(&PKEY_Device_DeviceDesc)?,
+            usb_device: parent(path)?,
+            channels,
+            rate,
+        })
     };
     let count = unsafe { list.GetCount() }.map_err(at("GetCount"))?;
     Ok((0..count).filter_map(endpoint).collect())
@@ -178,7 +187,7 @@ pub fn rename(id: &str, name: &str) -> Result<()> {
 }
 
 /// Changes the rate Windows runs a device at. It also remembers this for the next time.
-pub fn set_rate(id: &str, rate: u32) -> Result<()> {
+pub fn set_format(id: &str, channels: usize, rate: u32) -> Result<()> {
     unsafe {
         let device = enumerator()?.GetDevice(&HSTRING::from(id)).map_err(|_| "not connected")?;
         let store = device.OpenPropertyStore(STGM_READ).map_err(at("OpenPropertyStore"))?;
@@ -188,8 +197,14 @@ pub fn set_rate(id: &str, rate: u32) -> Result<()> {
         if blob.kind != VT_BLOB || blob.data.is_null() || blob.size as usize != size_of_val(&format) {
             return Err("the device's format isn't known".into());
         }
-        // all but the rate stays
+        // all the rest stays
         std::ptr::copy_nonoverlapping(blob.data, (&raw mut format).cast(), size_of_val(&format));
+        if format.Format.nChannels as usize != channels {
+            format.Format.nChannels = channels as u16;
+            format.Format.nBlockAlign = format.Format.nChannels * format.Format.wBitsPerSample / 8;
+            // in order, without saying where they are, as the device does
+            format.dwChannelMask = if channels == 2 { 3 } else { 0 };
+        }
         format.Format.nSamplesPerSec = rate;
         format.Format.nAvgBytesPerSec = rate * format.Format.nBlockAlign as u32;
         // Windows mixes in floating point
@@ -202,7 +217,7 @@ pub fn set_rate(id: &str, rate: u32) -> Result<()> {
         let config: IPolicyConfig = CoCreateInstance(&POLICY_CONFIG, None, CLSCTX_ALL).map_err(at("PolicyConfig"))?;
         let id = HSTRING::from(id);
         let (format, mix) = ((&raw const format).cast(), (&raw const mix).cast());
-        config.set_device_format(PCWSTR(id.as_ptr()), format, mix).ok().map_err(at("changing the sample rate"))
+        config.set_device_format(PCWSTR(id.as_ptr()), format, mix).ok().map_err(at("changing the format"))
     }
 }
 
@@ -268,7 +283,7 @@ impl Drop for Running {
     }
 }
 
-fn open(device: &str, what: What, sound: Sound, make: impl FnOnce(u32) -> Callback) -> Result<Stream> {
+fn open(device: &str, what: What, sound: Sound, make: impl FnOnce(Shape) -> Callback) -> Result<Stream> {
     let (stop, activity) = (Arc::new(AtomicBool::new(false)), Arc::new(Activity::default()));
     let (send_opened, opened) = channel();
     let (send_callback, callback) = channel();
@@ -280,30 +295,30 @@ fn open(device: &str, what: What, sound: Sound, make: impl FnOnce(u32) -> Callba
     let mut running = Running { stop, thread: Some(thread.map_err(|e| e.to_string())?), process: None };
     // the thread ends early only with an error
     let failed = |mut r: Running| r.finish().err().unwrap_or("the device didn't start".into());
-    let Ok((rate, [block, least, most])) = opened.recv() else { return Err(failed(running)) };
-    let _ = send_callback.send(make(rate));
+    let Ok((shape, [block, least, most])) = opened.recv() else { return Err(failed(running)) };
+    let _ = send_callback.send(make(shape));
     if started.recv().is_err() {
         return Err(failed(running));
     }
     if let What::App(process) = what {
         running.process = super::apps::watch(process);
     }
-    let stream = Stream::new(rate, activity, Box::new(running)).blocks(block, least, most);
+    let stream = Stream::new(shape, activity, Box::new(running)).blocks(block, least, most);
     // Windows sends nothing while the application plays nothing
     Ok(if matches!(what, What::App(_)) { stream.may_idle() } else { stream })
 }
 
-pub fn open_input(id: &str, sound: Sound, make: impl FnOnce(u32) -> InputFn) -> Result<Stream> {
-    open(id, What::Input, sound, |rate| Callback::Input(make(rate)))
+pub fn open_input(id: &str, sound: Sound, make: impl FnOnce(Shape) -> InputFn) -> Result<Stream> {
+    open(id, What::Input, sound, |shape| Callback::Input(make(shape)))
 }
-pub fn open_output(id: &str, sound: Sound, make: impl FnOnce(u32) -> OutputFn) -> Result<Stream> {
-    open(id, What::Output, sound, |rate| Callback::Output(make(rate)))
+pub fn open_output(id: &str, sound: Sound, make: impl FnOnce(Shape) -> OutputFn) -> Result<Stream> {
+    open(id, What::Output, sound, |shape| Callback::Output(make(shape)))
 }
 /// Records what an application plays. Windows can't mute the original, so `mute` changes nothing: to hear an
 /// application only through the mixer, let it play to one of the virtual outputs.
-pub fn open_app(app: &str, _mute: bool, sound: Sound, make: impl FnOnce(u32) -> InputFn) -> Result<Stream> {
+pub fn open_app(app: &str, _mute: bool, sound: Sound, make: impl FnOnce(Shape) -> InputFn) -> Result<Stream> {
     let process = super::apps::find(app).ok_or("not running")?;
-    open("", What::App(process), sound, |rate| Callback::Input(make(rate)))
+    open("", What::App(process), sound, |shape| Callback::Input(make(shape)))
 }
 
 #[implement(IActivateAudioInterfaceCompletionHandler)]
@@ -345,7 +360,6 @@ fn activate_app(process: u32) -> Result<IAudioClient> {
     }
 }
 
-/// The two channels to use; one is used for both sides.
 struct Layout {
     channels: usize,
     rate: u32,
@@ -420,7 +434,7 @@ fn run(
     (what, sound): (What, Sound),
     stop: &AtomicBool,
     activity: &Activity,
-    opened: Sender<(u32, [u32; 3])>,
+    opened: Sender<(Shape, [u32; 3])>,
     callback: Receiver<Callback>,
     started: Sender<()>,
 ) -> Result<()> {
@@ -430,8 +444,10 @@ fn run(
         let (client, layout) = initialize(device, what, sound)?;
         let event = Handle(CreateEventW(None, false, false, None).map_err(at("CreateEvent"))?);
         client.SetEventHandle(event.0).map_err(at("SetEventHandle"))?;
-        let _ = opened.send((layout.rate, layout.blocks));
-        let mut block = scratch();
+        // what's beyond the most it can have is left out
+        let shape = Shape::new(layout.rate, layout.channels);
+        let _ = opened.send((shape, layout.blocks));
+        let mut block = scratch(shape.pairs());
         match callback.recv().map_err(|_| "cancelled")? {
             Callback::Input(mut f) => {
                 let capture: IAudioCaptureClient = client.GetService().map_err(at("GetService"))?;
@@ -440,7 +456,7 @@ fn run(
                 let mut first = true;
                 while !stop.load(Relaxed) {
                     wait(event.0);
-                    record(&capture, &layout, &mut block, activity, &mut f, &mut first)?;
+                    record(&capture, (&layout, shape), &mut block, activity, &mut f, &mut first)?;
                 }
             }
             Callback::Output(mut f) => {
@@ -458,7 +474,7 @@ fn run(
                         // it had nothing left to play
                         activity.lost.fetch_add(1, Relaxed);
                     }
-                    play(&render, free as usize, &layout, &mut block, activity, &mut f)?;
+                    play(&render, free as usize, (&layout, shape), &mut block, activity, &mut f)?;
                 }
             }
         }
@@ -472,7 +488,7 @@ unsafe fn wait(event: HANDLE) {
 
 unsafe fn record(
     capture: &IAudioCaptureClient,
-    layout: &Layout,
+    (layout, shape): (&Layout, Shape),
     block: &mut [Frame],
     activity: &Activity,
     f: &mut InputFn,
@@ -490,17 +506,20 @@ unsafe fn record(
             *first = false;
             let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
             let (data, n) = (data.cast::<f32>().cast_const(), layout.channels);
-            let right = 1.min(n - 1);
             let mut done = 0;
             while done < frames as usize {
-                let block = &mut block[..(frames as usize - done).min(MAX_BLOCK)];
-                for (i, frame) in block.iter_mut().enumerate() {
-                    let at = data.add((done + i) * n);
-                    *frame = if silent { [0.0; 2] } else { [*at, *at.add(right)] };
+                let count = (frames as usize - done).min(MAX_BLOCK);
+                let block = &mut block[..count * shape.pairs()];
+                block.fill([0.0; 2]);
+                if !silent {
+                    for (i, frame) in block.chunks_exact_mut(shape.pairs()).enumerate() {
+                        let from = std::slice::from_raw_parts(data.add((done + i) * n), shape.channels);
+                        frame.as_flattened_mut()[..shape.channels].copy_from_slice(from);
+                    }
                 }
-                activity.input(block);
+                activity.input(block, shape.pairs());
                 f(block, now);
-                done += block.len();
+                done += count;
             }
             capture.ReleaseBuffer(frames).map_err(at("ReleaseBuffer"))?;
         }
@@ -511,7 +530,7 @@ unsafe fn record(
 unsafe fn play(
     render: &IAudioRenderClient,
     frames: usize,
-    layout: &Layout,
+    (layout, shape): (&Layout, Shape),
     block: &mut [Frame],
     activity: &Activity,
     f: &mut OutputFn,
@@ -524,18 +543,15 @@ unsafe fn play(
         let (now, n) = (now_ns(), layout.channels);
         let mut done = 0;
         while done < frames {
-            let block = &mut block[..(frames - done).min(MAX_BLOCK)];
+            let count = (frames - done).min(MAX_BLOCK);
+            let block = &mut block[..count * shape.pairs()];
             f(block, now);
-            for (i, [l, r]) in block.iter().enumerate() {
-                let at = std::slice::from_raw_parts_mut(data.add((done + i) * n), n);
-                at.fill(0.0);
-                if n == 1 {
-                    at[0] = (l + r) * 0.5;
-                } else {
-                    (at[0], at[1]) = (*l, *r);
-                }
+            for (i, frame) in block.chunks_exact(shape.pairs()).enumerate() {
+                let to = std::slice::from_raw_parts_mut(data.add((done + i) * n), n);
+                to[..shape.channels].copy_from_slice(&frame.as_flattened()[..shape.channels]);
+                to[shape.channels..].fill(0.0);
             }
-            done += block.len();
+            done += count;
         }
         activity.output(frames);
         render.ReleaseBuffer(frames as u32, 0).map_err(at("ReleaseBuffer"))

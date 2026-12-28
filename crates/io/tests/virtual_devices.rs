@@ -36,12 +36,13 @@ impl App {
     fn new(device: &str) -> Self {
         let wrong = Arc::new(AtomicU64::new(0));
         let count = wrong.clone();
-        let stream = platform::open_input(device, Sound::default(), |rate| {
+        let stream = platform::open_input(device, Sound::default(), |shape| {
+            let (rate, pairs) = (shape.rate, shape.pairs());
             // each sample of a tone follows from the two before
             let k = 2.0 * (HZ as f64 / rate as f64 * std::f64::consts::TAU).cos();
             let (mut a, mut b, mut n) = (0f64, 0f64, 0u64);
             Box::new(move |frames, _| {
-                for [x, _] in frames {
+                for [x, _] in frames.iter().step_by(pairs) {
                     let x = *x as f64;
                     n += 1;
                     if n > rate as u64 && (x - k * a + b).abs() > 1e-3 || n > rate as u64 && a == 0.0 && b == 0.0 {
@@ -62,18 +63,7 @@ impl App {
 #[test]
 #[ignore = "replaces the virtual devices of this computer"]
 fn devices_follow_the_setup_while_in_use() {
-    let microphone = |id: &str, name: &str| Bus {
-        id: id.into(),
-        number: 0,
-        name: name.into(),
-        device: None,
-        microphone: true,
-        gain: 0.0,
-        mute: false,
-        to: vec![],
-        levels: Default::default(),
-        plugins: vec![],
-    };
+    let microphone = |id: &str, name: &str| Bus { microphone: true, ..Bus::new(id.into(), name.into()) };
     let input = Input {
         to: vec!["test-mic".into()],
         sources: vec![Source::new(From::Tone(HZ))],
@@ -134,7 +124,7 @@ fn devices_follow_the_sample_rate() {
         assert_eq!(session.status().cables, None);
         let mut app = App::new(&first.id);
         std::thread::sleep(Duration::from_secs(4));
-        assert_eq!(app.stream.rate, rate);
+        assert_eq!(app.stream.shape.rate, rate);
         assert!(app.stream.activity.heard.load(Relaxed), "only silence");
         assert_eq!(app.state(), (0, None), "at {rate} Hz");
     }

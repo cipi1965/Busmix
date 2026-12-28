@@ -7,7 +7,7 @@ use crate::look::ROUTE_WIDTH;
 use crate::plugins::Picker;
 use crate::remote::Control;
 use crate::timing::Timing;
-use busmix_io::engine::{BUSES, Controls, INPUTS, Level, Routes};
+use busmix_io::engine::{BUSES, CHANNELS, Controls, INPUTS, Level, Routes};
 use busmix_io::{
     App, Bus, Config, Device, From, Goes, Input, Layout, PluginStatus, Session, SlotStatus, Source, SourcePlace,
     Status, files, new_id, platform,
@@ -154,7 +154,7 @@ pub struct Mixer {
     /// Why the last thing didn't work
     pub problem: Option<String>,
     /// Shown on each meter, in dB
-    meters: Vec<[f32; 2]>,
+    meters: Vec<[f32; CHANNELS]>,
     pub drag: Option<Drag>,
     /// Whether the mouse moved a route's level since it was pressed. Then letting go is no click.
     pub dragged: bool,
@@ -238,7 +238,7 @@ impl Mixer {
             file,
             save_problem: None,
             problem: None,
-            meters: vec![[Level::MIN_DB; 2]; INPUTS + BUSES],
+            meters: vec![[Level::MIN_DB; CHANNELS]; INPUTS + BUSES],
             drag: None,
             dragged: false,
             shown: Shown::default(),
@@ -416,18 +416,7 @@ impl Mixer {
     fn add_bus(&mut self, name: &str, device: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.session.layout().free_name(&name.chars().take(60).collect::<String>());
         let microphone = device.is_none();
-        let bus = Bus {
-            id: new_id(),
-            number: 0,
-            name,
-            device,
-            microphone,
-            gain: 0.0,
-            mute: false,
-            to: vec![],
-            levels: Default::default(),
-            plugins: vec![],
-        };
+        let bus = Bus { device, microphone, ..Bus::new(new_id(), name) };
         match self.session.add_bus(&bus) {
             Ok(index) => self.rename(Fader::Bus(index), window, cx),
             Err(e) => self.problem = Some(e),
@@ -533,11 +522,11 @@ impl Mixer {
             }
         }
     }
-    pub fn meter(&self, fader: Fader) -> [f32; 2] {
+    pub fn meter(&self, fader: Fader) -> [f32; CHANNELS] {
         match fader {
             Fader::Input(i) => self.meters[i],
             Fader::Bus(b) => self.meters[INPUTS + b],
-            Fader::Source(_) => [Level::MIN_DB; 2],
+            Fader::Source(_) => [Level::MIN_DB; CHANNELS],
         }
     }
 

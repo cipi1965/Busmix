@@ -1,7 +1,7 @@
 //! Work that follows the computer's own clock, instead of an audio device's.
 
 use crate::platform;
-use crate::stream::{Activity, Backend, InputFn, Stream};
+use crate::stream::{Activity, Backend, InputFn, Shape, Stream};
 use busmix_engine::now_ns;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -45,11 +45,12 @@ impl Drop for Tone {
 }
 
 /// A test tone at -20 dB.
-pub fn tone(hz: f32, rate: u32, make: impl FnOnce(u32) -> InputFn) -> Stream {
+pub fn tone(hz: f32, rate: u32, make: impl FnOnce(Shape) -> InputFn) -> Stream {
     let frames = rate as usize / 100;
     let activity = Arc::new(Activity::default());
     let stop = Arc::new(AtomicBool::new(false));
-    let mut send = make(rate);
+    let shape = Shape::new(rate, 2);
+    let mut send = make(shape);
     let thread = std::thread::spawn({
         let (activity, stop) = (activity.clone(), stop.clone());
         move || {
@@ -60,10 +61,10 @@ pub fn tone(hz: f32, rate: u32, make: impl FnOnce(u32) -> InputFn) -> Stream {
                     phase = (phase + hz as f64 / rate as f64).fract();
                     *frame = [((phase * std::f64::consts::TAU).sin() * 0.1) as f32; 2];
                 }
-                activity.input(&block);
+                activity.input(&block, 1);
                 send(&block, now);
             });
         }
     });
-    Stream::new(rate, activity, Box::new(Tone(stop, Some(thread))))
+    Stream::new(shape, activity, Box::new(Tone(stop, Some(thread))))
 }

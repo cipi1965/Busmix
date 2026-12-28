@@ -167,7 +167,7 @@ impl Mixer {
             let width = (bounds.size.width - px(2.)) / 2.0;
             // on the fader's scale, so that both can be compared
             let y = |db: f32| bounds.size.height * (1.0 - position(db));
-            for (c, db) in shown.into_iter().enumerate() {
+            for (c, db) in shown.into_iter().take(2).enumerate() {
                 let x = bounds.origin.x + (width + px(2.)) * c as f32;
                 let mut bar = |from: f32, to: f32, colour: u32| {
                     let bar = Bounds::new(point(x, bounds.origin.y + y(to)), size(width, y(from) - y(to)));

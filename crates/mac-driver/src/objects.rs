@@ -1,6 +1,6 @@
 //! The devices and streams, and their properties.
 
-use crate::ring::Ring;
+use crate::ring::{PAIRS, Ring};
 use objc2_core_audio::*;
 use objc2_core_audio_types::*;
 use std::collections::HashSet;
@@ -30,6 +30,8 @@ pub struct Cable {
     pub name: String,
     /// Applications record from it, rather than play to it
     pub microphone: bool,
+    /// Of channels: 1 to 4
+    pub pairs: u32,
 }
 
 /// The rate of all devices, and the cables.
@@ -39,7 +41,8 @@ pub struct Setup {
     pub cables: Vec<Cable>,
 }
 
-/// One line for each cable: `mic` or `out`, its ID and its name, with tabs in between. Before them there can be one
+/// One line for each cable: `mic` or `out`, its ID and its name, and its number of channels if that isn't 2, with tabs in
+/// between. Before them there can be one
 /// with `rate` and the sample rate, if it isn't the usual one. None if anything is wrong.
 pub fn parse(text: &str) -> Option<Setup> {
     let mut ids = HashSet::new();
@@ -52,13 +55,19 @@ pub fn parse(text: &str) -> Option<Setup> {
             _ => return None,
         };
         let known = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+        let pairs = match parts.next() {
+            Some(channels) => {
+                channels.parse().ok().filter(|c| c % 2 == 0 && (4..=2 * PAIRS as u32).contains(c)).map(|c| c / 2)?
+            }
+            None => 1,
+        };
         let valid = parts.next().is_none()
             && (1..=64).contains(&id.len())
             && id.chars().all(known)
             && (1..=64).contains(&name.chars().count())
             && !name.chars().any(char::is_control)
             && ids.insert(id.to_owned());
-        valid.then(|| Cable { id: id.into(), name: name.into(), microphone })
+        valid.then(|| Cable { id: id.into(), name: name.into(), microphone, pairs })
     };
     // more than any valid list needs
     if text.len() > MAX * 400 {
@@ -77,7 +86,7 @@ pub fn parse(text: &str) -> Option<Setup> {
 
 /// Where a cable's audio is. Audio threads read only this, never the names.
 struct Slot {
-    /// 0 if free, otherwise its number (see `Side`) times 2, plus 1 for a microphone
+    /// 0 if free, otherwise its number (see `Side`), then two bits for its pairs less one, and one for a microphone
     state: AtomicU32,
     running: [AtomicU32; 2],
     /// Of both sides. While Core Audio changes one after the other they differ, and the sample times are so far apart
@@ -110,7 +119,10 @@ fn cables() -> MutexGuard<'static, Cables> {
 }
 
 pub fn list_text() -> String {
-    let line = |(_, c): &(u32, Cable)| format!("{}\t{}\t{}\n", if c.microphone { "mic" } else { "out" }, c.id, c.name);
+    let line = |(_, c): &(u32, Cable)| {
+        let channels = if c.pairs == 1 { String::new() } else { format!("\t{}", 2 * c.pairs) };
+        format!("{}\t{}\t{}{channels}\n", if c.microphone { "mic" } else { "out" }, c.id, c.name)
+    };
     let cables = cables();
     let rate = if cables.rate == RATE { String::new() } else { format!("rate\t{}\n", cables.rate) };
     rate + &cables.all.iter().map(line).collect::<String>()
@@ -126,7 +138,7 @@ pub struct Changes {
     pub rates: Vec<(AudioObjectID, u32)>,
 }
 
-/// Makes the cables those of a list. Cables with the same ID and kind stay, and so does all audio in them.
+/// Makes the cables those of a list. Cables with the same ID, kind and channels stay, and so does all audio in them.
 pub fn set(Setup { rate, cables: list }: Setup) -> Changes {
     let mut now = cables();
     let new_rate = std::mem::replace(&mut now.rate, rate) != rate;
@@ -135,10 +147,12 @@ pub fn set(Setup { rate, cables: list }: Setup) -> Changes {
     let before: Vec<u32> = old.iter().map(|(n, _)| *n).collect();
     let mut kept = vec![];
     for cable in list {
-        let same = old.iter().position(|(_, c)| c.id == cable.id && c.microphone == cable.microphone);
+        let what = |c: &Cable| (c.id.clone(), c.microphone, c.pairs);
+        let same = old.iter().position(|(_, c)| what(c) == what(&cable));
         let number = same.map(|i| {
             let (number, was) = old.swap_remove(i);
-            let sides = [false, true].map(|mixer| Side { number, mixer, microphone: cable.microphone });
+            let sides =
+                [false, true].map(|mixer| Side { number, mixer, microphone: cable.microphone, pairs: cable.pairs });
             if new_rate {
                 changes.rates.extend(sides.iter().map(|s| (s.device(), rate)));
             }
@@ -162,7 +176,7 @@ pub fn set(Setup { rate, cables: list }: Setup) -> Changes {
             slot.running.iter().for_each(|r| r.store(0, SeqCst));
             slot.rates.iter().for_each(|r| r.store(rate, SeqCst));
             slot.ring.clear();
-            slot.state.store(next * 2 + cable.microphone as u32, SeqCst);
+            slot.state.store(next << 3 | (cable.pairs - 1) << 1 | cable.microphone as u32, SeqCst);
             Some(next)
         });
         now.all.extend(number.map(|n| (n, cable)));
@@ -186,6 +200,7 @@ struct Side {
     number: u32,
     microphone: bool,
     mixer: bool,
+    pairs: u32,
 }
 
 impl Side {
@@ -221,7 +236,8 @@ fn uid(cable: &Cable, mixer: bool) -> String {
 fn sides() -> Vec<(Side, String)> {
     let cables = cables();
     let both = |(number, c): &(u32, Cable)| {
-        [false, true].map(|mixer| (Side { number: *number, microphone: c.microphone, mixer }, uid(c, mixer)))
+        let side = |mixer| Side { number: *number, microphone: c.microphone, mixer, pairs: c.pairs };
+        [false, true].map(|mixer| (side(mixer), uid(c, mixer)))
     };
     cables.all.iter().flat_map(both).collect()
 }
@@ -233,10 +249,10 @@ fn object(id: AudioObjectID) -> Option<Object> {
     let index = id.checked_sub(2)?;
     let number = index / 4;
     let state = SLOTS[number as usize % MAX].state.load(Acquire);
-    if number == 0 || state / 2 != number {
+    if number == 0 || state >> 3 != number {
         return None;
     }
-    let side = Side { number, microphone: state % 2 == 1, mixer: index & 2 != 0 };
+    let side = Side { number, microphone: state % 2 == 1, mixer: index & 2 != 0, pairs: (state >> 1 & 3) + 1 };
     Some(if index.is_multiple_of(2) { Object::Device(side) } else { Object::Stream(side) })
 }
 
@@ -259,9 +275,9 @@ pub fn set_rate(id: AudioObjectID, rate: u64) -> bool {
 pub fn is_device(id: AudioObjectID) -> bool {
     device(id).is_some()
 }
-/// Whether a device records, and its cable's audio.
-pub fn audio(id: AudioObjectID) -> Option<(bool, &'static Ring)> {
-    device(id).map(|side| (side.input(), &side.slot().ring))
+/// Whether a device records, its pairs of channels, and its cable's audio.
+pub fn audio(id: AudioObjectID) -> Option<(bool, usize, &'static Ring)> {
+    device(id).map(|side| (side.input(), side.pairs as usize, &side.slot().ring))
 }
 pub fn count_running(id: AudioObjectID, start: bool) -> bool {
     let Some(side) = device(id) else { return false };
@@ -346,15 +362,15 @@ fn text(s: impl Into<String>) -> Value {
     Value::Text(s.into())
 }
 
-fn format(rate: f64) -> AudioStreamBasicDescription {
+fn format(side: Side) -> AudioStreamBasicDescription {
     AudioStreamBasicDescription {
-        mSampleRate: rate,
+        mSampleRate: side.rate(),
         mFormatID: kAudioFormatLinearPCM,
         mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
-        mBytesPerPacket: 8,
+        mBytesPerPacket: 8 * side.pairs,
         mFramesPerPacket: 1,
-        mBytesPerFrame: 8,
-        mChannelsPerFrame: 2,
+        mBytesPerFrame: 8 * side.pairs,
+        mChannelsPerFrame: 2 * side.pairs,
         mBitsPerChannel: 32,
         mReserved: 0,
     }
@@ -372,28 +388,33 @@ struct AudioStreamRangedDescription {
     rates: AudioValueRange,
 }
 
-/// `AudioChannelLayout` with two channels
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct StereoLayout {
-    tag: u32,
-    bitmap: u32,
-    count: u32,
-    channels: [AudioChannelDescription; 2],
-}
-
-fn layout() -> StereoLayout {
-    let channel = |label| AudioChannelDescription {
-        mChannelLabel: label,
-        mChannelFlags: AudioChannelFlags(0),
-        mCoordinates: [0.0; 3],
+/// An `AudioChannelLayout`: left and right, and then as in films.
+fn layout(pairs: u32) -> Value {
+    let labels: &[AudioChannelLabel] = match pairs {
+        1 => &[kAudioChannelLabel_Left, kAudioChannelLabel_Right],
+        2 => &[
+            kAudioChannelLabel_Left,
+            kAudioChannelLabel_Right,
+            kAudioChannelLabel_LeftSurround,
+            kAudioChannelLabel_RightSurround,
+        ],
+        _ => &[
+            kAudioChannelLabel_Left,
+            kAudioChannelLabel_Right,
+            kAudioChannelLabel_Center,
+            kAudioChannelLabel_LFEScreen,
+            kAudioChannelLabel_LeftSurround,
+            kAudioChannelLabel_RightSurround,
+            kAudioChannelLabel_RearSurroundLeft,
+            kAudioChannelLabel_RearSurroundRight,
+        ],
     };
-    StereoLayout {
-        tag: kAudioChannelLayoutTag_UseChannelDescriptions,
-        bitmap: 0,
-        count: 2,
-        channels: [channel(kAudioChannelLabel_Left), channel(kAudioChannelLabel_Right)],
-    }
+    let mut words = vec![kAudioChannelLayoutTag_UseChannelDescriptions, 0, 2 * pairs];
+    // each has a label, flags and three coordinates
+    labels.iter().take(2 * pairs as usize).for_each(|label| words.extend([*label, 0, 0, 0, 0]));
+    let Value::Bytes { bytes, .. } = list(&words) else { unreachable!("it isn't text") };
+    let element = bytes.len();
+    Value::Bytes { bytes, element }
 }
 
 /// `uid` is only for translating one to a device.
@@ -444,9 +465,11 @@ fn device_property(side: Side, address: &AudioObjectPropertyAddress) -> Result<V
         kAudioObjectPropertyClass => one(kAudioDeviceClassID),
         kAudioObjectPropertyOwner => one(PLUG_IN),
         kAudioObjectPropertyName => text(side.name()?),
-        kAudioObjectPropertyElementName if address.mElement != MAIN => {
-            text(if address.mElement == 1 { "Left" } else { "Right" })
-        }
+        kAudioObjectPropertyElementName if address.mElement != MAIN => text(match (side.pairs, address.mElement) {
+            (1, 1) => "Left".into(),
+            (1, _) => "Right".into(),
+            (_, n) => n.to_string(),
+        }),
         kAudioObjectPropertyOwnedObjects | kAudioDevicePropertyStreams => list(streams),
         kAudioObjectPropertyControlList => list::<AudioObjectID>(&[]),
         kAudioDevicePropertyDeviceUID => text(side.uid()?),
@@ -464,7 +487,7 @@ fn device_property(side: Side, address: &AudioObjectPropertyAddress) -> Result<V
         kAudioDevicePropertyAvailableNominalSampleRates => one(rates(side.rate())),
         kAudioDevicePropertyIsHidden => one(side.mixer as u32),
         kAudioDevicePropertyPreferredChannelsForStereo => one([1u32, 2]),
-        kAudioDevicePropertyPreferredChannelLayout => one(layout()),
+        kAudioDevicePropertyPreferredChannelLayout => layout(side.pairs),
         kAudioDevicePropertyZeroTimeStampPeriod => one(PERIOD),
         kAudioDevicePropertyClockIsStable => one(1u32),
         _ => return Err(Failure::Property),
@@ -487,9 +510,9 @@ fn stream(side: Side, selector: u32) -> Result<Value, Failure> {
         }),
         kAudioStreamPropertyStartingChannel => one(1u32),
         kAudioDevicePropertyLatency => one(0u32),
-        kAudioStreamPropertyVirtualFormat | kAudioStreamPropertyPhysicalFormat => one(format(side.rate())),
+        kAudioStreamPropertyVirtualFormat | kAudioStreamPropertyPhysicalFormat => one(format(side)),
         kAudioStreamPropertyAvailableVirtualFormats | kAudioStreamPropertyAvailablePhysicalFormats => {
-            one(AudioStreamRangedDescription { format: format(side.rate()), rates: rates(side.rate()) })
+            one(AudioStreamRangedDescription { format: format(side), rates: rates(side.rate()) })
         }
         _ => return Err(Failure::Property),
     })
