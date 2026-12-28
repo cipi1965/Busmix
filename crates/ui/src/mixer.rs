@@ -5,12 +5,15 @@ use crate::field::{Ended, Field};
 use crate::timing::Timing;
 use busmix_io::engine::{BUSES, Controls, INPUTS, Level};
 use busmix_io::{
-    App, Bus, Config, Device, From, Goes, Input, Layout, Session, Source, SourcePlace, Status, files, new_id, platform,
+    App, Bus, Config, Device, From, Goes, Input, Layout, Session, SlotStatus, Source, SourcePlace, Status, files,
+    new_id, platform,
 };
 use gpui::{
-    AppContext, Context, Entity, FocusHandle, KeyDownEvent, MouseButton, MouseMoveEvent, Pixels, Point, Window, px,
+    AppContext, Context, Entity, FocusHandle, KeyDownEvent, MouseButton, MouseMoveEvent, Pixels, Point, Window,
+    WindowBounds, px,
 };
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
@@ -73,7 +76,7 @@ pub struct Menu {
 }
 
 pub struct Mixer {
-    pub session: Session,
+    pub session: Rc<Session>,
     pub layout: Layout,
     pub status: Status,
     pub menu: Option<Menu>,
@@ -92,6 +95,8 @@ pub struct Mixer {
     meters: Vec<[f32; 2]>,
     pub drag: Option<Drag>,
     timing: Timing,
+    /// Where its window is, or was
+    pub bounds: Option<WindowBounds>,
 }
 
 /// Where a level is on the fader, 0 to 1. Most of the path is for the levels used most.
@@ -103,21 +108,24 @@ fn decibels(position: f32) -> f32 {
     Level::MIN_DB + position.clamp(0.0, 1.0).powf(1.0 / 1.6) * (Level::MAX_DB - Level::MIN_DB)
 }
 
+/// An app that isn't open is nothing to worry about.
+pub fn is_waiting(slot: &SlotStatus) -> bool {
+    slot.problem.as_ref().is_some_and(|p| p.starts_with("not running"))
+}
+
+/// What isn't working, such as "Headphones: not connected".
+#[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "for the menu bar"))]
+pub fn problems(session: &Session) -> Vec<String> {
+    let (layout, status) = (session.layout(), session.status());
+    let inputs = layout.inputs.iter().flat_map(|i| i.sources.iter().map(|s| (&i.name, &status.sources[s.index])));
+    let buses = layout.buses.iter().map(|b| (&b.name, &status.buses[b.index]));
+    let wrong = inputs.chain(buses).filter(|(_, slot)| !is_waiting(slot));
+    wrong.filter_map(|(name, slot)| slot.problem.as_ref().map(|p| format!("{name}: {p}"))).collect()
+}
+
 impl Mixer {
     /// Changes are saved to `file`. With `timed`, `report` can tell how it went.
-    pub fn new(
-        session: Session,
-        file: Option<PathBuf>,
-        timed: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        // what had the keyboard is gone, such as a removed bus: keys must still work
-        cx.on_focus_lost(window, |this, window, cx| {
-            let focus = this.menu.as_ref().map_or(&this.focus, |m| &m.focus).clone();
-            window.focus(&focus, cx);
-        })
-        .detach();
+    pub fn new(session: Session, file: Option<PathBuf>, timed: bool, cx: &mut Context<Self>) -> Self {
         if file.is_some() {
             cx.on_app_quit(|this, _| {
                 this.save();
@@ -139,7 +147,7 @@ impl Mixer {
             status: session.status(),
             // a file from an older version is saved again in today's form
             saved: Config::default(),
-            session,
+            session: Rc::new(session),
             menu: None,
             renaming: None,
             fresh: None,
@@ -150,14 +158,28 @@ impl Mixer {
             meters: vec![[Level::MIN_DB; 2]; INPUTS + BUSES],
             drag: None,
             timing: Timing::new(timed),
+            bounds: None,
         }
+    }
+
+    /// Shows it in a new window. The one before is closed.
+    pub fn show_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        (self.menu, self.renaming, self.fresh, self.drag, self.problem) = (None, None, None, None, None);
+        // what had the keyboard is gone, such as a removed bus: keys must still work
+        cx.on_focus_lost(window, |this, window, cx| {
+            let focus = this.menu.as_ref().map_or(&this.focus, |m| &m.focus).clone();
+            window.focus(&focus, cx);
+        })
+        .detach();
+        cx.observe_window_bounds(window, |this, window, _| this.bounds = Some(window.window_bounds())).detach();
+        window.focus(&self.focus, cx);
     }
 
     pub fn controls(&self) -> &Arc<Controls> {
         self.session.controls()
     }
 
-    fn save(&mut self) {
+    pub fn save(&mut self) {
         let Some(file) = &self.file else { return };
         let config = self.session.config();
         // after a problem, try until it works
@@ -447,7 +469,11 @@ mod tests {
 
     fn open(file: Option<PathBuf>, cx: &mut TestAppContext) -> (Entity<Mixer>, &mut VisualTestContext) {
         let session = Session::start(&Config::parse(SETUP).unwrap(), None).unwrap();
-        let (view, cx) = cx.add_window_view(|window, cx| Mixer::new(session, file, false, window, cx));
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut mixer = Mixer::new(session, file, false, cx);
+            mixer.show_in(window, cx);
+            mixer
+        });
         cx.simulate_resize(size(px(1500.), px(720.)));
         // only an active window tells when something loses the keyboard
         cx.update(|window, _| window.activate_window());

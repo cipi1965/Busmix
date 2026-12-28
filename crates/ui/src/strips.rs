@@ -2,20 +2,15 @@
 
 use crate::choices::{self, Act, Row};
 use crate::look::*;
-use crate::mixer::{Fader, List, Menu, Mixer, position};
+use crate::mixer::{Fader, List, Menu, Mixer, is_waiting, position};
 use busmix_io::engine::Level;
-use busmix_io::{From, Goes, SlotStatus, SourcePlace};
+use busmix_io::{From, Goes, SourcePlace};
 use gpui::{
     AccessibleAction, AnyElement, Bounds, Context, DispatchPhase, Div, IntoElement, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Render, Role, ScrollEvent, SharedString, Stateful,
     Toggled, Window, anchored, canvas, deferred, div, fill, point, prelude::*, px, rgb, size,
 };
 use std::sync::atomic::Ordering::Relaxed;
-
-/// An app that isn't open is nothing to worry about.
-fn is_waiting(slot: &SlotStatus) -> bool {
-    slot.problem.as_ref().is_some_and(|p| p.starts_with("not running"))
-}
 
 /// Lines through points of a square of this size.
 fn icon(side: f32, colour: u32, lines: &'static [&'static [(f32, f32)]]) -> impl IntoElement {

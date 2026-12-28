@@ -15,7 +15,7 @@ A virtual audio mixer for macOS and Windows. Inputs and buses are added, renamed
 | `crates/io` | Devices, applications and virtual devices on both systems; `Session` opens them and reopens what fails. |
 | `crates/mac-driver` | The virtual devices on macOS, an AudioServerPlugIn. Windows uses usbip-win2 instead. |
 | `crates/cli` | `busmix`, which runs a mixer from a file. See `examples/`. |
-| `crates/ui` | `busmix-ui`, the window, with GPUI. The design is `Busmix.figcraft`, page "Version 2 - dynamic". |
+| `crates/ui` | `busmix-ui`, the window, with GPUI. The design is `Busmix.figcraft`, pages "Version 2 - dynamic" and "Mac app". `app` has what makes it a Mac app. |
 
 The first physical bus with a connected device is the clock: its audio callback runs the engine. Every other device is joined by a `link`,
 which resamples very slightly faster or slower to keep a constant delay. Nothing on an audio thread locks, allocates or
@@ -32,6 +32,10 @@ The window keeps its setup in `~/Library/Application Support/Busmix` or `%APPDAT
 time. `busmix run` also reads files from before buses had names.
 
 Applications know a virtual device by the ID in the setup, so it can get another name while they use it.
+
+`crates/ui/app/build.sh` makes `target/Busmix.app`. On the Mac the mixer goes on in the menu bar when its window is
+closed; `--background` starts it there. Sign it with a certificate (`SIGN=`), or macOS asks for the permissions again after
+each build.
 
 **macOS** (14.2 or later) asks for permission to record the microphone and other applications; until then they're
 silent. For the virtual devices, install the driver; this stops all sound for a second or two. The mixer then adds and
@@ -63,5 +67,5 @@ busmix-ui`) also needs shaders compiled once on Windows, by `tools/compile-shade
 
 ## Not done yet
 
-EQ, compressor, gate, more than two channels, changing the order of strips, tray icon, ASIO, VBAN, installers. A
+EQ, compressor, gate, more than two channels, changing the order of strips, tray icon on Windows, ASIO, VBAN, installers. A
 release for Windows needs its own USB product ID: the current one is for private tests.
