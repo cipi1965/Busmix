@@ -113,6 +113,8 @@ pub struct Live {
     run: Mutex<Option<Run>>,
     /// The program says when its outputs are ready
     pub tells: AtomicBool,
+    /// It was started without saying that, so it has a period more
+    pub spare: AtomicBool,
     pub position: AtomicU64,
     pub time: AtomicU64,
 }
@@ -153,7 +155,7 @@ impl Live {
     }
 }
 
-pub fn run(client: &Client, buffers: &Buffers, live: &Live, stop: &AtomicBool) {
+pub fn run(client: &Client, buffers: &Buffers, live: &Live, stop: &AtomicBool, news: bool) {
     let mut task = 0;
     let _ = unsafe { AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut task) };
     let length = Duration::from_secs_f64(buffers.size as f64 / buffers.rate);
@@ -162,6 +164,9 @@ pub fn run(client: &Client, buffers: &Buffers, live: &Live, stop: &AtomicBool) {
     // while the mixer is gone, or has other channels now, the program goes on with silence: when it's next
     let mut alone: Option<Instant> = None;
     let mut outdated = false;
+    if news {
+        buffers.tell(message::LATENCIES_CHANGED);
+    }
     let mut delay = live.lock().as_ref().map_or(0, |r| r.period.delay());
     while !stop.load(Acquire) {
         if !outdated && client.is_outdated() {

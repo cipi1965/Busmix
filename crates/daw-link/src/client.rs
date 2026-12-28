@@ -97,7 +97,9 @@ impl Client {
     }
 
     /// The time from the start of a period until its sound is heard in the mixer: enough that the program has a whole
-    /// period to work, whatever the engine's blocks are. `spare` adds another for programs that don't say when they're done.
+    /// period to work, whatever the engine's blocks are. It's never less than one each way, as with a real device: some
+    /// programs count on that, and would put recordings too early. `spare` adds another for those that don't say when
+    /// they're done.
     pub fn delay(&self, period: usize, spare: bool) -> u64 {
         let period = period as u64;
         let shared = self.memory.shared();
@@ -109,7 +111,8 @@ impl Client {
             }
             a
         };
-        period + block.max(period) - common(unit, period) + if spare { period } else { 0 }
+        let least = period + block.max(period) - common(unit, period);
+        least.max(2 * period) + if spare { period } else { 0 }
     }
 
     /// Starts to work in periods of this size.

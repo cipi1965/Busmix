@@ -128,15 +128,15 @@ fn programs_get_and_send_every_sample() {
 }
 
 #[test]
-fn the_delay_is_one_buffer_if_all_have_the_same() {
+fn the_delay_is_one_buffer_each_way_if_all_have_the_same() {
     for size in [128, 256, 480] {
         let mut r = Rig::new();
         r.block(size);
         let client = join(&r);
-        assert_eq!(client.start(size, false).unwrap().delay(), size as u64);
-        assert_eq!(client.start(size, true).unwrap().delay(), 2 * size as u64);
+        assert_eq!(client.start(size, false).unwrap().delay(), 2 * size as u64);
+        assert_eq!(client.start(size, true).unwrap().delay(), 3 * size as u64);
         // a whole period to work
-        assert_eq!(client.start(2 * size, false).unwrap().delay(), 3 * size as u64);
+        assert_eq!(client.start(2 * size, false).unwrap().delay(), 4 * size as u64);
         assert_eq!(client.start(size / 2, false).unwrap().delay(), size as u64);
     }
 }
@@ -251,12 +251,12 @@ fn the_delay_follows_the_engines_blocks() {
     // another device: smaller blocks
     r.server().forget_blocks();
     run(&mut r, &mut period, 500, 128);
-    assert_eq!(period.delay(), 128);
+    assert_eq!(period.delay(), 2 * 128);
     let late = r.server().late();
     let from = r.heard.len();
     run(&mut r, &mut period, 100, 128);
     for (at, got) in r.heard.iter().enumerate().skip(from) {
-        assert!((got[0] - sample(at as u64 - 128)[0]).abs() < 1e-6, "{at}");
+        assert!((got[0] - sample(at as u64 - 2 * 128)[0]).abs() < 1e-6, "{at}");
     }
     // and larger ones at once
     run(&mut r, &mut period, 20, 1024);

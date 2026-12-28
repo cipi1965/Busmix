@@ -189,11 +189,14 @@ unsafe extern "system" fn start(this: *mut Device) -> i32 {
     let mut state = this.lock();
     let (Some(client), Some(buffers)) = (state.client.clone(), state.buffers.clone()) else { return INVALID_MODE };
     let stop = Arc::new(AtomicBool::new(false));
-    let Ok(period) = client.start(buffers.size, !this.live.tells.load(Relaxed)) else { return INVALID_MODE };
+    // One that says when its outputs are ready has tried that by now. Before, it may have asked how long the delay is.
+    let spare = !this.live.tells.load(Relaxed);
+    let news = this.live.spare.swap(spare, Relaxed) != spare;
+    let Ok(period) = client.start(buffers.size, spare) else { return INVALID_MODE };
     this.live.begin(period, buffers.clone());
     let run = {
         let (live, stop) = (this.live.clone(), stop.clone());
-        move || crate::running::run(&client, &buffers, &live, &stop)
+        move || crate::running::run(&client, &buffers, &live, &stop, news)
     };
     match std::thread::Builder::new().name("busmix-asio".into()).spawn(run) {
         Ok(thread) => {
@@ -222,7 +225,9 @@ unsafe extern "system" fn latencies(this: *mut Device, input: *mut i32, output: 
     let size = this.lock().buffers.as_ref().map_or_else(|| best(&client) as usize, |b| b.size);
     unsafe {
         *input = size as i32;
-        *output = client.delay(size, !this.live.tells.load(Relaxed)) as i32;
+        // counted from when the program gets a period, which is `size` after its start. Programs add both to know how late
+        // what they play comes back.
+        *output = (client.delay(size, this.live.spare.load(Relaxed)) - size as u64) as i32;
     }
     OK
 }

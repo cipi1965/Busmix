@@ -85,8 +85,8 @@ Windows makes a new output the default one. `default` in a configuration still m
 output is an ASIO device at the mixer's rate, its inputs are in the same block as its outputs, without any delay between.
 
 In DAWs, Busmix is an ASIO device itself (64 bits), with the channels of all inputs that have the source "Output in DAWs"
-and of all buses that show as a microphone in DAWs. Several can use it at once. What they play is in the mixer one
-buffer later if theirs and the mixer's are the same size. Install it as administrator, from a folder where it can stay:
+and of all buses that show as a microphone in DAWs. Several can use it at once. What they play is in the mixer two
+of their buffers later, or a little more if theirs are smaller than the mixer's. Install it as administrator, from a folder where it can stay:
 
     regsvr32 busmix_asio.dll
 
