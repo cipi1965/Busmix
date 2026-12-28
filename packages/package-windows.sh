@@ -25,11 +25,7 @@ packages/windows/sign.sh "$work"/*.exe "$work"/*.dll
 cp LICENSE "$work/LICENSE.txt"
 cp packages/windows/usbip-win2-LICENSE.txt "$work/"
 tools/licences.py x86_64-pc-windows-msvc "$work/Libraries.txt"
-mkdir "$work/icon"
-for size in 16 24 32 48 64 256; do
-    sips -z $size $size crates/ui/app/icon.png --out "$work/icon/$size.png" >/dev/null
-done
-packages/windows/icon.py "$work/busmix.ico" "$work"/icon/*.png
+cp crates/ui/app/icon.ico "$work/busmix.ico"
 setup="$out/Busmix-$version-setup.exe"
 makensis -V2 -WX -NOCD "-DVERSION=$version" "-DFILES=$work" "-DOUT=$setup" "-DUSBIP_SETUP=$usbip_setup" "-DUSBIP_VERSION=$usbip" "-DSIGN=$PWD/packages/windows/sign.sh" \
     packages/windows/busmix.nsi
