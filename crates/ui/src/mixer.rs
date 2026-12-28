@@ -3,9 +3,10 @@
 use crate::choices::Act;
 use crate::effects::{Band, Dial, Shown};
 use crate::field::{Ended, Field};
+use crate::look::ROUTE_WIDTH;
 use crate::plugins::Picker;
 use crate::timing::Timing;
-use busmix_io::engine::{BUSES, Controls, INPUTS, Level};
+use busmix_io::engine::{BUSES, Controls, INPUTS, Level, Routes};
 use busmix_io::{
     App, Bus, Config, Device, From, Goes, Input, Layout, PluginStatus, Session, SlotStatus, Source, SourcePlace,
     Status, files, new_id, platform,
@@ -45,6 +46,31 @@ impl Fader {
             Fader::Source(s) => &controls.sources[s],
         }
     }
+    /// Where it goes. Sources only go to their input.
+    pub fn routes(self, controls: &Controls) -> Option<&Routes> {
+        match self {
+            Fader::Input(i) => Some(&controls.inputs[i].routes),
+            Fader::Bus(b) => Some(&controls.buses[b].routes),
+            Fader::Source(_) => None,
+        }
+    }
+    pub fn routed(self, controls: &Controls, to: usize) -> bool {
+        match self {
+            Fader::Input(i) => controls.inputs[i].routed(to),
+            Fader::Bus(b) => controls.buses[b].routed(to),
+            Fader::Source(_) => false,
+        }
+    }
+    /// Sends it to a bus, or stops that. A bus isn't sent where it would come back from.
+    pub fn send(self, controls: &Controls, to: usize, on: bool) {
+        match self {
+            Fader::Input(i) => controls.inputs[i].route(to, on),
+            Fader::Bus(b) => {
+                controls.send_bus(b, to, on);
+            }
+            Fader::Source(_) => {}
+        }
+    }
     /// For element IDs
     pub fn key(self) -> String {
         match self {
@@ -59,6 +85,8 @@ impl Fader {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Held {
     Fader(Fader),
+    /// The level of a route to a bus, and what it was in dB when it was taken
+    Route(Fader, usize, f32),
     /// A setting of an input's effects
     Dial(usize, Dial),
     /// A point of an input's equalizer
@@ -124,6 +152,8 @@ pub struct Mixer {
     /// Shown on each meter, in dB
     meters: Vec<[f32; 2]>,
     pub drag: Option<Drag>,
+    /// Whether the mouse moved a route's level since it was pressed. Then letting go is no click.
+    pub dragged: bool,
     /// The levels in the open effects panel
     pub shown: Shown,
     /// The band whose numbers are marked there
@@ -142,6 +172,13 @@ pub fn position(db: f32) -> f32 {
 }
 fn decibels(position: f32) -> f32 {
     Level::MIN_DB + position.clamp(0.0, 1.0).powf(1.0 / 1.6) * (Level::MAX_DB - Level::MIN_DB)
+}
+/// The same for a route, which goes up to 0 dB.
+pub fn route_position(db: f32) -> f32 {
+    (1.0 - db / Level::MIN_DB).clamp(0.0, 1.0).powf(1.6)
+}
+fn route_decibels(position: f32) -> f32 {
+    Level::MIN_DB * (1.0 - position.clamp(0.0, 1.0).powf(1.0 / 1.6))
 }
 
 /// An app that isn't open is nothing to worry about.
@@ -197,6 +234,7 @@ impl Mixer {
             problem: None,
             meters: vec![[Level::MIN_DB; 2]; INPUTS + BUSES],
             drag: None,
+            dragged: false,
             shown: Shown::default(),
             band: Band::Mid,
             scrolled: 0.0,
@@ -368,7 +406,17 @@ impl Mixer {
     fn add_bus(&mut self, name: &str, device: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.session.layout().free_name(&name.chars().take(60).collect::<String>());
         let microphone = device.is_none();
-        let bus = Bus { id: new_id(), name, device, microphone, gain: 0.0, mute: false, to: vec![], plugins: vec![] };
+        let bus = Bus {
+            id: new_id(),
+            name,
+            device,
+            microphone,
+            gain: 0.0,
+            mute: false,
+            to: vec![],
+            levels: Default::default(),
+            plugins: vec![],
+        };
         match self.session.add_bus(&bus) {
             Ok(index) => self.rename(Fader::Bus(index), window, cx),
             Err(e) => self.problem = Some(e),
@@ -505,6 +553,34 @@ impl Mixer {
         }
     }
 
+    /// Turns a route on or off.
+    pub fn switch_route(&mut self, from: Fader, to: usize, cx: &mut Context<Self>) {
+        let controls = self.controls();
+        from.send(controls, to, !from.routed(controls, to));
+        cx.notify();
+    }
+    /// Changes a route's level. It isn't turned off by that, but on if it gets louder.
+    pub fn nudge_route(&mut self, from: Fader, to: usize, by: f32, cx: &mut Context<Self>) {
+        let controls = self.controls();
+        let Some(routes) = from.routes(controls) else { return };
+        if from.routed(controls, to) {
+            routes.set_db(to, (routes.db(to) + by).max(Level::MIN_DB + 1.0));
+        } else if by > 0.0 {
+            // with the level it had
+            from.send(controls, to, true);
+        }
+        cx.notify();
+    }
+    pub fn take_route(&mut self, from: Fader, to: usize, at: Point<Pixels>) {
+        let controls = self.controls();
+        let Some(routes) = from.routes(controls) else { return };
+        let db = routes.db(to);
+        // one that's off is taken at the quiet end
+        let position = if from.routed(controls, to) { route_position(db) } else { 0.0 };
+        self.dragged = false;
+        self.hold(Held::Route(from, to, db), at, [position; 2], [ROUTE_WIDTH, f32::INFINITY]);
+    }
+
     pub fn hold(&mut self, held: Held, from: Point<Pixels>, position: [f32; 2], path: [f32; 2]) {
         self.drag = Some(Drag { held, from, position, path });
     }
@@ -522,6 +598,22 @@ impl Mixer {
                 // the other one doesn't move
                 let position = if drag.path[0].is_finite() { across } else { up };
                 fader.level(self.controls()).set_db(decibels(position));
+            }
+            Held::Route(from, to, before) => {
+                // a click that's not quite steady is still one
+                if !self.dragged && (e.position.x - drag.from.x).abs() < px(3.) {
+                    return;
+                }
+                let db = route_decibels(across);
+                let (on, controls) = (db > Level::MIN_DB, self.session.controls());
+                if let Some(routes) = from.routes(controls) {
+                    // turned off by this, it keeps the level it had
+                    routes.set_db(to, if on { db } else { before });
+                }
+                if on != from.routed(controls, to) {
+                    from.send(controls, to, on);
+                }
+                self.dragged = true;
             }
             Held::Dial(input, dial) => dial.set_position(&self.controls().inputs[input].effects, across),
             // counted from the top
@@ -631,6 +723,80 @@ mod tests {
         cx.simulate_mouse_up(from, MouseButton::Left, Modifiers::none());
         cx.simulate_mouse_move(from, None, Modifiers::none());
         assert!((db(cx) - Level::MAX_DB).abs() < 0.01, "released");
+    }
+
+    #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "GPUI knows where things are only in debug builds")]
+    fn routes_have_levels(cx: &mut TestAppContext) {
+        let (view, cx) = open(None, cx);
+        let route = |cx: &mut VisualTestContext, from: Fader, to: usize| {
+            read(&view, cx, |m| {
+                let c = m.controls();
+                (from.routed(c, to), from.routes(c).unwrap().db(to))
+            })
+        };
+        let drag = |cx: &mut VisualTestContext, name: &'static str, moves: &[f32]| {
+            cx.run_until_parked();
+            let from = cx.debug_bounds(name).unwrap().center();
+            cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+            let mut to = from;
+            for x in moves {
+                to = point(from.x + px(*x), from.y);
+                cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+            }
+            cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+            cx.run_until_parked();
+        };
+        let tone = Fader::Input(0);
+        assert_eq!(cx.debug_bounds("route-input-0-1").unwrap().size.width, px(ROUTE_WIDTH));
+        // let go over the button, which is no click
+        drag(cx, "route-input-0-1", &[-20.]);
+        let (on, db) = route(cx, tone, 1);
+        assert!(on && (-12.0..-8.0).contains(&db), "{db}");
+        // a shaky click turns it off, and the next one on, at that level
+        drag(cx, "route-input-0-1", &[-2., 0.]);
+        assert_eq!(route(cx, tone, 1), (false, db));
+        click(cx, "route-input-0-1");
+        assert_eq!(route(cx, tone, 1), (true, db));
+        // all the way left is off, and doesn't lose the level
+        drag(cx, "route-input-0-1", &[-30., -200.]);
+        let (on, kept) = route(cx, tone, 1);
+        assert!(!on && (kept - db).abs() < 0.01);
+        // back at the start it's still no click
+        click(cx, "route-input-0-1");
+        drag(cx, "route-input-0-1", &[10., 0.]);
+        assert!(route(cx, tone, 1).0);
+        drag(cx, "route-input-0-1", &[200.]);
+        assert_eq!(route(cx, tone, 1), (true, 0.0));
+        // from off, it's turned on from the quiet end; other routes stay as they are
+        drag(cx, "route-input-0-2", &[30.]);
+        let (on, db) = route(cx, tone, 2);
+        assert!(on && (-40.0..-20.0).contains(&db), "{db}");
+        assert_eq!((route(cx, tone, 1), route(cx, tone, 0)), ((true, 0.0), (false, 0.0)));
+        // between buses too, but not in a circle
+        drag(cx, "route-bus-1-2", &[60.]);
+        drag(cx, "route-bus-2-1", &[60.]);
+        assert!(route(cx, Fader::Bus(1), 2).0 && !route(cx, Fader::Bus(2), 1).0);
+        let saved = config(&view, cx);
+        assert_eq!(saved.inputs[0].levels.keys().collect::<Vec<_>>(), ["b"]);
+        assert_eq!(saved.buses[1].levels.keys().collect::<Vec<_>>(), ["b"]);
+
+        // with the keyboard, after a drag that ended elsewhere
+        drag(cx, "route-input-0-1", &[-20., 200.]);
+        cx.simulate_keystrokes("left left left right");
+        assert!((route(cx, tone, 1).1 + 2.0).abs() < 0.01);
+        cx.simulate_keystrokes("space");
+        // it counts when it's let go
+        cx.simulate_event(gpui::KeyUpEvent { keystroke: gpui::Keystroke::parse("space").unwrap() });
+        assert!(!route(cx, tone, 1).0);
+        cx.simulate_keystrokes("left");
+        assert!(!route(cx, tone, 1).0);
+        cx.simulate_keystrokes("right");
+        assert!(route(cx, tone, 1).0 && (route(cx, tone, 1).1 + 2.0).abs() < 0.01);
+        for _ in 0..70 {
+            cx.simulate_keystrokes("left");
+        }
+        assert!(route(cx, tone, 1).0 && (route(cx, tone, 1).1 + 59.0).abs() < 0.01);
     }
 
     #[gpui::test]

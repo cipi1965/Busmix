@@ -49,6 +49,18 @@ fn effects_are_saved_if_they_were_changed() {
 }
 
 #[test]
+fn routes_have_levels() {
+    let text = "[[input]]\nid = \"a\"\nname = \"A\"\nto = [\"x\"]\nlevels = { x = -6.5, y = -20.0 }\n\
+        [[bus]]\nid = \"x\"\nname = \"X\"\nto = [\"y\"]\nlevels = { y = -3.0 }\n[[bus]]\nid = \"y\"\nname = \"Y\"";
+    let config = Config::parse(text).unwrap();
+    assert_eq!((config.inputs[0].levels["x"], config.buses[0].levels["y"]), (-6.5, -3.0));
+    assert_eq!(again(&config), config);
+    for wrong in [text.replace("y = -20", "z = -20"), text.replace("y = -3", "z = -3")] {
+        assert!(Config::parse(&wrong).unwrap_err().contains("ID z"));
+    }
+}
+
+#[test]
 fn ids_are_new_each_time() {
     let ids: std::collections::HashSet<_> = (0..1000).map(|_| new_id()).collect();
     assert_eq!(ids.len(), 1000);
@@ -60,6 +72,7 @@ fn ids_are_new_each_time() {
         gain: 0.0,
         mute: false,
         to: vec![],
+        levels: Default::default(),
         plugins: vec![],
     };
     let config = Config { buses: ids.into_iter().take(64).map(bus).collect(), ..Default::default() };

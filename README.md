@@ -45,6 +45,9 @@ The button at the bottom of the window sets the buffer and the sample rate (`[so
 `buffer = 480`). The buffer is in samples of that rate; a device that can't have it takes the nearest size it can. The
 virtual devices change their rate too, and real devices keep theirs and are converted.
 
+A strip's bus buttons are also small faders: drag one sideways to make that route quieter (`levels` in the file, in dB
+by bus ID). They go up to 0 dB; the strip's fader is for all its routes together.
+
 Applications know a virtual device by the ID in the setup, so it can get another name while they use it.
 
 Plugins are looked for in the usual VST3 folders, and in `BUSMIX_VST3` if that's set. Each one is first tried in a

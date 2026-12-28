@@ -2,7 +2,7 @@ use crate::{Compressor, Equalizer, Gate, Result, old};
 use busmix_engine::{BUSES, INPUTS, SOURCES};
 use busmix_plugin_link::Kind;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Where audio comes from.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -96,6 +96,9 @@ pub struct Input {
     /// The IDs of the buses it goes to
     #[serde(default)]
     pub to: Vec<String>,
+    /// How loud it is in them, in dB up to 0, by their IDs. Also remembered for others.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub levels: BTreeMap<String, f32>,
     /// Its effects, in the order the sound goes through them
     #[serde(default, skip_serializing_if = "is_default")]
     pub gate: Gate,
@@ -120,6 +123,7 @@ impl Input {
             mute: false,
             solo: false,
             to: vec![],
+            levels: BTreeMap::new(),
             gate: Gate::default(),
             equalizer: Equalizer::default(),
             compressor: Compressor::default(),
@@ -149,6 +153,9 @@ pub struct Bus {
     /// The IDs of the buses it goes to
     #[serde(default, skip_serializing_if = "is_default")]
     pub to: Vec<String>,
+    /// How loud it is in them, in dB up to 0, by their IDs. Also remembered for others.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub levels: BTreeMap<String, f32>,
     /// What its sound goes through, before the fader
     #[serde(default, rename = "plugin", skip_serializing_if = "Vec::is_empty")]
     pub plugins: Vec<Plugin>,
@@ -253,7 +260,7 @@ impl Config {
         let places: HashMap<&str, usize> = self.buses.iter().enumerate().map(|(i, b)| (b.id.as_str(), i)).collect();
         let place = |id: &String| places.get(id.as_str()).copied().ok_or(format!("there is no bus with the ID {id}"));
         for input in &self.inputs {
-            input.to.iter().try_for_each(|id| place(id).map(drop))?;
+            input.to.iter().chain(input.levels.keys()).try_for_each(|id| place(id).map(drop))?;
             if input.sources.iter().filter(|s| s.from == From::Output).count() > 1 {
                 return Err(format!("{} is a virtual output twice", input.name));
             }
@@ -269,6 +276,7 @@ impl Config {
             if bus.microphone && bus.device.is_some() {
                 return Err(format!("{} can't have a device and be a microphone", bus.name));
             }
+            bus.levels.keys().try_for_each(|id| place(id).map(drop))?;
             to.push(bus.to.iter().map(place).collect::<Result<Vec<_>>>()?);
         }
         // take away buses that go nowhere (any more) until nothing changes: what's left goes round

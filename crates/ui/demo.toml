@@ -2,6 +2,7 @@
 id = "i1"
 name = "Microphone"
 to = ["mic", "rec"]
+levels = { rec = -6.0 }
 source = [{ from = { tone = 220.0 } }]
 gate = { on = true }
 equalizer = { on = true, cutting = true, low = 200.0, low_gain = -3.0, mid = 3000.0, mid_gain = 5.0, high = 9000.0, high_gain = 3.0 }
@@ -11,6 +12,7 @@ id = "i2"
 name = "Music"
 gain = -10.0
 to = ["speakers", "mic"]
+levels = { mic = -18.0 }
 source = [{ from = { tone = 331.0 }, gain = 6.0 }, { from = { tone = 523.0 } }, { from = { app = "no-such-app" }, gain = -20.0 }]
 [[input]]
 id = "i3"
@@ -24,6 +26,7 @@ name = "Speakers"
 device = "default"
 mute = true
 to = ["rec"]
+levels = { rec = -40.0 }
 [[bus]]
 id = "gone"
 name = "Headphones"

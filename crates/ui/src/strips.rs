@@ -2,13 +2,14 @@
 
 use crate::choices::{self, Act, Row};
 use crate::look::*;
-use crate::mixer::{Fader, List, Menu, Mixer, is_waiting, position};
+use crate::mixer::{Fader, Held, List, Menu, Mixer, is_waiting, position, route_position};
 use busmix_io::engine::Level;
 use busmix_io::{From, Goes, SourcePlace};
 use gpui::{
-    AccessibleAction, Anchor, AnyElement, Bounds, Context, DispatchPhase, Div, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Render, Role, ScrollEvent, SharedString, Stateful,
-    Toggled, Window, anchored, canvas, deferred, div, fill, point, prelude::*, px, rgb, size,
+    AccessibleAction, Anchor, AnyElement, Background, Bounds, ClickEvent, Context, DispatchPhase, Div, IntoElement,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Render, Role, ScrollEvent,
+    SharedString, Stateful, Toggled, Window, anchored, canvas, deferred, div, fill, linear_color_stop, linear_gradient,
+    point, prelude::*, px, rgb, size,
 };
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -184,6 +185,95 @@ impl Mixer {
         canvas(|_, _, _| (), draw).w(px(12.)).h(px(TRAVEL)).flex_none()
     }
 
+    /// A button that's also a small fader: a click turns the route on or off, and dragging sideways sets its level.
+    #[allow(clippy::too_many_arguments)]
+    fn route(
+        &self,
+        from: Fader,
+        to: usize,
+        id: String,
+        text: &str,
+        label: String,
+        (colour, front): (u32, u32),
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let controls = self.controls();
+        let on = from.routed(controls, to);
+        let db = from.routes(controls).map_or(0.0, |r| r.db(to));
+        let held = self.dragged
+            && matches!(self.drag.as_ref().map(|d| d.held()), Some(Held::Route(f, t, _)) if (f, t) == (from, to));
+        let quieter = on && db < -0.05;
+        let label = if quieter { format!("{label}, {db:.1} dB") } else { label };
+        let back: Background = if quieter {
+            // two colours with a sharp edge between them
+            let edge = route_position(db);
+            let (full, rest) = (rgb(colour), rgb(dimmed(colour)));
+            linear_gradient(90., linear_color_stop(full, edge), linear_color_stop(rest, edge + 0.001))
+        } else {
+            rgb(if on { colour } else { BUTTON }).into()
+        };
+        let name = div().min_w_0().truncate();
+        let texts = match () {
+            _ if held && !on => vec![name.child("Off")],
+            _ if held => vec![name.child(if quieter { format!("{db:.1} dB") } else { "0 dB".into() })],
+            _ if quieter => {
+                let short = if db > -0.95 { format!("{db:.1}") } else { format!("{db:.0}") };
+                vec![name.flex_1().child(text.to_owned()), div().flex_none().child(short)]
+            }
+            _ => vec![name.child(text.to_owned())],
+        };
+        let selector = id.clone();
+        let (more, less) = (cx.entity().downgrade(), cx.entity().downgrade());
+        div()
+            .id(SharedString::from(id))
+            .debug_selector(move || selector)
+            .role(Role::Switch)
+            .aria_label(label)
+            .aria_toggled(if on { Toggled::True } else { Toggled::False })
+            .on_a11y_action(AccessibleAction::Increment, move |_, _, cx| {
+                let _ = more.update(cx, |this, cx| this.nudge_route(from, to, 1.0, cx));
+            })
+            .on_a11y_action(AccessibleAction::Decrement, move |_, _, cx| {
+                let _ = less.update(cx, |this, cx| this.nudge_route(from, to, -1.0, cx));
+            })
+            .focusable()
+            .tab_stop(true)
+            .cursor_pointer()
+            .on_key_down(cx.listener(move |this, e: &KeyDownEvent, _, cx| match e.keystroke.key.as_str() {
+                "right" => this.nudge_route(from, to, 1.0, cx),
+                "left" => this.nudge_route(from, to, -1.0, cx),
+                _ => {}
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                    this.take_route(from, to, e.position);
+                    cx.notify();
+                }),
+            )
+            .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
+                if !(this.dragged && matches!(e, ClickEvent::Mouse(_))) {
+                    this.switch_route(from, to, cx);
+                }
+            }))
+            .flex_none()
+            .h(px(24.))
+            .px(px(4.))
+            .gap(px(2.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(4.))
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .focus_visible(|s| s.border_color(rgb(TEXT)))
+            .when(!held, |d| d.hover(|s| s.opacity(0.85)))
+            .bg(back)
+            .text_color(rgb(if on { front } else { SECONDARY }))
+            .text_size(px(11.))
+            .children(texts)
+    }
+
     /// A button for each bus, in the same order on every strip.
     fn routes(&self, fader: Fader, name: &str, cx: &mut Context<Self>) -> impl IntoElement {
         let controls = self.controls().clone();
@@ -195,11 +285,6 @@ impl Mixer {
         for (buses, colour) in kinds {
             for bus in buses {
                 let to = bus.index;
-                let on = match fader {
-                    Fader::Input(i) => controls.inputs[i].routed(to),
-                    Fader::Bus(b) => controls.buses[b].routed(to),
-                    Fader::Source(_) => false,
-                };
                 if fader == Fader::Bus(to) {
                     all = all.child(div().h(px(24.)).flex_none());
                     continue;
@@ -207,7 +292,7 @@ impl Mixer {
                 let id = format!("route-{}-{to}", fader.key());
                 let label = format!("{name} to {}", bus.name);
                 if let Fader::Bus(b) = fader
-                    && !on
+                    && !fader.routed(&controls, to)
                     && controls.would_loop(b, to)
                 {
                     let label = format!("{label}: not possible, it comes back here");
@@ -215,19 +300,7 @@ impl Mixer {
                     all = all.child(button.flex_none().line_through().opacity(0.4).cursor_default());
                     continue;
                 }
-                let press = move |this: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
-                    let controls = this.controls();
-                    match fader {
-                        Fader::Input(i) => controls.inputs[i].route(to, !controls.inputs[i].routed(to)),
-                        Fader::Bus(b) => {
-                            controls.send_bus(b, to, !controls.buses[b].routed(to));
-                        }
-                        Fader::Source(_) => {}
-                    }
-                    cx.notify();
-                };
-                let button = self.button(id, &bus.name, label, on.then_some(colour), press, cx);
-                all = all.child(button.flex_none());
+                all = all.child(self.route(fader, to, id, &bus.name, label, colour, cx));
             }
         }
         all.flex_1().min_w_0().h(px(TRAVEL)).overflow_y_scroll().flex().flex_col().gap(px(4.))
@@ -667,7 +740,7 @@ impl Mixer {
             .child(div().when(wrong, |d| d.text_color(rgb(PROBLEM))).child(saving))
     }
 
-    /// While a fader is held, the mouse may be anywhere, even outside the window.
+    /// While a fader or a route is held, the mouse may be anywhere, even outside the window.
     fn follow(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mixer = cx.entity().downgrade();
         let listen = move |_: Bounds<gpui::Pixels>, (), window: &mut Window, _: &mut gpui::App| {

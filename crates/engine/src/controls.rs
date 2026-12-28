@@ -30,9 +30,12 @@ impl Controls {
     }
     pub fn close_bus(&self, bus: usize) {
         self.open.fetch_and(!(1 << bus), Relaxed);
-        self.buses[bus].routes.0.store(0, Relaxed);
+        self.buses[bus].routes.reset();
         let to = self.inputs.iter().map(|i| &i.routes).chain(self.buses.iter().map(|b| &b.routes));
-        to.for_each(|r| r.set(bus, false));
+        to.for_each(|r| {
+            r.set(bus, false);
+            r.set_db(bus, 0.0);
+        });
     }
     pub fn is_open(&self, bus: usize) -> bool {
         self.open_buses() & 1 << bus != 0
@@ -62,21 +65,44 @@ impl Controls {
     }
 }
 
-/// The buses something is sent to.
-#[derive(Default)]
-pub struct Routes(AtomicU64);
+/// The buses something is sent to, and how loud. A route that's off keeps its level.
+pub struct Routes {
+    on: AtomicU64,
+    gains: [AtomicU32; BUSES],
+}
+
+impl Default for Routes {
+    fn default() -> Self {
+        Self { on: AtomicU64::new(0), gains: std::array::from_fn(|_| AtomicU32::new(1f32.to_bits())) }
+    }
+}
 
 impl Routes {
+    /// Sets the level of the route to a bus. It's at most 0 dB: a route only makes things quieter.
+    pub fn set_db(&self, bus: usize, db: f32) {
+        self.gains[bus].store(gain(db, 0.0).to_bits(), Relaxed);
+    }
+    pub fn db(&self, bus: usize) -> f32 {
+        decibels(f32::from_bits(self.gains[bus].load(Relaxed)))
+    }
+    /// What the sound is multiplied by on its way to a bus
+    pub(crate) fn target(&self, bus: usize) -> f32 {
+        if self.bits() & 1 << bus != 0 { f32::from_bits(self.gains[bus].load(Relaxed)) } else { 0.0 }
+    }
+    fn reset(&self) {
+        self.on.store(0, Relaxed);
+        (0..BUSES).for_each(|b| self.set_db(b, 0.0));
+    }
     fn set(&self, bus: usize, on: bool) {
         assert!(bus < BUSES);
         if on {
-            self.0.fetch_or(1 << bus, Relaxed);
+            self.on.fetch_or(1 << bus, Relaxed);
         } else {
-            self.0.fetch_and(!(1 << bus), Relaxed);
+            self.on.fetch_and(!(1 << bus), Relaxed);
         }
     }
     pub(crate) fn bits(&self) -> u64 {
-        self.0.load(Relaxed)
+        self.on.load(Relaxed)
     }
 }
 
@@ -86,13 +112,21 @@ pub struct Strip {
     pub solo: AtomicBool,
     /// Before the fader
     pub effects: Effects,
-    pub(crate) routes: Routes,
+    pub routes: Routes,
 }
 
 #[derive(Default)]
 pub struct Bus {
     pub level: Level,
-    pub(crate) routes: Routes,
+    pub routes: Routes,
+}
+
+/// The gain for a level in dB: none at the bottom of a fader.
+fn gain(db: f32, most: f32) -> f32 {
+    if db.is_nan() || db <= Level::MIN_DB { 0.0 } else { 10f32.powf(db.min(most) / 20.0) }
+}
+fn decibels(gain: f32) -> f32 {
+    (20.0 * gain.log10()).max(Level::MIN_DB)
 }
 
 /// A fader with its mute button and meter.
@@ -115,11 +149,10 @@ impl Level {
     pub const MIN_DB: f32 = -60.0;
 
     pub fn set_db(&self, db: f32) {
-        let gain = if db.is_nan() || db <= Self::MIN_DB { 0.0 } else { 10f32.powf(db.min(Self::MAX_DB) / 20.0) };
-        self.gain.store(gain.to_bits(), Relaxed);
+        self.gain.store(gain(db, Self::MAX_DB).to_bits(), Relaxed);
     }
     pub fn db(&self) -> f32 {
-        (20.0 * f32::from_bits(self.gain.load(Relaxed)).log10()).max(Self::MIN_DB)
+        decibels(f32::from_bits(self.gain.load(Relaxed)))
     }
     pub fn reset(&self) {
         self.set_db(0.0);
@@ -146,7 +179,7 @@ impl Strip {
         self.level.reset();
         self.solo.store(false, Relaxed);
         self.effects.reset();
-        self.routes.0.store(0, Relaxed);
+        self.routes.reset();
     }
     pub fn route(&self, bus: usize, on: bool) {
         self.routes.set(bus, on);

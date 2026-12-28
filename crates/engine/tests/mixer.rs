@@ -129,6 +129,47 @@ fn buses_go_to_buses() {
 }
 
 #[test]
+fn routes_have_levels() {
+    let mut r = Rig::new(&[0.4]);
+    let c = r.controls.clone();
+    c.inputs[0].route(0, true);
+    c.inputs[0].route(1, true);
+    assert!(c.send_bus(1, 2, true));
+    c.inputs[0].routes.set_db(1, -6.0206);
+    near(r.settled(1), 0.2);
+    near(r.settled(0), 0.4);
+    c.buses[1].routes.set_db(2, -6.0206);
+    near(r.settled(2), 0.1);
+    near(r.settled(1), 0.2);
+    // together with the fader
+    c.inputs[0].level.set_db(-6.0206);
+    near(r.settled(1), 0.1);
+    c.inputs[0].level.set_db(0.0);
+    // never louder, and without a jump from one sample to the next
+    c.inputs[0].routes.set_db(1, 20.0);
+    assert_eq!(c.inputs[0].routes.db(1), 0.0);
+    let rise = r.run(30, Some(1));
+    near(*rise.last().unwrap(), 0.4);
+    assert!(rise.windows(2).all(|w| (w[1][0] - w[0][0]).abs() < 0.002));
+    for silent in [Level::MIN_DB, f32::NAN] {
+        c.inputs[0].routes.set_db(1, silent);
+        near(r.settled(1), 0.0);
+    }
+    // off, it keeps its level; something new in its place doesn't have it
+    c.inputs[0].routes.set_db(1, -20.0);
+    c.inputs[0].route(1, false);
+    near(r.settled(1), 0.0);
+    c.inputs[0].route(1, true);
+    near(r.settled(1), 0.04);
+    c.close_bus(1);
+    c.open_bus(1);
+    assert_eq!((c.inputs[0].routes.db(1), c.buses[1].routes.db(2)), (0.0, 0.0));
+    c.inputs[0].routes.set_db(0, -20.0);
+    c.inputs[0].reset();
+    assert_eq!(c.inputs[0].routes.db(0), 0.0);
+}
+
+#[test]
 fn loops_are_refused_and_turning_around_never_howls() {
     let mut r = Rig::new(&[0.1]);
     let c = r.controls.clone();

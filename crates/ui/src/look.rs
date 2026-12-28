@@ -14,6 +14,14 @@ pub const SECONDARY: u32 = 0xa3a7af;
 /// What a colour's button has as text
 pub const PHYSICAL: (u32, u32) = (0x5aa9ff, 0x0b1725);
 pub const VIRTUAL: (u32, u32) = (0xb79cff, 0x181029);
+/// What a route's button has beyond its level: the colour over a strip, at 72%
+pub fn dimmed(colour: u32) -> u32 {
+    let part = |shift: u32| {
+        let (over, under) = ((colour >> shift) & 0xff, (STRIP >> shift) & 0xff);
+        ((over * 72 + under * 28 + 50) / 100) << shift
+    };
+    part(16) | part(8) | part(0)
+}
 pub const MUTED: (u32, u32) = (0xd93a40, 0xffffff);
 pub const SOLOED: (u32, u32) = (0xf2c14b, 0x241a00);
 pub const METER: [u32; 3] = [0x3fb984, 0xf2c14b, 0xe5484d];
@@ -30,5 +38,7 @@ pub const OFF: u32 = 0x6b707b;
 /// What effects that are on look like
 pub const LIT: (u32, u32) = (0xd5d8dd, 0x17181b);
 
+/// The width of a route's button, which is also the length of its volume
+pub const ROUTE_WIDTH: f32 = 76.0;
 /// The length of a source's volume
 pub const VOLUME: f32 = 44.0;

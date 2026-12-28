@@ -212,7 +212,7 @@ impl Engine {
             let gain = if solo && !strip.solo.load(Relaxed) { 0.0 } else { strip.level.target() };
             strip.level.add_peaks(peaks(input).map(|p| p * gain));
             for bus in bits(open) {
-                let target = if strip.routed(bus) { gain } else { 0.0 };
+                let target = gain * strip.routes.target(bus);
                 add(&mut self.sends[i][bus], target, self.smoothing, input, &mut self.mix[bus][..frames]);
             }
         }
@@ -266,8 +266,7 @@ impl Engine {
         for to in bits((bus.routes.bits() | self.sounding[b]) & open) {
             let send = &mut self.bus_sends[b][to];
             if left & 1 << to != 0 {
-                let target = if bus.routed(to) { 1.0 } else { 0.0 };
-                add(send, target, self.smoothing, mix, &mut self.mix[to][..frames]);
+                add(send, bus.routes.target(to), self.smoothing, mix, &mut self.mix[to][..frames]);
             } else {
                 *send = 0.0;
             }

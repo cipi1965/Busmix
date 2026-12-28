@@ -13,7 +13,7 @@ mod link;
 mod master;
 mod resample;
 
-pub use controls::{Bus, Controls, Level, Strip};
+pub use controls::{Bus, Controls, Level, Routes, Strip};
 pub use effects::{Compressor, Effects, Equalizer, Gate, Param};
 pub use engine::{Disconnected, Engine, MAX_BLOCK, Patch, PatchError, engine};
 pub use insert::{Insert, Seam};

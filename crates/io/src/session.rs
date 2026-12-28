@@ -6,8 +6,8 @@ use crate::files::{self, Only};
 use crate::plugins::{Event, Manager, PluginPlace, PluginStatus, Strip};
 use crate::stream::{InputFn, Stream};
 use crate::{Cable, Compressor, Device, Equalizer, Gate, Result, clock, platform};
-use busmix_engine::{BUSES, Controls, Engine, INPUTS, LinkStats, Master, Patch, SOURCES, engine, link};
-use std::collections::HashMap;
+use busmix_engine::{BUSES, Controls, Engine, INPUTS, LinkStats, Master, Patch, Routes, SOURCES, engine, link};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -213,6 +213,11 @@ fn free(used: impl Iterator<Item = usize> + Clone, most: usize, what: &str) -> R
     (0..most).find(|i| !used.clone().any(|u| u == *i)).ok_or(format!("there can be {most} {what}"))
 }
 
+fn set_levels(routes: &Routes, levels: &BTreeMap<String, f32>, layout: &Layout) {
+    let buses = layout.buses.iter().filter_map(|b| Some((b.index, levels.get(&b.id)?)));
+    buses.for_each(|(bus, db)| routes.set_db(bus, *db));
+}
+
 impl Session {
     /// Without `only`, the virtual devices stay as they are, and only those that are there already work.
     pub fn start(config: &Config, only: Option<Only>) -> Result<Self> {
@@ -246,7 +251,7 @@ impl Session {
         let buses = config.buses.iter().map(|b| session.add_bus(&Bus { to: vec![], ..b.clone() }));
         let buses = buses.collect::<Result<Vec<_>>>()?;
         for (bus, from) in config.buses.iter().zip(buses) {
-            session.send(from, &bus.to);
+            session.send(from, bus);
         }
         config.inputs.iter().try_for_each(|i| session.add_input(i).map(drop))?;
         let (run, sound) = (shared, config.sound);
@@ -306,6 +311,7 @@ impl Session {
         input.gate.apply(&strip.effects.gate);
         input.equalizer.apply(&strip.effects.equalizer);
         input.compressor.apply(&strip.effects.compressor);
+        set_levels(&strip.routes, &input.levels, &layout);
         layout.buses.iter().filter(|b| input.to.contains(&b.id)).for_each(|b| strip.route(b.index, true));
         let plugins = self.places(&input.plugins);
         let place = InputPlace { index, id: input.id.clone(), name: input.name.clone(), sources: vec![], plugins };
@@ -369,12 +375,13 @@ impl Session {
         };
         let (id, name, plugins) = (bus.id.clone(), bus.name.clone(), self.places(&bus.plugins));
         self.edit(|l| l.buses.push(BusPlace { index, id, name, goes, plugins }));
-        self.send(index, &bus.to);
+        self.send(index, bus);
         Ok(index)
     }
-    fn send(&self, from: usize, to: &[String]) {
+    fn send(&self, from: usize, bus: &Bus) {
         let layout = self.layout();
-        let to = layout.buses.iter().filter(|b| to.contains(&b.id));
+        set_levels(&self.controls().buses[from].routes, &bus.levels, &layout);
+        let to = layout.buses.iter().filter(|b| bus.to.contains(&b.id));
         // checked before, or a copy of a bus that makes no loop
         to.for_each(|b| {
             self.controls().send_bus(from, b.index, true);
@@ -472,6 +479,9 @@ impl Session {
         bus.name = layout.free_name(&bus.name);
         let copy = self.add_bus(&bus)?;
         let controls = self.controls();
+        let inputs = layout.inputs.iter().map(|i| &controls.inputs[i.index].routes);
+        let routes = inputs.chain(layout.buses.iter().map(|b| &controls.buses[b.index].routes));
+        routes.for_each(|r| r.set_db(copy, r.db(index)));
         layout.inputs.iter().filter(|i| controls.inputs[i.index].routed(index)).for_each(|i| {
             controls.inputs[i.index].route(copy, true);
         });
@@ -499,6 +509,10 @@ impl Session {
         let to = |routed: &dyn Fn(usize) -> bool| {
             layout.buses.iter().filter(|b| routed(b.index)).map(|b| b.id.clone()).collect()
         };
+        let levels = |routes: &Routes| {
+            let levels = layout.buses.iter().map(|b| (b.id.clone(), round(routes.db(b.index))));
+            levels.filter(|(_, db)| *db != 0.0).collect()
+        };
         let states = lock(&self.shared.plugin_states);
         let plugin = |p: &PluginPlace| config::Plugin {
             kind: p.kind,
@@ -522,6 +536,7 @@ impl Session {
                 mute: strip.level.mute.load(Relaxed),
                 solo: strip.solo.load(Relaxed),
                 to: to(&|b| strip.routed(b)),
+                levels: levels(&strip.routes),
                 gate: Gate::of(&strip.effects.gate),
                 equalizer: Equalizer::of(&strip.effects.equalizer),
                 compressor: Compressor::of(&strip.effects.compressor),
@@ -543,6 +558,7 @@ impl Session {
                 gain: round(bus.level.db()),
                 mute: bus.level.mute.load(Relaxed),
                 to: to(&|t| bus.routed(t)),
+                levels: levels(&bus.routes),
                 plugins: b.plugins.iter().map(plugin).collect(),
             }
         };

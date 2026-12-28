@@ -71,6 +71,7 @@ fn everything_can_change_while_it_runs() {
         gain: 0.0,
         mute: false,
         to: vec!["b1".into()],
+        levels: Default::default(),
         plugins: vec![],
     };
     let new = session.add_bus(&bus).unwrap();
@@ -108,6 +109,25 @@ fn everything_can_change_while_it_runs() {
     session.remove_bus(copy);
     until(&session, "all is as before", |s| near(peak(s, 0), LEVEL));
     assert_eq!(session.config(), setup(&[TONE], &["", "to = [\"b0\"]"]));
+}
+
+#[test]
+fn routes_keep_their_levels() {
+    let mut config = setup(&[TONE], &["", "to = [\"b0\"]\nlevels = { b0 = -6.0 }"]);
+    config.inputs[0].to = vec!["b1".into()];
+    config.inputs[0].levels = [("b0".to_owned(), -20.0), ("b1".to_owned(), -6.0)].into();
+    let session = Session::start(&config, None).unwrap();
+    until(&session, "it's quieter", |s| near(peak(s, 1), LEVEL * 0.501) && near(peak(s, 0), LEVEL * 0.251));
+    assert_eq!(session.config(), config, "also of a route that's off");
+    let copy = session.duplicate_bus(0).unwrap();
+    let controls = session.controls();
+    assert_eq!(controls.buses[1].routes.db(copy).round(), -6.0);
+    assert_eq!(controls.inputs[0].routes.db(copy).round(), -20.0);
+    let twin = session.duplicate_input(0).unwrap();
+    assert_eq!(controls.inputs[twin].routes.db(1).round(), -6.0);
+    session.remove_bus(1);
+    assert_eq!(session.config().inputs[0].levels.len(), 2, "those of the bus and its copy");
+    assert_eq!(session.config().check(), Ok(()));
 }
 
 #[test]
@@ -153,6 +173,7 @@ fn there_is_room_for_many() {
         gain: 0.0,
         mute: false,
         plugins: vec![],
+        levels: Default::default(),
         to: (n > 0).then(|| format!("b{}", n - 1)).into_iter().collect(),
     };
     for round in 0..3 {
