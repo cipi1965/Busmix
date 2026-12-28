@@ -232,12 +232,42 @@ fn unplugging_goes_silent_and_hands_the_link_back() {
 }
 
 #[test]
+fn effects_come_before_the_fader() {
+    let mut r = Rig::new(&[0.5, 0.5]);
+    r.controls.inputs[0].route(0, true);
+    r.controls.inputs[1].route(1, true);
+    let c = &r.controls.inputs[0].effects.compressor;
+    c.threshold.set(-20.0);
+    c.ratio.set(2.0);
+    c.on.store(true, Relaxed);
+    // 0.5 is -6.02 dB, 13.98 above the threshold: half of that goes
+    let expected = 10f32.powf(-13.01 / 20.0);
+    near(r.run(150, Some(0)).last().copied().unwrap(), expected);
+    // the fader changes the level, not what the compressor does
+    r.controls.inputs[0].level.set_db(-6.0);
+    near(r.run(150, Some(0)).last().copied().unwrap(), expected * 10f32.powf(-0.3));
+    // others stay as they are, and so does this one once it's used for something new
+    near(r.settled(1), 0.5);
+    r.controls.inputs[0].reset();
+    r.controls.inputs[0].route(0, true);
+    near(r.run(150, Some(0)).last().copied().unwrap(), 0.5);
+}
+
+#[test]
 fn the_audio_thread_never_allocates() {
     let mut r = Rig::new(&[0.1; INPUTS]);
     (0..BUSES).for_each(|b| r.controls.open_bus(b));
     // each bus to all after it, the most there can be without a loop
     (0..BUSES).for_each(|b| (b + 1..BUSES).for_each(|to| assert!(r.controls.send_bus(b, to, true))));
     r.controls.inputs.iter().for_each(|s| (0..BUSES).for_each(|b| s.route(b, true)));
+    let controls = r.controls.clone();
+    let effects = |on: bool| {
+        for Effects { gate, equalizer, compressor } in controls.inputs.iter().map(|s| &s.effects) {
+            [&gate.on, &equalizer.on, &equalizer.cutting, &compressor.on].iter().for_each(|s| s.store(on, Relaxed));
+            equalizer.high_gain.set(6.0);
+        }
+    };
+    effects(true);
     let mut receivers = vec![];
     for b in 1..BUSES {
         let (tx, rx) = link(RATE, 44_100);
@@ -258,6 +288,7 @@ fn the_audio_thread_never_allocates() {
         if n == 100 {
             r.controls.buses[3].level.mute.store(true, Relaxed);
             r.controls.close_bus(5);
+            effects(false);
         }
         r.engine.render(Some(0), &mut out, now);
         receivers.iter_mut().for_each(|rx| rx.pull(&mut pulled, now + 1_000_000));

@@ -36,6 +36,19 @@ fn mistakes_are_explained() {
 }
 
 #[test]
+fn effects_are_saved_if_they_were_changed() {
+    let text = "[[input]]\nid = \"a\"\nname = \"Voice\"\n[input.gate]\non = true\n[input.equalizer]\nmid_gain = -3.5";
+    let config = Config::parse(text).unwrap();
+    let voice = &config.inputs[0];
+    assert_eq!((voice.gate.on, voice.gate.threshold, voice.gate.range), (true, -45.0, 40.0));
+    assert_eq!((voice.equalizer.on, voice.equalizer.mid_gain, voice.equalizer.cut), (false, -3.5, 80.0));
+    assert_eq!(again(&config), config);
+    let saved = toml::to_string(&config).unwrap();
+    assert!(saved.contains("[input.gate]") && !saved.contains("compressor"), "{saved}");
+    assert!(Config::parse(&text.replace("mid_gain", "loud")).unwrap_err().contains("loud"));
+}
+
+#[test]
 fn ids_are_new_each_time() {
     let ids: std::collections::HashSet<_> = (0..1000).map(|_| new_id()).collect();
     assert_eq!(ids.len(), 1000);
@@ -52,13 +65,9 @@ fn old_files_still_work() {
     assert_eq!(buses, [("a1", "A1", false), ("b1", "Busmix B1", true)]);
     assert_eq!(old.buses[0].device.as_deref(), Some("default"));
     let last = Input {
-        id: "in1".into(),
-        name: "Busmix In 1".into(),
-        gain: 0.0,
-        mute: false,
-        solo: false,
         to: vec!["a1".into()],
         sources: vec![Source::new(From::Output)],
+        ..Input::new("in1".into(), "Busmix In 1".into())
     };
     assert_eq!((old.inputs.len(), &old.inputs[2]), (3, &last));
     assert_eq!((old.inputs[1].gain, &old.inputs[1].to), (-10.0, &vec!["a1".to_owned(), "b1".into()]));

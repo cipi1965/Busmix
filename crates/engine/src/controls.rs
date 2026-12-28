@@ -1,4 +1,4 @@
-use crate::{BUSES, INPUTS, SOURCES};
+use crate::{BUSES, Effects, INPUTS, SOURCES};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 /// Everything a user interface sets and reads, from any thread. Inputs, buses and sources that aren't in use have a
@@ -84,6 +84,8 @@ impl Routes {
 pub struct Strip {
     pub level: Level,
     pub solo: AtomicBool,
+    /// Before the fader
+    pub effects: Effects,
     pub(crate) routes: Routes,
 }
 
@@ -143,6 +145,7 @@ impl Strip {
     pub fn reset(&self) {
         self.level.reset();
         self.solo.store(false, Relaxed);
+        self.effects.reset();
         self.routes.0.store(0, Relaxed);
     }
     pub fn route(&self, bus: usize, on: bool) {

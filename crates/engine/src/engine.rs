@@ -1,3 +1,4 @@
+use crate::effects::Chain;
 use crate::{BUSES, Controls, Frame, INPUTS, Receiver, SOURCES, Sender};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
@@ -61,6 +62,7 @@ pub struct Engine {
     /// The sources of each input, a bit each
     members: [u128; INPUTS],
     source_gains: [f32; SOURCES],
+    effects: Box<[Chain]>,
     sinks: Box<[Option<Sender>]>,
     /// How much of each input is in each bus now, on its way to what the controls say
     sends: Box<[[f32; BUSES]]>,
@@ -88,6 +90,7 @@ pub fn engine(rate: u32, controls: Arc<Controls>) -> (Engine, Patch) {
         sources: (0..SOURCES).map(|_| None).collect(),
         members: [0; INPUTS],
         source_gains: [0.0; SOURCES],
+        effects: (0..INPUTS).map(|_| Chain::new(rate)).collect(),
         sinks: (0..BUSES).map(|_| None).collect(),
         sends: vec![[0.0; BUSES]; INPUTS].into(),
         bus_sends: vec![[0.0; BUSES]; BUSES].into(),
@@ -164,6 +167,7 @@ impl Engine {
             if self.members[i] == 0 {
                 // jump: there is nothing to hear change
                 self.sends[i] = [0.0; BUSES];
+                self.effects[i].reset();
                 continue;
             }
             let input = &mut self.input[..frames];
@@ -184,6 +188,7 @@ impl Engine {
                 level.add_peaks(peaks(source).map(|p| p * target));
                 add(&mut self.source_gains[n], target, self.smoothing, source, input);
             }
+            self.effects[i].run(&strip.effects, input);
             let gain = if solo && !strip.solo.load(Relaxed) { 0.0 } else { strip.level.target() };
             strip.level.add_peaks(peaks(input).map(|p| p * gain));
             for bus in bits(open) {

@@ -3,7 +3,7 @@
 use crate::config::{Bus, Config, From, Input, Source, check_name, new_id};
 use crate::files::{self, Only};
 use crate::stream::{InputFn, Stream};
-use crate::{Cable, Device, RATE, Result, clock, platform};
+use crate::{Cable, Compressor, Device, Equalizer, Gate, RATE, Result, clock, platform};
 use busmix_engine::{BUSES, Controls, Engine, INPUTS, LinkStats, Master, Patch, SOURCES, engine, link};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -241,6 +241,9 @@ impl Session {
         strip.level.set_db(input.gain);
         strip.level.mute.store(input.mute, Relaxed);
         strip.solo.store(input.solo, Relaxed);
+        input.gate.apply(&strip.effects.gate);
+        input.equalizer.apply(&strip.effects.equalizer);
+        input.compressor.apply(&strip.effects.compressor);
         layout.buses.iter().filter(|b| input.to.contains(&b.id)).for_each(|b| strip.route(b.index, true));
         let place = InputPlace { index, id: input.id.clone(), name: input.name.clone(), sources: vec![] };
         self.edit(|l| l.inputs.push(place));
@@ -377,6 +380,9 @@ impl Session {
                 mute: strip.level.mute.load(Relaxed),
                 solo: strip.solo.load(Relaxed),
                 to: to(&|b| strip.routed(b)),
+                gate: Gate::of(&strip.effects.gate),
+                equalizer: Equalizer::of(&strip.effects.equalizer),
+                compressor: Compressor::of(&strip.effects.compressor),
                 sources: i.sources.iter().map(source).collect(),
             }
         };

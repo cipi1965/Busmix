@@ -126,13 +126,9 @@ fn there_is_room_for_many() {
         assert!(session.add_bus(&bus(99)).unwrap_err().contains("64"));
         // through all of them in one block
         let input = Input {
-            id: "tone".into(),
-            name: "Tone".into(),
-            gain: 0.0,
-            mute: false,
-            solo: false,
             to: vec!["b63".into()],
             sources: vec![Source::new(From::Tone(440.0))],
+            ..Input::new("tone".into(), "Tone".into())
         };
         let input = session.add_input(&input).unwrap();
         until(&session, &format!("round {round}"), |s| near(peak(s, all[0]), LEVEL));
@@ -145,9 +141,16 @@ fn there_is_room_for_many() {
 #[test]
 fn a_saved_setup_comes_back_the_same() {
     let sources = format!("{TONE}, {{ from = {{ app = \"no-such-app\" }}, gain = -8.7, direct = true }}");
-    let config = setup(&["", &sources], &["mute = true\nto = [\"b2\"]", "device = \"nothing\"", ""]);
+    let mut config = setup(&["", &sources], &["mute = true\nto = [\"b2\"]", "device = \"nothing\"", ""]);
+    let input = &mut config.inputs[1];
+    (input.gate.on, input.gate.threshold) = (true, -52.3);
+    (input.equalizer.cutting, input.equalizer.cut, input.equalizer.high_gain) = (true, 120.0, -2.5);
+    (input.compressor.on, input.compressor.ratio, input.compressor.makeup) = (true, 4.5, 3.1);
     let session = Session::start(&config, None).unwrap();
     assert_eq!(session.config(), config);
+    let copy = session.duplicate_input(1).unwrap();
+    assert_eq!(session.config().inputs[2].compressor, config.inputs[1].compressor);
+    session.remove_input(copy);
     let again = Config::parse(&toml::to_string(&session.config()).unwrap()).unwrap();
     assert_eq!(again, config);
     until(&session, "names are known", |s| s.status().sources[1].name == "no-such-app");

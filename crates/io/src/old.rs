@@ -110,7 +110,7 @@ pub fn parse(text: &str) -> Result<Option<Config>> {
         let name = name.chars().take(64).collect();
         let (gain, mute, solo) = (old.gain, old.mute, old.solo);
         let sources = vec![Source { direct, ..Source::new(from) }];
-        config.inputs.push(Input { id, name, gain, mute, solo, to, sources });
+        config.inputs.push(Input { gain, mute, solo, to, sources, ..Input::new(id, name) });
     }
     Ok(Some(config))
 }

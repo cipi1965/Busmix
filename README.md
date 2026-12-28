@@ -5,6 +5,8 @@ A virtual audio mixer for macOS and Windows. Inputs and buses are added, renamed
 - **Inputs** each mix any number of sources: devices, single applications, and what applications play to the input
   itself, which can show as an output in their lists.
 - **Physical buses** play to a device. **Virtual buses** can show as a microphone in other applications.
+- Each input can have a **gate**, an **equalizer** (low cut and three bands) and a **compressor**, before its fader. For now
+  they're only set in the setup file: `[input.gate]`, `[input.equalizer]`, `[input.compressor]`, each with `on = true`.
 - Inputs go to any bus, and buses to any other bus, as long as nothing comes back to itself.
 
 ## Layout
@@ -67,5 +69,5 @@ busmix-ui`) also needs shaders compiled once on Windows, by `tools/compile-shade
 
 ## Not done yet
 
-EQ, compressor, gate, more than two channels, changing the order of strips, tray icon on Windows, ASIO, VBAN, installers. A
+the window's controls for effects, more than two channels, changing the order of strips, tray icon on Windows, ASIO, VBAN, installers. A
 release for Windows needs its own USB product ID: the current one is for private tests.

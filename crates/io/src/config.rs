@@ -1,4 +1,4 @@
-use crate::{Result, old};
+use crate::{Compressor, Equalizer, Gate, Result, old};
 use busmix_engine::{BUSES, INPUTS, SOURCES};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -55,9 +55,34 @@ pub struct Input {
     /// The IDs of the buses it goes to
     #[serde(default)]
     pub to: Vec<String>,
+    /// Its effects, in the order the sound goes through them
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub gate: Gate,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub equalizer: Equalizer,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub compressor: Compressor,
     /// All mixed together
     #[serde(default, rename = "source", skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<Source>,
+}
+
+impl Input {
+    /// One without sources that goes nowhere yet
+    pub fn new(id: String, name: String) -> Self {
+        Self {
+            id,
+            name,
+            gain: 0.0,
+            mute: false,
+            solo: false,
+            to: vec![],
+            gate: Gate::default(),
+            equalizer: Equalizer::default(),
+            compressor: Compressor::default(),
+            sources: vec![],
+        }
+    }
 }
 
 /// A bus is physical if it has a device, and virtual otherwise.

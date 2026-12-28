@@ -2,6 +2,7 @@
 
 mod clock;
 mod config;
+mod effects;
 pub mod files;
 mod old;
 mod session;
@@ -16,6 +17,7 @@ pub mod platform;
 
 pub use busmix_engine as engine;
 pub use config::{Bus, Config, From, Input, Source, new_id};
+pub use effects::{Compressor, Equalizer, Gate};
 pub use session::{BusPlace, Goes, InputPlace, Layout, Session, SlotStatus, SourcePlace, Status};
 pub use stream::{Activity, InputFn, OutputFn, Stream};
 

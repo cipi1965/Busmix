@@ -289,7 +289,7 @@ impl Mixer {
 
     pub fn add_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.session.layout().free_name("Input");
-        let input = Input { id: new_id(), name, gain: 0.0, mute: false, solo: false, to: vec![], sources: vec![] };
+        let input = Input::new(new_id(), name);
         match self.session.add_input(&input) {
             Ok(index) => {
                 self.open_menu(List::Sources(index), window, cx);

@@ -72,13 +72,9 @@ fn devices_follow_the_setup_while_in_use() {
         to: vec![],
     };
     let input = Input {
-        id: "test-out".into(),
-        name: "Test Out".into(),
-        gain: 0.0,
-        mute: false,
-        solo: false,
         to: vec!["test-mic".into()],
         sources: vec![Source::new(From::Tone(HZ))],
+        ..Input::new("test-out".into(), "Test Out".into())
     };
     let config = Config { inputs: vec![input], buses: vec![microphone("test-mic", "Test Mic")] };
     let session = Session::start(&config, Some(files::only_one().unwrap())).unwrap();
