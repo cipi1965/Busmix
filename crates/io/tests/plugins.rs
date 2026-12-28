@@ -309,3 +309,27 @@ fn long_run() {
     );
     assert_eq!((last, session.plugin_status().crashes), (before, 0));
 }
+
+/// Settings that aren't the usual ones are heard, and stay. `BUSMIX_STATE` is such settings of `BUSMIX_ONLY`.
+#[test]
+#[ignore = "needs a plugin's settings"]
+fn changed_settings_stay() {
+    let var = |name| std::env::var(name).unwrap_or_default();
+    let session = start("", "");
+    session.look_for_plugins(false);
+    until(&session, "all were found", 120.0, |s| s.found_plugins().complete);
+    let found = session.found_plugins();
+    for plugin in found.plugins.iter().filter(|p| p.name == var("BUSMIX_ONLY") && p.kind.name() == var("BUSMIX_KIND")) {
+        for state in [String::new(), var("BUSMIX_STATE")] {
+            let key = session.add_plugin(INPUT, &Plugin { state: state.clone(), ..Plugin::new(plugin) }).unwrap();
+            until(&session, "it works", 20.0, is(key, Condition::Works));
+            std::thread::sleep(Duration::from_millis(500));
+            session.update_plugins();
+            let now = session.config().inputs[0].plugins[0].state.clone();
+            println!("given {state:?}: peak {:.3}, has {now}", peak(&session));
+            // an Audio Unit's are in any order
+            assert!(state.is_empty() || now.len() == state.len(), "it has other settings");
+            session.remove_plugin(key);
+        }
+    }
+}
