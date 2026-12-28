@@ -316,7 +316,13 @@ mod tests {
         assert_eq!(cx.windows().len(), 1);
         let layout = cx.update(|cx| cx.global::<Running>().mixer.read(cx).session.layout());
         assert_eq!((&*layout.inputs[0].name, &*layout.buses[0].name), ("Guitar", "Headphones"));
-        std::thread::sleep(Duration::from_millis(300));
+        // on a busy computer it takes a while
+        for _ in 0..50 {
+            if !mixer::problems(&session).is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
         assert_eq!(mixer::problems(&session), ["Headphones: not connected"]);
     }
 
