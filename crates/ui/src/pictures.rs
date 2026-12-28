@@ -1,6 +1,7 @@
 //! Draws the window into pictures, without showing it: `cargo run --features pictures -- <folder>`.
 
-use crate::mixer::{Fader, List, Mixer};
+use crate::mixer::{End, Fader, List, Mixer};
+use busmix_io::engine::Cell;
 use busmix_io::{Config, Session};
 use gpui::{AppContext, HeadlessAppContext, px, size};
 use std::path::Path;
@@ -26,6 +27,8 @@ pub fn draw(folder: &Path) -> busmix_io::Result<()> {
         ("wide", Some(List::Matrix(Fader::Input(3)))),
         ("menu", Some(List::Strip(Fader::Bus(1)))),
         ("device", Some(List::Channels(Fader::Bus(0)))),
+        ("outputs", Some(List::Channels(Fader::Bus(0)))),
+        ("many", Some(List::Channels(Fader::Bus(0)))),
         ("plugins", Some(List::Plugins(Fader::Input(2)))),
     ] {
         // a list is where it belongs by the second frame
@@ -36,6 +39,16 @@ pub fn draw(folder: &Path) -> busmix_io::Result<()> {
                         Some(list) => mixer.open_menu(list, window, cx),
                         None => mixer.close_menu(window, cx),
                     }
+                }
+                // devices that this computer doesn't have
+                mixer.pretend = match name {
+                    "outputs" => Some(8),
+                    "many" => Some(32),
+                    _ => None,
+                };
+                mixer.update();
+                if name == "outputs" {
+                    mixer.set_cell(Fader::Bus(0), End::Device, (0, 6), Cell { on: true, db: -6.0 });
                 }
                 for (i, meters) in mixer.meters.iter_mut().enumerate() {
                     *meters = [-14., -13., -9., -20., -28., -27., -35., -60.].map(|db| db - i as f32 % 5.);

@@ -1,4 +1,4 @@
-use crate::{BUSES, CHANNELS, Effects, Frame, Grid, INPUTS, PAIRS, SOURCES};
+use crate::{BUSES, CHANNELS, Effects, Frame, Grid, INPUTS, Outputs, PAIRS, SOURCES};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 /// Everything a user interface sets and reads, from any thread. Inputs, buses and sources that aren't in use have a
@@ -32,6 +32,7 @@ impl Controls {
     pub fn close_bus(&self, bus: usize) {
         self.open.fetch_and(!(1 << bus), Relaxed);
         self.buses[bus].routes.reset();
+        self.buses[bus].outputs.set(None);
         let to = self.inputs.iter().map(|i| &i.routes).chain(self.buses.iter().map(|b| &b.routes));
         to.for_each(|r| {
             r.set(bus, false);
@@ -168,6 +169,8 @@ pub struct Bus {
     pub width: Width,
     pub level: Level,
     pub routes: Routes,
+    /// Which of its channels go where in its device
+    pub outputs: Outputs,
 }
 
 /// The gain for a level in dB: none at the bottom of a fader.

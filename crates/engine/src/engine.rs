@@ -1,6 +1,7 @@
 use crate::effects::Chain;
 use crate::grid::{Gains, Grid};
 use crate::insert::{Insert, Inserted};
+use crate::matrix::Crossed;
 use crate::shared::{Drain, Feed, Output, Supply};
 use crate::tap::{Tap, add_part};
 use crate::{BUSES, CHANNELS, Controls, DEVICE_PAIRS, FEEDS, Frame, INPUTS, OUTPUTS, PAIRS, Receiver, SOURCES, Sender};
@@ -13,7 +14,7 @@ const TAPS: usize = 2 * BUSES;
 /// The largest block any device asks for at once. Links must see each block whole, or their timing is off.
 pub const MAX_BLOCK: usize = 4096;
 /// Gains move in steps this long, with a straight line in between.
-const RAMP: usize = 32;
+pub(crate) const RAMP: usize = 32;
 const RAMP_SECONDS: f32 = 0.005;
 
 enum Change {
@@ -108,6 +109,8 @@ pub struct Engine {
     outputs: Box<[Option<Output>]>,
     /// The first output of each bus, then the second
     taps: Box<[Option<(usize, Tap)>]>,
+    /// The matrix of each bus's first output
+    crossed: Box<[Crossed]>,
     rate: u32,
     smoothing: f32,
     gains: Gains,
@@ -160,6 +163,7 @@ pub fn engine(rate: u32, controls: Arc<Controls>) -> (Engine, Patch) {
         effects: (0..INPUTS).map(|_| Chain::new(rate)).collect(),
         outputs: (0..OUTPUTS).map(|_| None).collect(),
         taps: vec![None; TAPS].into(),
+        crossed: (0..BUSES).map(|_| Crossed::new()).collect(),
         rate,
         smoothing: 1.0 - (-(RAMP as f32) / (RAMP_SECONDS * rate as f32)).exp(),
         gains: Gains::new(),
@@ -200,7 +204,7 @@ impl Engine {
             self.block(block.len() / pairs, now_ns);
             block.fill([0.0; 2]);
             if let Some(master) = master {
-                collect(&self.taps, &self.mix, master, block, pairs);
+                self.collect(master, block, pairs);
             }
         }
     }
@@ -232,7 +236,13 @@ impl Engine {
                     Change::Source(i, old)
                 }
                 Change::Output(i, new) => Change::Output(i, std::mem::replace(&mut self.outputs[i], new)),
-                Change::Bus(i, new) => Change::Bus(i, std::mem::replace(&mut self.taps[i], new)),
+                Change::Bus(i, new) => {
+                    let same = self.taps[i].map(|t| t.0) == new.map(|t| t.0);
+                    if let Some(crossed) = self.crossed.get_mut(i).filter(|_| !same) {
+                        crossed.restart();
+                    }
+                    Change::Bus(i, std::mem::replace(&mut self.taps[i], new))
+                }
                 Change::Insert(i, new) => Change::Insert(i, self.strips[i].insert.replace(new)),
             };
             let _ = self.returned.push(old);
@@ -351,14 +361,18 @@ impl Engine {
             left &= !(1 << b);
             self.bus(b, open, left, frames);
         }
-        for (i, output) in self.outputs.iter_mut().enumerate() {
-            let Some(output) = output else { continue };
-            let pairs = output.pairs();
-            let out = &mut self.out[..frames * pairs];
+        // taking an empty one's place costs no memory
+        let mut out = std::mem::take(&mut self.out);
+        for i in 0..OUTPUTS {
+            let Some(pairs) = self.outputs[i].as_ref().map(Output::pairs) else { continue };
+            let out = &mut out[..frames * pairs];
             out.fill([0.0; 2]);
-            let used = collect(&self.taps, &self.mix, i, out, pairs);
-            output.send(out, used, now_ns);
+            let used = self.collect(i, out, pairs);
+            if let Some(output) = &mut self.outputs[i] {
+                output.send(out, used, now_ns);
+            }
         }
+        self.out = out;
         for b in bits(self.was_open & !open) {
             // jump, should it be used again
             self.bus_gains[b] = 1.0;
@@ -433,22 +447,31 @@ impl Engine {
         }
         self.mix[b] = whole;
     }
-}
 
-/// Adds everything that goes to an output to `out`. Returns the pairs that are in use, a bit each.
-fn collect(taps: &[Option<(usize, Tap)>], mix: &[Wide], output: usize, out: &mut [Frame], pairs: usize) -> u32 {
-    let mut used = 0;
-    for ((_, tap), mix) in
-        taps.iter().zip(mix.iter().cycle()).filter_map(|(t, m)| Some((t.filter(|t| t.0 == output)?, m)))
-    {
-        used |= tap.used;
-        tap.each(|from, to, sides, gain| {
-            if to < pairs {
-                add_part(&mix[from], out[to..].iter_mut().step_by(pairs), sides, |_| gain);
+    /// Adds everything that goes to an output to `out`. Returns the pairs that are in use, a bit each.
+    fn collect(&mut self, output: usize, out: &mut [Frame], pairs: usize) -> u32 {
+        let mut used = 0;
+        for (i, tap) in self.taps.iter().enumerate() {
+            let Some((_, tap)) = tap.as_ref().filter(|t| t.0 == output) else { continue };
+            let b = i % BUSES;
+            let mix = &self.mix[b];
+            if i < BUSES {
+                let how = (tap, &self.gains, self.smoothing);
+                let mix = &mix[..self.controls.buses[b].width.pairs()];
+                if let Some(ours) = self.crossed[b].run(&self.controls.buses[b].outputs, how, mix, out, pairs) {
+                    used |= ours;
+                    continue;
+                }
             }
-        });
+            used |= tap.used;
+            tap.each(|from, to, sides, gain| {
+                if to < pairs {
+                    add_part(&mix[from], out[to..].iter_mut().step_by(pairs), sides, |_| gain);
+                }
+            });
+        }
+        used
     }
-    used
 }
 
 fn grid(routes: &crate::Routes, bus: usize, from: usize, to: usize) -> Grid {
@@ -465,7 +488,7 @@ fn grid(routes: &crate::Routes, bus: usize, from: usize, to: usize) -> Grid {
 }
 
 /// Moves a gain one step towards its target; returns the old and new values.
-fn step(gain: &mut f32, target: f32, smoothing: f32) -> (f32, f32) {
+pub(crate) fn step(gain: &mut f32, target: f32, smoothing: f32) -> (f32, f32) {
     let from = *gain;
     *gain += (target - from) * smoothing;
     if (*gain - target).abs() < 1e-5 {

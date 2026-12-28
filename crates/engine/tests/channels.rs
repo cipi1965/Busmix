@@ -265,3 +265,103 @@ fn changes_dont_click_and_effects_keep_the_balance() {
     assert!((0.8..0.9).contains(&down), "{down}");
     assert!(all.iter().all(|i| (got[*i] - 5.0 * level(*i) * down).abs() < 1e-3), "{got:?}");
 }
+
+#[test]
+fn a_bus_goes_through_a_matrix_to_its_device() {
+    let on = |db: f32| Cell { on: true, db };
+    let mut r = Rig::new(8, 32);
+    r.input(0, 8, &[0, 1, 2, 3, 4, 5, 6, 7]);
+    r.bus(0, 8, &[0, 1, 2, 3, 4, 5, 6, 7]);
+    r.controls.inputs[0].route(0, true);
+    // each crossing alone, and nothing anywhere else
+    for (from, to) in (0..8).flat_map(|i| (0..64).map(move |j| (i, j))) {
+        let mut matrix = Matrix::default();
+        matrix.set(from, to, on(0.0));
+        r.controls.buses[0].outputs.set(Some(matrix));
+        // long enough for the gains to arrive
+        let out = (0..12).map(|_| r.block()).last().unwrap();
+        for (at, x) in out[out.len() - 32..].as_flattened().iter().enumerate() {
+            let wanted = if at == to { level(from) } else { 0.0 };
+            assert!((x - wanted).abs() < 1e-6, "{from} to {to}: {x} in {at}");
+        }
+    }
+    // several, with levels, and another bus in the same place
+    let mut matrix = Matrix::default();
+    for (i, j, db) in [(0, 0, 0.0), (1, 0, -6.0), (2, 63, 0.0), (0, 63, -20.0)] {
+        matrix.set(i, j, on(db));
+    }
+    r.controls.buses[0].outputs.set(Some(matrix));
+    assert_eq!(matrix.channels(), [0, 63]);
+    r.bus(1, 2, &[0, 1]);
+    r.controls.inputs[0].route(1, true);
+    r.controls.inputs[0].routes.set_grid(1, Some(Grid::usual(2, 2)));
+    let got = r.settled();
+    let db = |db: f32| 10f32.powf(db / 20.0);
+    let wanted = [2.0 * level(0) + level(1) * db(-6.0), level(1), level(2) + level(0) * db(-20.0)];
+    assert!((got[0] - wanted[0]).abs() < 1e-5 && (got[1] - wanted[1]).abs() < 1e-5, "{got:?}");
+    assert!((got[63] - wanted[2]).abs() < 1e-5 && got[2..63].iter().all(|x| *x == 0.0), "{got:?}");
+}
+
+#[test]
+fn a_matrix_comes_and_goes_without_a_click() {
+    for (width, usual) in [(2, vec![0, 1]), (2, vec![2]), (6, vec![0, 1]), (8, vec![0, 1, 2, 3, 4, 5, 6, 7])] {
+        let mut r = Rig::new(8, 4);
+        r.input(0, width, &(0..width).collect::<Vec<_>>());
+        r.bus(0, width, &usual);
+        r.controls.inputs[0].route(0, true);
+        let before = r.settled();
+        let mut last = before.clone();
+        let mut smooth = |r: &mut Rig, blocks: usize| {
+            for _ in 0..blocks {
+                for frame in r.block().chunks(4) {
+                    let now = frame.as_flattened();
+                    let jump = now.iter().zip(&last).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+                    assert!(jump < 0.002, "{width} {usual:?}: {jump}");
+                    last = now.to_vec();
+                }
+            }
+        };
+        // the same as the usual one is no change, but for its steps of half a dB
+        let same = Matrix::usual(width, &usual);
+        r.controls.buses[0].outputs.set(Some(same));
+        smooth(&mut r, 20);
+        r.expect(&before.iter().map(|x| x * 1.0).collect::<Vec<_>>());
+        let mut swapped = Matrix::default();
+        swapped.set(0, 7, Cell { on: true, db: 0.0 });
+        r.controls.buses[0].outputs.set(Some(swapped));
+        smooth(&mut r, 30);
+        r.controls.buses[0].outputs.set(None);
+        smooth(&mut r, 30);
+        assert_eq!(r.settled(), before, "exactly as it was");
+    }
+}
+
+#[test]
+fn a_new_tap_takes_over_from_a_matrix() {
+    let mut r = Rig::new(2, 4);
+    r.input(0, 2, &[0, 1]);
+    r.bus(0, 2, &[0, 1]);
+    r.controls.inputs[0].route(0, true);
+    let mut custom = Matrix::default();
+    custom.set(0, 4, Cell { on: true, db: 0.0 });
+    r.controls.buses[0].outputs.set(Some(custom));
+    let mut last = r.settled();
+    // as the session does it: the matrix first, then the same as a tap, then no matrix
+    for step in 0..3 {
+        match step {
+            0 => r.controls.buses[0].outputs.set(Some(Matrix::usual(2, &[2, 3]))),
+            1 => r.bus(0, 2, &[2, 3]),
+            _ => r.controls.buses[0].outputs.set(None),
+        }
+        // the first two while the gains still move
+        for _ in 0..if step == 2 { 30 } else { 1 } {
+            for frame in r.block().chunks(4) {
+                let now = frame.as_flattened();
+                assert!(now[..2] == [0.0, 0.0], "nothing in the outputs from before the matrix");
+                assert!(now.iter().zip(&last).all(|(a, b)| (a - b).abs() < 0.002), "{step}");
+                last = now.to_vec();
+            }
+        }
+    }
+    assert_eq!(last, [0.0, 0.0, level(0), level(1), 0.0, 0.0, 0.0, 0.0]);
+}

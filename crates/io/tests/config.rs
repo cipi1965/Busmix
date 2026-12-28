@@ -135,6 +135,8 @@ fn channels_and_grids_are_checked() {
     let good = [
         ("channels = 8\nto = [\"b\"]\ngrids = { b = [[8, 1, -12.5], [1, 2, 0.0]] }", "outputs = [3, 4]"),
         ("channels = 4\ngrids = { b = [] }", "channels = 6\noutputs = [1]"),
+        ("", "channels = 4\nmatrix = [[1, 1, 0.0], [4, 64, -12.5]]"),
+        ("", "matrix = []"),
         (&source("[64]"), "channels = 2"),
     ];
     for (input, bus) in good {
@@ -148,6 +150,10 @@ fn channels_and_grids_are_checked() {
         ("", "outputs = [1, 2, 3]"),
         ("", "outputs = [0]"),
         ("", "outputs = [2, 2]"),
+        ("", "matrix = [[3, 1, 0.0]]"),
+        ("", "matrix = [[1, 65, 0.0]]"),
+        ("", "matrix = [[0, 1, 0.0]]"),
+        ("", "matrix = [[1, 1, 0.5]]"),
         (&source("[65]"), ""),
         (&source("[1, 2, 3, 4]"), ""),
         ("grids = { b = [[3, 1, 0.0]] }", ""),
@@ -163,5 +169,8 @@ fn channels_and_grids_are_checked() {
     // setups from before have two channels everywhere, and are saved without a word about it
     let plain = Config::parse(&text("", "")).unwrap();
     assert_eq!((plain.inputs[0].channels, plain.buses[0].channels), (2, 2));
-    assert!(!toml::to_string(&plain).unwrap().contains("channels"));
+    let saved = toml::to_string(&plain).unwrap();
+    assert!(!saved.contains("channels") && !saved.contains("matrix"));
+    let ours = text("", "matrix = []").replace("\ndevice = \"d\"\n", "\n");
+    assert!(Config::parse(&ours).is_err(), "one without a device has no outputs: {ours}");
 }

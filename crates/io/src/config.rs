@@ -1,5 +1,5 @@
 use crate::{Compressor, Equalizer, Gate, Result, Shape, old};
-use busmix_engine::{BUSES, CHANNELS, Cell, Grid, INPUTS, Level, SOURCES};
+use busmix_engine::{BUSES, CHANNELS, Cell, Grid, INPUTS, Level, Matrix, SOURCES};
 use busmix_plugin_link::Kind;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -73,6 +73,28 @@ pub(crate) fn grid(crossings: &[Crossing]) -> Grid {
     let mut grid = Grid::default();
     crossings.iter().for_each(|Crossing(from, to, db)| grid.set(from - 1, to - 1, Cell { on: true, db: *db }));
     grid
+}
+
+/// The same for the device of a bus
+pub(crate) fn matrix(crossings: &[Crossing]) -> Matrix {
+    let mut matrix = Matrix::default();
+    crossings.iter().for_each(|Crossing(from, to, db)| matrix.set(from - 1, to - 1, Cell { on: true, db: *db }));
+    matrix
+}
+pub(crate) fn matrix_crossings(matrix: &Matrix) -> Vec<Crossing> {
+    matrix.on().map(|(from, to, cell)| Crossing(from + 1, to + 1, cell.db)).collect()
+}
+pub(crate) fn check_matrix(bus: &Bus) -> Result<()> {
+    let fits = |Crossing(from, to, db): &Crossing| {
+        (1..=bus.channels).contains(from) && (1..=Shape::MOST).contains(to) && (Level::MIN_DB..=0.0).contains(db)
+    };
+    match &bus.matrix {
+        Some(_) if bus.device.is_none() => Err(format!("{} has a matrix, but no device", bus.name)),
+        Some(all) if !all.iter().all(fits) => {
+            Err(format!("{} and its device don't have all channels of its matrix", bus.name))
+        }
+        _ => Ok(()),
+    }
 }
 
 pub(crate) fn check_channels(channels: usize) -> Result<()> {
@@ -206,6 +228,9 @@ pub struct Bus {
     /// Which of the device's channels, counted from 1: one gets both sides. Without any, the usual ones.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outputs: Vec<usize>,
+    /// Instead of that, which of its channels go to which of the device's. Others are off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matrix: Option<Vec<Crossing>>,
     /// Whether applications see a virtual bus as a microphone with its name
     #[serde(default, skip_serializing_if = "is_default")]
     pub microphone: bool,
@@ -240,6 +265,7 @@ impl Bus {
             channels: 2,
             device: None,
             outputs: vec![],
+            matrix: None,
             microphone: false,
             daw: false,
             gain: 0.0,
@@ -378,7 +404,7 @@ impl Config {
         for input in &self.inputs {
             input.sources.iter().try_for_each(|s| check_chosen(&s.channels, input.channels))?;
         }
-        self.buses.iter().try_for_each(|b| check_chosen(&b.outputs, b.channels))?;
+        self.buses.iter().try_for_each(|b| check_chosen(&b.outputs, b.channels).and_then(|()| check_matrix(b)))?;
         let places: HashMap<&str, usize> = self.buses.iter().enumerate().map(|(i, b)| (b.id.as_str(), i)).collect();
         let place = |id: &String| places.get(id.as_str()).copied().ok_or(format!("there is no bus with the ID {id}"));
         let grids = self.inputs.iter().map(|i| (&i.name, i.channels, &i.grids));

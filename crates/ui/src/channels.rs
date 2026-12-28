@@ -3,10 +3,10 @@
 
 use crate::effects::CROSS;
 use crate::look::*;
-use crate::mixer::{Fader, Held, List, Mixer, position, route_position};
+use crate::mixer::{End, Fader, Held, List, Mixer, position, route_position};
 use crate::plugins::line;
 use crate::strips::icon;
-use busmix_io::engine::Cell;
+use busmix_io::engine::{Cell, Matrix};
 use busmix_io::{From, Goes, SlotStatus, Strip};
 use gpui::{
     AccessibleAction, AnyElement, Background, ClickEvent, Context, Div, FocusHandle, KeyDownEvent, MouseButton,
@@ -21,14 +21,13 @@ const STEP: (f32, f32) = (CELL + 4.0, 28.0);
 /// What's beside the crossings
 const SIDE: f32 = 58.0;
 
-/// Such as `3-4`, `1` or `2, 5`.
+/// Such as `3-4`, `1` or `1-2, 5`.
 fn names(channels: &[usize]) -> String {
-    match channels {
-        [] => String::new(),
-        [one] => one.to_string(),
-        [first, .., last] if channels.windows(2).all(|w| w[1] == w[0] + 1) => format!("{first}-{last}"),
-        _ => channels.iter().map(usize::to_string).collect::<Vec<_>>().join(", "),
-    }
+    let runs = channels.chunk_by(|a, b| *b == a + 1).map(|run| match run {
+        [first, .., last] => format!("{first}-{last}"),
+        _ => run[0].to_string(),
+    });
+    runs.collect::<Vec<_>>().join(", ")
 }
 
 /// What can be chosen of a device with so many channels, for a strip with so many: as many together first.
@@ -132,16 +131,35 @@ impl Mixer {
     }
 
     /// Changes a crossing.
-    pub fn set_cell(&mut self, from: Fader, to: usize, at: (usize, usize), cell: Cell) {
-        if let Some(strip) = from.strip() {
-            self.layout.set_cell(self.session.controls(), strip, to, at, cell);
+    pub fn set_cell(&mut self, from: Fader, to: End, at: (usize, usize), cell: Cell) {
+        let controls = self.session.controls();
+        match (to, from) {
+            (End::Bus(to), _) => {
+                if let Some(strip) = from.strip() {
+                    self.layout.set_cell(controls, strip, to, at, cell);
+                }
+            }
+            (End::Device, Fader::Bus(bus)) => {
+                self.layout.set_output_cell(controls, bus, &self.status.buses[bus].using, at, cell);
+            }
+            _ => {}
         }
     }
-    pub fn cell(&self, from: Fader, to: usize, (i, j): (usize, usize)) -> Cell {
-        from.strip().map_or(Cell::default(), |s| self.layout.grid(self.controls(), s, to).cell(i, j))
+    pub fn cell(&self, from: Fader, to: End, (i, j): (usize, usize)) -> Cell {
+        match (to, from) {
+            (End::Bus(to), _) => {
+                from.strip().map_or(Cell::default(), |s| self.layout.grid(self.controls(), s, to).cell(i, j))
+            }
+            (End::Device, Fader::Bus(bus)) => self.outputs(bus).cell(i, j),
+            _ => Cell::default(),
+        }
+    }
+    /// How a bus goes into its device.
+    fn outputs(&self, bus: usize) -> Matrix {
+        self.layout.matrix(self.controls(), bus, &self.status.buses[bus].using)
     }
 
-    fn nudge_cell(&mut self, from: Fader, to: usize, at: (usize, usize), by: f32, cx: &mut Context<Self>) {
+    fn nudge_cell(&mut self, from: Fader, to: End, at: (usize, usize), by: f32, cx: &mut Context<Self>) {
         let cell = self.cell(from, to, at);
         // it isn't turned off by that, but on if it gets louder, with the level it had
         if cell.on {
@@ -156,7 +174,7 @@ impl Mixer {
     fn crossing(
         &self,
         from: Fader,
-        to: usize,
+        to: End,
         at: (usize, usize),
         cell: Cell,
         (colour, front): (u32, u32),
@@ -286,6 +304,22 @@ impl Mixer {
         deferred(anchored().snap_to_window_with_margin(px(8.)).child(panel)).with_priority(2).into_any_element()
     }
 
+    /// The number of a row, and how loud that channel is.
+    fn row_side(&self, from: Fader, i: usize) -> Div {
+        let peak = self.meter(from)[i];
+        let colour = METER[if peak <= -18.0 {
+            0
+        } else if peak <= -3.0 {
+            1
+        } else {
+            2
+        }];
+        let level = div().w(px(16.)).h(px(4.)).rounded(px(1.)).bg(rgb(TRACK));
+        let level = level.child(div().h_full().w(px(16. * position(peak))).rounded(px(1.)).bg(rgb(colour)));
+        let number = div().text_size(px(11.)).w(px(13.)).flex().justify_end().child((i + 1).to_string());
+        div().w(px(SIDE - 15.)).h(px(STEP.1)).flex_none().flex().items_center().gap(px(6.)).child(number).child(level)
+    }
+
     pub fn matrix_panel(&self, from: Fader, name: &str, focus: &FocusHandle, cx: &mut Context<Self>) -> AnyElement {
         let title = format!("Channels of {name}");
         let (Some(to), Some(routes)) = (self.matrix_bus(from), from.routes(self.controls())) else {
@@ -343,25 +377,13 @@ impl Mixer {
         let rows = from.strip().map_or(2, |s| self.layout.channels(s));
         let columns = self.layout.channels(Strip::Bus(to));
         let now = from.strip().map_or(Default::default(), |s| self.layout.grid(self.controls(), s, to));
-        let peaks = self.meter(from);
         let number = |n: usize| div().text_size(px(11.)).child(n.to_string());
         let heads = (1..=columns).map(|n| number(n).w(px(CELL)).flex().justify_center());
         let lines: Vec<_> = (0..rows)
             .map(|i| {
-                let peak = peaks[i];
-                let colour = METER[if peak <= -18.0 {
-                    0
-                } else if peak <= -3.0 {
-                    1
-                } else {
-                    2
-                }];
-                let level = div().w(px(16.)).h(px(4.)).rounded(px(1.)).bg(rgb(TRACK));
-                let level = level.child(div().h_full().w(px(16. * position(peak))).rounded(px(1.)).bg(rgb(colour)));
-                let side = div().w(px(SIDE - 15.)).flex_none().flex().items_center().gap(px(6.));
-                let side = side.child(number(i + 1).w(px(13.)).flex().justify_end()).child(level);
+                let side = self.row_side(from, i);
                 let cells: Vec<_> = (0..columns)
-                    .map(|j| self.crossing(from, to, (i, j), now.cell(i, j), colours, cx).into_any_element())
+                    .map(|j| self.crossing(from, End::Bus(to), (i, j), now.cell(i, j), colours, cx).into_any_element())
                     .collect();
                 div().h(px(STEP.1)).flex().items_center().child(side).child(div().flex().gap(px(4.)).children(cells))
             })
@@ -419,11 +441,18 @@ impl Mixer {
     /// The channels in use of a device, beside its name. Not if there's nothing to choose.
     pub fn channel_chip(&self, fader: Fader, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (slot, _, chosen) = self.device_of(fader)?;
-        let using = if chosen.is_empty() { &slot.using } else { chosen };
-        if using.is_empty() || (chosen.is_empty() && slot.channels < 2) {
+        let crossed = match fader {
+            Fader::Bus(b) => {
+                self.controls().buses[b].outputs.get().map(|m| m.channels().iter().map(|c| c + 1).collect())
+            }
+            _ => None,
+        };
+        let using: Vec<usize> =
+            crossed.clone().unwrap_or_else(|| if chosen.is_empty() { slot.using.clone() } else { chosen.into() });
+        if crossed.is_none() && (using.is_empty() || (chosen.is_empty() && slot.channels < 2)) {
             return None;
         }
-        let text = names(using);
+        let text = if using.is_empty() { "none".into() } else { names(&using) };
         let label = format!("Channels {text} of {}: choose others", slot.name);
         let press = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
             this.open_menu(List::Channels(fader), window, cx)
@@ -431,6 +460,7 @@ impl Mixer {
         let chip = self
             .pressable(format!("channels-{}", fader.key()), Role::Button, label, press, cx)
             .flex_none()
+            .max_w(px(90.))
             .h(px(19.))
             .px(px(8.))
             .flex()
@@ -441,12 +471,17 @@ impl Mixer {
             .focus_visible(|s| s.bg(rgb(HIGHLIGHT)))
             .text_size(px(11.))
             .text_color(rgb(TEXT))
-            .child(text);
+            .child(div().min_w_0().truncate().child(text));
         Some(chip.into_any_element())
     }
 
     pub fn channel_panel(&self, fader: Fader, focus: &FocusHandle, cx: &mut Context<Self>) -> AnyElement {
         let Some((slot, width, chosen)) = self.device_of(fader) else { return div().into_any_element() };
+        if let Fader::Bus(bus) = fader
+            && slot.channels > 0
+        {
+            return self.output_panel(bus, focus, cx);
+        }
         let what = if matches!(fader, Fader::Bus(_)) { "Outputs" } else { "Inputs" };
         let using = if chosen.is_empty() { slot.using.clone() } else { chosen.to_vec() };
         let mut content = vec![];
@@ -499,6 +534,127 @@ impl Mixer {
             content.extend([line().into_any_element(), text.child(problem).into_any_element()]);
         }
         self.channel_frame("channels", format!("{what} of {}", slot.name), focus, None, content, cx)
+    }
+
+    /// The matrix of a bus on the way to its device, below buttons for what's usual.
+    fn output_panel(&self, bus: usize, focus: &FocusHandle, cx: &mut Context<Self>) -> AnyElement {
+        let from = Fader::Bus(bus);
+        let slot = &self.status.buses[bus];
+        let (rows, columns) = (self.layout.channels(Strip::Bus(bus)), slot.channels);
+        let now = self.outputs(bus);
+        let place = self.layout.bus(bus).map(|b| b.outputs.clone()).unwrap_or_default();
+        let changed = !place.is_empty() || self.controls().buses[bus].outputs.get().is_some();
+        let choose = move |channels: Vec<usize>| {
+            move |this: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
+                this.problem = this.session.set_bus_outputs(bus, &channels).err();
+                this.layout = this.session.layout();
+                cx.notify();
+            }
+        };
+        let reset = self
+            .pressable("outputs-reset".into(), Role::Button, "Reset: the usual outputs".into(), choose(vec![]), cx)
+            .flex_none()
+            .rounded(px(3.))
+            .text_size(px(11.))
+            .text_color(rgb(if changed { TEXT } else { OFF }))
+            .focus_visible(|s| s.bg(rgb(HIGHLIGHT)))
+            .child("Reset");
+        let wide = SIDE + columns.min(8) as f32 * STEP.0 + 12.;
+        let together: Vec<Vec<usize>> = (1..=columns)
+            .step_by(rows)
+            .filter(|first| first + rows - 1 <= columns)
+            .map(|first| (first..first + rows).collect())
+            .collect();
+        let chips = together.into_iter().map(|channels| {
+            let text = names(&channels);
+            let usual = Matrix::usual(rows, &channels.iter().map(|c| c - 1).collect::<Vec<_>>());
+            let on = usual.sounds_like(&now);
+            self.pressable(
+                format!("outputs-{text}"),
+                Role::RadioButton,
+                format!("Outputs {text}"),
+                choose(channels),
+                cx,
+            )
+            .aria_toggled(if on { Toggled::True } else { Toggled::False })
+            .flex_none()
+            .min_w(px(46.))
+            .h(px(24.))
+            .px(px(6.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(4.))
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .focus_visible(|s| s.border_color(rgb(TEXT)))
+            .bg(rgb(if on { LIT.0 } else { HIGHLIGHT }))
+            .text_color(rgb(if on { LIT.1 } else { TEXT }))
+            .text_size(px(11.))
+            .child(text)
+        });
+        let chips: Vec<_> = chips.collect();
+        let number =
+            |n: usize| div().flex_none().w(px(CELL)).flex().justify_center().text_size(px(11.)).child(n.to_string());
+        let heads = div().h(px(18.)).flex().gap(px(4.)).children((1..=columns).map(number));
+        let lines: Vec<_> = (0..rows)
+            .map(|i| {
+                let cells: Vec<_> = (0..columns)
+                    .map(|j| self.crossing(from, End::Device, (i, j), now.cell(i, j), PHYSICAL, cx).into_any_element())
+                    .collect();
+                div().h(px(STEP.1)).flex().items_center().gap(px(4.)).children(cells)
+            })
+            .collect();
+        let title = small("Outputs").text_size(px(10.)).h(px(16.)).pl(px(SIDE - 15.));
+        // the numbers of the bus stay where they are
+        let sides = div().flex_none().pt(px(18.)).children((0..rows).map(|i| self.row_side(from, i)));
+        let grid = div()
+            .id("outputs-grid")
+            .flex_none()
+            .w(px(columns.min(8) as f32 * STEP.0 - 4.))
+            .overflow_x_scroll()
+            .track_scroll(&self.outputs_scroll);
+        let grid = grid.child(div().w(px(columns as f32 * STEP.0 - 4.)).children([heads]).children(lines));
+        let bar = (columns > 8).then(|| {
+            let (seen, all) = (8. * STEP.0 - 4., columns as f32 * STEP.0 - 4.);
+            let at = (-f32::from(self.outputs_scroll.offset().x) / (all - seen)).clamp(0., 1.);
+            let length = seen * seen / all;
+            let bar = div().ml(px(at * (seen - length))).w(px(length)).h(px(3.)).rounded(px(1.5)).bg(rgb(0x5b606b));
+            div().pl(px(SIDE - 15.)).pt(px(5.)).child(bar)
+        });
+        let mut content = vec![
+            div()
+                .px(px(15.))
+                .pb(px(12.))
+                .w(px(wide.max(300.)))
+                .flex()
+                .flex_wrap()
+                .gap(px(4.))
+                .children(chips)
+                .into_any_element(),
+            div()
+                .pl(px(15.))
+                .pr(px(11.))
+                .pb(px(10.))
+                .w(px(wide.max(300.)))
+                .child(title)
+                .child(div().flex().child(sides).child(grid))
+                .children(bar)
+                .into_any_element(),
+        ];
+        if let Some(problem) = &slot.problem {
+            let text =
+                div().max_w(px(wide.max(300.))).px(px(15.)).py(px(8.)).text_size(px(11.)).text_color(rgb(PROBLEM));
+            content.extend([line().into_any_element(), text.child(problem.clone()).into_any_element()]);
+        }
+        self.channel_frame(
+            "channels",
+            format!("Outputs of {}", slot.name),
+            focus,
+            Some(reset.into_any_element()),
+            content,
+            cx,
+        )
     }
 
     /// How many channels a strip has, in its menu.
@@ -558,6 +714,7 @@ mod tests {
         assert_eq!((wide[1].1.len(), wide[2].1.len()), (5, 10));
         assert_eq!(texts(1, 8), [("One, for both sides", vec!["1".into()])]);
         assert!(texts(0, 2).is_empty());
+        assert_eq!((names(&[1, 2, 5, 6]), names(&[3, 4, 7])), ("1-2, 5-6".into(), "3-4, 7".to_owned()));
         assert_eq!((names(&[2, 5]), names(&[2, 1]), names(&[])), ("2, 5".into(), "2, 1".into(), String::new()));
     }
 }

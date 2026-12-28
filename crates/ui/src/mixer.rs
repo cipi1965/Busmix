@@ -13,8 +13,8 @@ use busmix_io::{
     Status, Strip, files, new_id, platform,
 };
 use gpui::{
-    AppContext, Context, Entity, FocusHandle, KeyDownEvent, MouseButton, MouseMoveEvent, Pixels, Point, Window,
-    WindowBounds, px,
+    AppContext, Context, Entity, FocusHandle, KeyDownEvent, MouseButton, MouseMoveEvent, Pixels, Point, ScrollHandle,
+    Window, WindowBounds, px,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -88,14 +88,22 @@ impl Fader {
     }
 }
 
+/// Where a matrix goes.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum End {
+    Bus(usize),
+    /// That of the bus itself
+    Device,
+}
+
 /// What the mouse has hold of.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Held {
     Fader(Fader),
     /// The level of a route to a bus, and what it was in dB when it was taken
     Route(Fader, usize, f32),
-    /// The level of a crossing on the way to a bus, by its channels, and what it was
-    Cell(Fader, usize, (usize, usize), f32),
+    /// The level of a crossing on the way to a bus or a device, by its channels, and what it was
+    Cell(Fader, End, (usize, usize), f32),
     /// A setting of an input's effects
     Dial(usize, Dial),
     /// A point of an input's equalizer
@@ -179,6 +187,11 @@ pub struct Mixer {
     pub band: Band,
     /// Scrolled so far, less than a step
     pub scrolled: f32,
+    /// How many outputs the first bus's device seems to have, for tests and pictures
+    #[cfg(any(test, feature = "pictures"))]
+    pub pretend: Option<usize>,
+    /// How far the matrix of a bus's outputs is scrolled
+    pub outputs_scroll: ScrollHandle,
     timing: Timing,
     /// Where its window is, or was
     pub bounds: Option<WindowBounds>,
@@ -260,6 +273,9 @@ impl Mixer {
             shown: Shown::default(),
             band: Band::Mid,
             scrolled: 0.0,
+            #[cfg(any(test, feature = "pictures"))]
+            pretend: None,
+            outputs_scroll: ScrollHandle::new(),
             timing: Timing::new(timed),
             bounds: None,
         }
@@ -306,6 +322,7 @@ impl Mixer {
         if list == List::Remote {
             self.remote.look();
         }
+        self.outputs_scroll = ScrollHandle::new();
         self.menu = Some(Menu { list, found: None, focus, before });
         self.problem = None;
         if let List::Picker(_) = list {
@@ -550,6 +567,13 @@ impl Mixer {
     pub fn update(&mut self) {
         let fall = self.timing.frame().as_secs_f32() * FALL;
         self.status = self.session.status();
+        #[cfg(any(test, feature = "pictures"))]
+        if let Some(outputs) = self.pretend {
+            let using = self.session.layout().buses[0].outputs.clone();
+            let slot = &mut self.status.buses[0];
+            (slot.name, slot.channels, slot.problem) = ("DeckLink Duo 2".into(), outputs, None);
+            slot.using = if using.is_empty() { vec![1, 2] } else { using };
+        }
         self.layout = self.session.layout();
         self.plugins = self.session.plugin_status();
         self.remote.update();
@@ -684,6 +708,7 @@ impl Mixer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use busmix_io::Crossing;
     use gpui::{Modifiers, TestAppContext, VisualTestContext, point, size};
 
     /// Buses that need no device: `a` and `b` are virtual, and `out`'s device doesn't exist.
@@ -1167,7 +1192,7 @@ mod tests {
         assert!(cx.debug_bounds("cell-6-2").is_some());
         assert!(cx.debug_bounds("cell-7-1").is_none() && cx.debug_bounds("cell-1-3").is_none());
         assert!(cx.debug_bounds("matrix-to-1").is_some() && cx.debug_bounds("matrix-to-2").is_none());
-        let cell = |cx: &mut VisualTestContext, i, j| read(&view, cx, |m| m.cell(tone, 1, (i, j)));
+        let cell = |cx: &mut VisualTestContext, i, j| read(&view, cx, |m| m.cell(tone, End::Bus(1), (i, j)));
         assert_eq!((cell(cx, 2, 0), cell(cx, 0, 1).on), (Cell { on: true, db: -3.0 }, false));
         let kept = |cx: &mut VisualTestContext| config(&view, cx).inputs[0].grids.len();
         assert_eq!(kept(cx), 0);
@@ -1220,6 +1245,63 @@ mod tests {
         assert_eq!((config(&view, cx).inputs[0].channels, kept(cx)), (2, 0));
         cx.simulate_keystrokes("escape");
         assert!(cx.debug_bounds("channels-bus-0").is_none(), "nothing is known of a device that isn't there");
+    }
+
+    #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "GPUI knows where things are only in debug builds")]
+    fn outputs_are_set_in_a_matrix(cx: &mut TestAppContext) {
+        let (view, cx) = open(None, cx);
+        // as if a device with many outputs were there
+        let update = |cx: &mut VisualTestContext| {
+            view.update(cx, |m, cx| {
+                m.pretend = Some(32);
+                m.update();
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        let press = |cx: &mut VisualTestContext, name: &'static str| {
+            click(cx, name);
+            update(cx);
+        };
+        update(cx);
+        let saved = |cx: &mut VisualTestContext| config(&view, cx).buses[0].matrix.clone();
+        press(cx, "channels-bus-0");
+        assert_eq!(read(&view, cx, |m| m.menu.as_ref().map(|m| m.list)), Some(List::Channels(Fader::Bus(0))));
+        assert!(cx.debug_bounds("cell-2-32").is_some() && cx.debug_bounds("cell-3-1").is_none());
+        assert_eq!(saved(cx), None);
+        press(cx, "cell-1-5");
+        let on = |i, j| Crossing(i, j, 0.0);
+        assert_eq!(saved(cx).unwrap(), [on(1, 1), on(1, 5), on(2, 2)]);
+        let at = cx.debug_bounds("cell-1-5").unwrap().center();
+        cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(point(at.x - px(10.), at.y), MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(point(at.x - px(10.), at.y), MouseButton::Left, Modifiers::none());
+        update(cx);
+        let quieter = saved(cx).unwrap()[1].2;
+        assert!((-12.0..-6.0).contains(&quieter), "{quieter}");
+        // as at first again: nothing to keep
+        press(cx, "cell-1-5");
+        assert_eq!(saved(cx), None);
+
+        // sideways to the last ones, while the numbers of the bus stay
+        let last = cx.debug_bounds("cell-1-32").unwrap();
+        cx.simulate_event(gpui::ScrollEvent {
+            position: at,
+            delta: gpui::ScrollDelta::Pixels(point(px(-5000.), px(0.))),
+            ..Default::default()
+        });
+        update(cx);
+        let now = cx.debug_bounds("cell-1-32").unwrap();
+        assert_eq!(last.origin.x - now.origin.x, px(24. * 44.));
+        press(cx, "cell-2-32");
+        assert_eq!(saved(cx).unwrap(), [on(1, 1), on(2, 2), on(2, 32)]);
+
+        press(cx, "outputs-3-4");
+        assert_eq!((saved(cx), config(&view, cx).buses[0].outputs.clone()), (None, vec![3, 4]));
+        press(cx, "cell-1-32");
+        press(cx, "outputs-reset");
+        assert_eq!((saved(cx), config(&view, cx).buses[0].outputs.clone()), (None, vec![]));
     }
 
     #[test]

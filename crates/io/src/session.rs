@@ -8,8 +8,8 @@ use crate::stream::{InputFn, OutputFn, Shape, Stream};
 use crate::{ASIO, Cable, Compressor, Device, Equalizer, Gate, Result, clock, platform};
 use busmix_daw_link::{Name, Server};
 use busmix_engine::{
-    BUSES, Cell, Controls, Engine, Grid, INPUTS, LinkStats, Master, Patch, Routes, SOURCES, Tap, direct, engine,
-    link_wide,
+    BUSES, Cell, Controls, Engine, Grid, INPUTS, LinkStats, Master, Matrix, Patch, Routes, SOURCES, Tap, direct,
+    engine, link_wide,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
@@ -155,6 +155,23 @@ impl Layout {
         from.routes(controls).set_grid(to, (!same).then_some(now));
     }
 
+    /// How the channels of a bus go into those of its device now. `usual` are those it uses if nobody changed that,
+    /// counted from 1: [`SlotStatus::using`].
+    pub fn matrix(&self, controls: &Controls, bus: usize, usual: &[usize]) -> Matrix {
+        controls.buses[bus].outputs.get().unwrap_or_else(|| self.usual_matrix(bus, usual))
+    }
+    fn usual_matrix(&self, bus: usize, usual: &[usize]) -> Matrix {
+        let chosen = self.bus(bus).map(|b| &b.outputs[..]).filter(|o| !o.is_empty()).unwrap_or(usual);
+        Matrix::usual(self.channels(Strip::Bus(bus)), &chosen.iter().map(|c| c - 1).collect::<Vec<_>>())
+    }
+    /// Changes a crossing of that, with both channels counted from 0. One that's as at first isn't kept as a changed one.
+    pub fn set_output_cell(&self, controls: &Controls, bus: usize, usual: &[usize], at: (usize, usize), cell: Cell) {
+        let mut now = self.matrix(controls, bus, usual);
+        now.set(at.0, at.1, cell);
+        let same = now.sounds_like(&self.usual_matrix(bus, usual));
+        controls.buses[bus].outputs.set((!same).then_some(now));
+    }
+
     /// A name nothing else has: this one, or with a number after it.
     pub fn free_name(&self, name: &str) -> String {
         let taken =
@@ -284,6 +301,8 @@ pub struct SlotStatus {
     /// How many channels the device has, and which of them are used, counted from 1
     pub channels: usize,
     pub using: Vec<usize>,
+    /// The device's own two for stereo, counted from 0
+    pub stereo: [usize; 2],
     /// Frames in each block, and the fewest and most the device can have. 0 if it isn't the device's to say.
     pub block: u32,
     pub blocks: [u32; 2],
@@ -514,12 +533,21 @@ impl Session {
             Ok(())
         })
     }
-    /// Which channels of its device a bus goes to, counted from 1. Without any, the usual ones.
+    /// Which channels of its device a bus goes to, counted from 1. Without any, the usual ones. Its matrix is
+    /// as usual again.
     pub fn set_bus_outputs(&self, bus: usize, channels: &[usize]) -> Result<()> {
         self.edit(|l| {
             let bus = l.buses.iter_mut().find(|b| b.index == bus).ok_or("the bus is gone")?;
             config::check_chosen(channels, bus.channels)?;
             bus.outputs = channels.into();
+            // the sound goes straight to the new ones: when the supervisor has connected those, it takes the matrix away
+            let slot = &lock(&self.shared.status).buses[bus.index];
+            let usual: Vec<_> = match channels {
+                [] => usual(bus.channels, slot.channels, slot.stereo),
+                chosen => chosen.iter().map(|c| c - 1).collect(),
+            };
+            let matrix = (slot.channels > 0).then(|| Matrix::usual(bus.channels, &usual));
+            self.controls().buses[bus.index].outputs.set(matrix);
             Ok(())
         })
     }
@@ -552,6 +580,7 @@ impl Session {
                     controls.buses.iter().for_each(|b| b.routes.set_grid(index, None));
                     let bus = l.buses.iter_mut().filter(|b| b.index == index && b.outputs.len() > channels);
                     bus.for_each(|b| b.outputs.clear());
+                    controls.buses[index].outputs.set(None);
                 }
             }
             width.set(channels);
@@ -574,9 +603,11 @@ impl Session {
         check_name(&bus.name)?;
         config::check_channels(bus.channels)?;
         config::check_chosen(&bus.outputs, bus.channels)?;
+        config::check_matrix(bus)?;
         let index = free(self.layout().buses.iter().map(|b| b.index), BUSES, "buses")?;
         self.controls().open_bus(index);
         self.controls().buses[index].width.set(bus.channels);
+        self.controls().buses[index].outputs.set(bus.matrix.as_deref().map(config::matrix));
         let level = &self.controls().buses[index].level;
         level.set_db(bus.gain);
         level.mute.store(bus.mute, Relaxed);
@@ -619,6 +650,7 @@ impl Session {
                 if bus.goes != goes {
                     // another device has other channels
                     bus.outputs.clear();
+                    self.controls().buses[index].outputs.set(None);
                 }
                 bus.goes = goes.clone();
             }
@@ -792,6 +824,7 @@ impl Session {
                 Goes::Device(device) => (Some(device.clone()), false, false),
                 Goes::Virtual { microphone, daw } => (None, *microphone, *daw),
             };
+            let device_matrix = bus.outputs.get().filter(|_| b.goes.is_physical());
             Bus {
                 id: b.id.clone(),
                 number: b.number,
@@ -799,6 +832,7 @@ impl Session {
                 channels: b.channels,
                 device,
                 outputs: b.outputs.clone(),
+                matrix: device_matrix.map(|m| config::matrix_crossings(&m)),
                 microphone,
                 daw,
                 gain: round(bus.level.db()),
@@ -957,10 +991,15 @@ fn using(want: &Want, channels: usize, stereo: [usize; 2]) -> Vec<usize> {
     if !want.channels.is_empty() {
         return want.channels.iter().map(|c| c - 1).collect();
     }
-    if want.width == 2 && channels > 1 && stereo.iter().all(|c| *c < channels) {
+    usual(want.width, channels, stereo)
+}
+
+/// Those of a strip with so many if none were chosen.
+fn usual(width: usize, channels: usize, stereo: [usize; 2]) -> Vec<usize> {
+    if width == 2 && channels > 1 && stereo.iter().all(|c| *c < channels) {
         return stereo.to_vec();
     }
-    (0..channels.min(want.width)).collect()
+    (0..channels.min(width)).collect()
 }
 
 fn resolve<'a>(devices: &'a [Device], wanted: &str, input: bool) -> Result<&'a Device> {
@@ -1308,11 +1347,13 @@ impl Supervisor {
         let wanted = slot.want.as_ref().zip(connected).map(|(want, (l, line, channels))| {
             slot.name = line.name.clone();
             let using = using(want, channels, line.stereo);
-            let missing: Vec<_> = using.iter().filter(|c| **c >= channels).map(|c| (c + 1).to_string()).collect();
-            if !missing.is_empty() {
+            let crossed = (i >= SOURCES).then(|| self.shared.controls.buses[i - SOURCES].outputs.get()).flatten();
+            let goes = crossed.map_or_else(|| using.clone(), |m| m.channels());
+            let missing: Vec<_> = goes.iter().filter(|c| **c >= channels).map(|c| (c + 1).to_string()).collect();
+            slot.problem = (!missing.is_empty()).then(|| {
                 let what = if i < SOURCES { "input" } else { "output" };
-                slot.problem = Some(format!("the device has no {what} {}", missing.join(" and ")));
-            }
+                format!("the device has no {what} {}", missing.join(" and "))
+            });
             let tap =
                 if i < SOURCES { Tap::from_device(&using, want.width) } else { Tap::to_device(want.width, &using) };
             slot.using = using.iter().map(|c| c + 1).collect();
@@ -1323,6 +1364,14 @@ impl Supervisor {
             (l, want.strip, tap)
         });
         if wanted == slot.patched {
+            // a matrix that says the same isn't needed, now that this is connected
+            if let (true, Some(want), Some(_)) = (i >= SOURCES, &slot.want, &wanted) {
+                let outputs = &self.shared.controls.buses[i - SOURCES].outputs;
+                let using: Vec<_> = slot.using.iter().map(|c| c - 1).collect();
+                if outputs.get().is_some_and(|m| m.sounds_like(&Matrix::usual(want.width, &using))) {
+                    outputs.set(None);
+                }
+            }
             return;
         }
         let mut patch = lock(&self.shared.patch);
@@ -1468,6 +1517,7 @@ impl Supervisor {
                 rate,
                 channels: stream.map_or(0, |s| s.shape.channels),
                 using: slot.using.clone(),
+                stereo: line.map_or([0, 1], |l| l.stereo),
                 block: stream.map_or(0, |s| s.block),
                 blocks: stream.map_or([0; 2], |s| s.blocks),
                 frames: stream.map_or(0, |s| s.activity.frames.load(Relaxed)),

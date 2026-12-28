@@ -1,7 +1,7 @@
 //! Sessions with devices that come and go. Everything played is silent.
 
-use busmix_io::engine::{Cell, Grid};
-use busmix_io::{Bus, Config, Crossing, From, Input, Session, SlotStatus, Sound, Source, Strip, new_id};
+use busmix_io::engine::{Cell, Grid, Matrix};
+use busmix_io::{Bus, Config, Crossing, From, Goes, Input, Session, SlotStatus, Sound, Source, Strip, new_id};
 use std::time::{Duration, Instant};
 
 fn until(session: &Session, what: &str, ready: impl Fn(&Session) -> bool) {
@@ -230,6 +230,41 @@ fn strips_get_wider_and_grids_change() {
 }
 
 #[test]
+fn a_bus_keeps_its_matrix() {
+    // the device isn't there, which changes nothing about it
+    let device = "device = \"busmix-none\"\nmatrix = [[1, 5, -6.0], [2, 6, 0.0]]";
+    let session = Session::start(&setup(&[TONE], &[device]), None).unwrap();
+    let c = session.controls().clone();
+    let matrix = |bus: usize| c.buses[bus].outputs.get();
+    let cells = |m: Matrix| m.on().map(|(i, j, c)| (i, j, c.db)).collect::<Vec<_>>();
+    assert_eq!(cells(matrix(0).unwrap()), [(0, 4, -6.0), (1, 5, 0.0)]);
+    let saved = session.config();
+    assert_eq!(saved.buses[0].matrix.as_deref().unwrap(), [Crossing(1, 5, -6.0), Crossing(2, 6, 0.0)]);
+    assert_eq!(Config::parse(&toml::to_string(&saved).unwrap()).unwrap(), saved);
+    let copy = session.duplicate_bus(0).unwrap();
+    assert_eq!(matrix(copy), matrix(0));
+
+    // the usual one is again no matrix at all
+    let set = |at, on, db| session.layout().set_output_cell(&c, copy, &[1, 2], at, Cell { on, db });
+    for (at, on, db) in [((0, 4), false, -6.0), ((1, 5), false, 0.0), ((0, 0), true, 0.0)] {
+        set(at, on, db);
+        assert!(matrix(copy).is_some());
+    }
+    set((1, 1), true, 0.0);
+    assert!(matrix(copy).is_none() && matrix(0).is_some());
+
+    // another width or device has others
+    set((1, 0), true, -3.0);
+    session.set_channels(Strip::Bus(copy), 4).unwrap();
+    assert!(matrix(copy).is_none());
+    set((3, 9), true, -3.0);
+    session.set_goes(copy, Goes::Device("busmix-other".into()));
+    assert!(matrix(copy).is_none());
+    session.set_bus_outputs(0, &[3, 4]).unwrap();
+    assert_eq!((matrix(0), &session.config().buses[0].outputs[..]), (None, &[3, 4][..]));
+}
+
+#[test]
 fn a_saved_setup_comes_back_the_same() {
     let sources = format!("{TONE}, {{ from = {{ app = \"no-such-app\" }}, gain = -8.7, direct = true }}");
     let mut config = setup(&["", &sources], &["mute = true\nto = [\"b2\"]", "device = \"nothing\"", ""]);
@@ -359,6 +394,23 @@ mod unplugging {
         let after = session.status();
         assert_eq!((after.buses[1].opened, after.buses[1].glitches, after.buses[2].opened), (1, 0, 1));
         assert!(after.buses[1].frames > status.buses[1].frames);
+
+        let c = session.controls().clone();
+        let cross = |at, on| session.layout().set_output_cell(&c, 2, &[1, 2], at, Cell { on, db: 0.0 });
+        cross((0, 40), true);
+        until(&session, "what isn't there is said", |s| {
+            s.status().buses[2].problem.as_deref() == Some("the device has no output 41")
+        });
+        // a button goes straight to its outputs, and then the usual way does it
+        session.set_bus_outputs(2, &[2, 1]).unwrap();
+        until(&session, "it's as usual", |s| {
+            let bus = &s.status().buses[2];
+            bus.problem.is_none() && bus.using == [2, 1] && c.buses[2].outputs.get().is_none()
+        });
+        cross((0, 0), true);
+        session.set_bus_outputs(2, &[]).unwrap();
+        until(&session, "reset", |s| s.status().buses[2].using == [1, 2] && c.buses[2].outputs.get().is_none());
+        assert_eq!(session.status().buses[2].opened, 1, "it ran all the time");
     }
 
     /// How each size does with the real default output, and one that follows it.

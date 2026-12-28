@@ -24,7 +24,7 @@ A virtual audio mixer for macOS and Windows. Inputs and buses are added, renamed
 | `crates/daw-link` | What the mixer and that driver share: every channel in shared memory, at the engine's pace. |
 | `crates/remote` | Remote control over WebSocket, for Bitfocus Companion and others. `PROTOCOL.md` describes it. |
 | `crates/cli` | `busmix`, which runs a mixer from a file. See `examples/`. |
-| `crates/ui` | `busmix-ui`, the window, with GPUI. The design is `Busmix.figcraft`, pages "Version 2 - dynamic", "Mac app", "Effects", "Sound settings", "Plugins", "Route volumes", "Remote control" and "Channels and ASIO". `app` has what makes it a Mac app. |
+| `crates/ui` | `busmix-ui`, the window, with GPUI. The design is `Busmix.figcraft`, pages "Version 2 - dynamic", "Mac app", "Effects", "Sound settings", "Plugins", "Route volumes", "Remote control", "Channels and ASIO" and "Output matrix". `app` has what makes it a Mac app. |
 
 The first physical bus with a connected device is the clock: its audio callback runs the engine. Every other device is joined by a `link`,
 which resamples very slightly faster or slower to keep a constant delay. Nothing on an audio thread locks, allocates or
@@ -105,8 +105,9 @@ busmix-ui -p busmix-plugin-host`) also needs shaders compiled once on Windows, b
     BUSMIX_BUNDLE=$PWD/target/Busmix.driver cargo test -p busmix-mac-driver    the built driver, without installing it
     cargo test -p busmix-ui                                          the window, with a simulated mouse
     cargo test --release -p busmix-io --test virtual_devices -- --ignored      renaming devices in use. Replaces yours
-    tools/test-asio.ps1 exact|odd|bad|restart                        ASIO both ways on Windows, without a device; see there
+    tools/test-asio.ps1 exact|matrix|odd|bad|restart                 ASIO both ways on Windows, without a device; see there
     tools/test-wide.ps1 [-Channels 8] [-Seconds 600]                 strips with 8 channels on Windows, for 10 minutes
+    tools/test-wide.sh [8] [600]                                     the same on the Mac. Replaces yours
     tools/test-mac.sh 60, tools/test-windows.ps1 -Seconds 60         the whole path, sample by sample. Replaces yours
 
 ## Not done yet

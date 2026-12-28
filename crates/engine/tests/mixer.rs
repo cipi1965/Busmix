@@ -329,6 +329,7 @@ fn the_audio_thread_never_allocates() {
     }
     let mut out = vec![[0.0; 2]; BLOCK];
     let mut pulled = vec![[0.0; 2]; 441];
+    let matrix = Matrix::usual(2, &[1]);
     let before = USES.get();
     for n in 1..200u64 {
         let now = n * 10_000_000;
@@ -344,7 +345,11 @@ fn the_audio_thread_never_allocates() {
             r.controls.inputs[7].width.set(2);
             r.controls.buses[9].width.set(8);
             r.controls.inputs[3].routes.set_grid(4, Some(Grid::default()));
+            r.controls.buses[1].outputs.set(Some(matrix));
             effects(false);
+        }
+        if n == 150 {
+            r.controls.buses[1].outputs.set(None);
         }
         r.engine.render(Some(0), &mut out, 1, now);
         receivers.iter_mut().for_each(|rx| rx.pull(&mut pulled, now + 1_000_000));
