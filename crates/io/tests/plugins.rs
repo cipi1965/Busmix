@@ -275,7 +275,7 @@ fn long_run() {
     let only = std::env::var("BUSMIX_ONLY").unwrap_or_default();
     let found = session.found_plugins();
     let wanted: Vec<_> = found.plugins.iter().filter(|p| only.split(',').any(|o| p.name == o)).collect();
-    assert!(!wanted.is_empty(), "none of them is here");
+    assert!(!wanted.is_empty() || only == "none", "none of them is here");
     let keys = [INPUT, BUS]
         .map(|s| wanted.iter().map(|p| session.add_plugin(s, &Plugin::new(p)).unwrap()).collect::<Vec<_>>());
     for key in keys.iter().flatten() {
@@ -284,7 +284,7 @@ fn long_run() {
     std::thread::sleep(Duration::from_secs(2));
     let count = |s: &Session| {
         let now = s.status();
-        (now.sources[0].glitches + now.buses[0].glitches, s.plugin_status().late)
+        ([now.sources[0].glitches, now.buses[0].glitches], s.plugin_status().late)
     };
     let before = count(&session);
     println!("running: {} plugins, delays {:?} ms, {before:?}", wanted.len() * 2, session.plugin_status().delays_ms);
@@ -294,19 +294,14 @@ fn long_run() {
         std::thread::sleep(Duration::from_secs(1));
         let now = count(&session);
         if now != last && told < 40 {
-            println!("after {second} s: {} glitches, {} times late", now.0 - before.0, now.1 - before.1);
+            let clock = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs() % 86_400;
+            println!("after {second} s, at {clock}: source and bus {:?}, {} times late", now.0, now.1);
             told += 1;
         }
         last = now;
     }
     let bus = session.status().buses[0].clone();
-    println!(
-        "{seconds} s with {} frames at {} Hz: {} glitches, {} times late",
-        bus.block,
-        bus.rate,
-        last.0 - before.0,
-        last.1 - before.1
-    );
+    println!("{seconds} s with {} frames at {} Hz: {:?} glitches, {} times late", bus.block, bus.rate, last.0, last.1);
     assert_eq!((last, session.plugin_status().crashes), (before, 0));
 }
 

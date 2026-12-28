@@ -228,7 +228,15 @@ impl Manager {
                     self.crashed(culprit);
                 }
             }
-            Event::Open(key) => self.tell(&ToHelper::Open { key }),
+            Event::Open(key) => {
+                #[cfg(windows)]
+                if let Some(helper) = &self.helper {
+                    use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
+                    // only the program in front can let another one come before it
+                    let _ = unsafe { AllowSetForegroundWindow(helper.child.id()) };
+                }
+                self.tell(&ToHelper::Open { key });
+            }
             Event::Retry(key) => {
                 self.crashes.remove(&key);
                 self.not_before = None;
