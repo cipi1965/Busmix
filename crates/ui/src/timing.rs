@@ -2,14 +2,16 @@ use std::time::{Duration, Instant};
 
 /// How smoothly the window draws.
 pub struct Timing {
+    /// Keep all intervals, for a report
+    record: bool,
     started: Instant,
     last: Option<Instant>,
     intervals: Vec<Duration>,
 }
 
 impl Timing {
-    pub fn new() -> Self {
-        Self { started: Instant::now(), last: None, intervals: vec![] }
+    pub fn new(record: bool) -> Self {
+        Self { record, started: Instant::now(), last: None, intervals: vec![] }
     }
     pub fn elapsed(&self) -> f32 {
         self.started.elapsed().as_secs_f32()
@@ -19,7 +21,7 @@ impl Timing {
         let now = Instant::now();
         let interval = self.last.replace(now).map_or(Duration::ZERO, |last| now - last);
         // opening the window doesn't count
-        if self.elapsed() > 1.0 && self.intervals.len() < 1_000_000 {
+        if self.record && self.elapsed() > 1.0 && self.intervals.len() < 1_000_000 {
             self.intervals.push(interval);
         }
         interval

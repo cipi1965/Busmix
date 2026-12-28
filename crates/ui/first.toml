@@ -1,0 +1,20 @@
+# The setup before anything is saved: others in a call hear the microphone, and calls are heard on the default output.
+[[input]]
+id = "microphone"
+name = "Microphone"
+to = ["call-mic"]
+source = [{ from = { device = "default" } }]
+[[input]]
+id = "calls"
+name = "Calls"
+to = ["speakers"]
+source = [{ from = "output" }]
+
+[[bus]]
+id = "speakers"
+name = "Speakers"
+device = "default"
+[[bus]]
+id = "call-mic"
+name = "Call mic"
+microphone = true

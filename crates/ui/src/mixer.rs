@@ -1,75 +1,101 @@
+//! The window: what it knows and does. How it looks is in `strips`.
+
+use crate::choices::Act;
+use crate::field::{Ended, Field};
 use crate::timing::Timing;
 use busmix_io::engine::{BUSES, Controls, INPUTS, Level};
-use busmix_io::{Session, SlotStatus, Status, bus_name};
-use gpui::{
-    AccessibleAction, AnyElement, Context, DispatchPhase, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Render, Role, ScrollEvent, SharedString, Toggled, Window, canvas, div, fill,
-    point, prelude::*, px, rgb, size,
+use busmix_io::{
+    App, Bus, Config, Device, From, Goes, Input, Layout, Session, Source, SourcePlace, Status, files, new_id, platform,
 };
+use gpui::{
+    AppContext, Context, Entity, FocusHandle, KeyDownEvent, MouseButton, MouseMoveEvent, Pixels, Point, Window, px,
+};
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::Ordering::Relaxed;
+use std::time::Duration;
 
-const BACKGROUND: u32 = 0x15171c;
-const PANEL: u32 = 0x1e2128;
-const LINE: u32 = 0x2d323c;
-const TEXT: u32 = 0xe4e7ec;
-const FAINT: u32 = 0x949cab;
-const ROUTED: u32 = 0x2f9e6e;
-const MUTED: u32 = 0xd9483b;
-const SOLOED: u32 = 0xd9a13b;
-
-/// Height of a fader's path
-const TRAVEL: f32 = 300.0;
-const KNOB: f32 = 22.0;
 /// How fast meters fall, in dB per second
 const FALL: f32 = 26.0;
 
-/// A fader: an input's or a bus's.
+/// Something with a level, by its place in [`Controls`].
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Fader {
     Input(usize),
     Bus(usize),
+    Source(usize),
 }
 
 impl Fader {
-    fn index(self) -> usize {
-        match self {
-            Fader::Input(i) => i,
-            Fader::Bus(b) => INPUTS + b,
-        }
-    }
-    fn level(self, controls: &Controls) -> &Level {
+    pub fn level(self, controls: &Controls) -> &Level {
         match self {
             Fader::Input(i) => &controls.inputs[i].level,
             Fader::Bus(b) => &controls.buses[b].level,
+            Fader::Source(s) => &controls.sources[s],
         }
     }
-    fn label(self) -> String {
+    /// For element IDs
+    pub fn key(self) -> String {
         match self {
-            Fader::Input(i) => format!("Input {}", i + 1),
-            Fader::Bus(b) => format!("Bus {}", bus_name(b)),
+            Fader::Input(i) => format!("input-{i}"),
+            Fader::Bus(b) => format!("bus-{b}"),
+            Fader::Source(s) => format!("source-{s}"),
         }
     }
 }
 
-struct Drag {
-    fader: Fader,
-    from: Pixels,
+pub struct Drag {
+    pub fader: Fader,
+    from: Point<Pixels>,
     /// The fader's position when it was taken, 0 to 1
     position: f32,
+    /// How long the path is, and whether it goes up
+    path: f32,
+    up: bool,
+}
+
+/// A list that can be open.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum List {
+    Strip(Fader),
+    Sources(usize),
+    /// Of a physical bus, or for a new one
+    Outputs(Option<usize>),
+}
+
+pub struct Menu {
+    pub list: List,
+    /// None until they're known
+    pub found: Option<(Vec<Device>, Vec<App>)>,
+    pub focus: FocusHandle,
+    /// What had the keyboard before
+    before: Option<FocusHandle>,
 }
 
 pub struct Mixer {
-    session: Session,
-    status: Status,
+    pub session: Session,
+    pub layout: Layout,
+    pub status: Status,
+    pub menu: Option<Menu>,
+    /// What's getting another name
+    pub renaming: Option<(Fader, Entity<Field>)>,
+    /// An input that was just added: its first source names it
+    fresh: Option<usize>,
+    pub focus: FocusHandle,
+    /// The file the setup is kept in, if it is
+    pub file: Option<PathBuf>,
+    saved: Config,
+    pub save_problem: Option<String>,
+    /// Why the last thing didn't work
+    pub problem: Option<String>,
     /// Shown on each meter, in dB
-    meters: [[f32; 2]; INPUTS + BUSES],
-    drag: Option<Drag>,
+    meters: Vec<[f32; 2]>,
+    pub drag: Option<Drag>,
     timing: Timing,
 }
 
 /// Where a level is on the fader, 0 to 1. Most of the path is for the levels used most.
-fn position(db: f32) -> f32 {
+pub fn position(db: f32) -> f32 {
     let x = ((db - Level::MIN_DB) / (Level::MAX_DB - Level::MIN_DB)).clamp(0.0, 1.0);
     x.powf(1.6)
 }
@@ -77,37 +103,271 @@ fn decibels(position: f32) -> f32 {
     Level::MIN_DB + position.clamp(0.0, 1.0).powf(1.0 / 1.6) * (Level::MAX_DB - Level::MIN_DB)
 }
 
-fn toggle(button: &AtomicBool) {
-    button.fetch_xor(true, Relaxed);
-}
-
-fn describe(slot: &SlotStatus) -> (String, String, bool) {
-    if slot.unused {
-        return ("Not used".into(), String::new(), false);
-    }
-    match &slot.problem {
-        Some(problem) => (slot.name.clone(), problem.clone(), true),
-        None if slot.silent => (slot.name.clone(), "Only silence so far".into(), false),
-        None if slot.rate == 0 => (slot.name.clone(), "Starting".into(), false),
-        None => (slot.name.clone(), format!("{} kHz", slot.rate as f32 / 1000.0), false),
-    }
-}
-
 impl Mixer {
-    pub fn new(session: Session) -> Self {
-        let status = session.status();
-        let meters = [[Level::MIN_DB; 2]; INPUTS + BUSES];
-        Self { session, status, meters, drag: None, timing: Timing::new() }
+    /// Changes are saved to `file`. With `timed`, `report` can tell how it went.
+    pub fn new(
+        session: Session,
+        file: Option<PathBuf>,
+        timed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        // what had the keyboard is gone, such as a removed bus: keys must still work
+        cx.on_focus_lost(window, |this, window, cx| {
+            let focus = this.menu.as_ref().map_or(&this.focus, |m| &m.focus).clone();
+            window.focus(&focus, cx);
+        })
+        .detach();
+        if file.is_some() {
+            cx.on_app_quit(|this, _| {
+                this.save();
+                async {}
+            })
+            .detach();
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(Duration::from_secs(1)).await;
+                    if this.update(cx, |this, _| this.save()).is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+        Self {
+            layout: session.layout(),
+            status: session.status(),
+            // a file from an older version is saved again in today's form
+            saved: Config::default(),
+            session,
+            menu: None,
+            renaming: None,
+            fresh: None,
+            focus: cx.focus_handle(),
+            file,
+            save_problem: None,
+            problem: None,
+            meters: vec![[Level::MIN_DB; 2]; INPUTS + BUSES],
+            drag: None,
+            timing: Timing::new(timed),
+        }
     }
 
     pub fn controls(&self) -> &Arc<Controls> {
         self.session.controls()
     }
 
+    fn save(&mut self) {
+        let Some(file) = &self.file else { return };
+        let config = self.session.config();
+        // after a problem, try until it works
+        if config == self.saved && self.save_problem.is_none() {
+            return;
+        }
+        let text = toml::to_string(&config).map_err(|e| e.to_string());
+        self.save_problem = text.and_then(|t| files::write(file, &t)).err();
+        if self.save_problem.is_none() {
+            self.saved = config;
+        }
+    }
+
+    pub fn open_menu(&mut self, list: List, window: &mut Window, cx: &mut Context<Self>) {
+        let (focus, before) = (cx.focus_handle(), window.focused(cx));
+        window.focus(&focus, cx);
+        self.menu = Some(Menu { list, found: None, focus, before });
+        self.problem = None;
+        let find = cx
+            .background_executor()
+            .spawn(async { (platform::devices().unwrap_or_default(), platform::apps().unwrap_or_default()) });
+        cx.spawn(async move |this, cx| {
+            let found = find.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(menu) = this.menu.as_mut().filter(|m| m.list == list) {
+                    menu.found = Some(found);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.fresh = None;
+        if let Some(menu) = self.menu.take() {
+            window.focus(menu.before.as_ref().unwrap_or(&self.focus), cx);
+            cx.notify();
+        }
+    }
+
+    pub fn key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let menu = self.menu.is_some();
+        match e.keystroke.key.as_str() {
+            "tab" if e.keystroke.modifiers.shift => window.focus_prev(cx),
+            "tab" => window.focus_next(cx),
+            "down" if menu => window.focus_next(cx),
+            "up" if menu => window.focus_prev(cx),
+            "escape" if menu => self.close_menu(window, cx),
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+
+    fn rename(&mut self, fader: Fader, window: &mut Window, cx: &mut Context<Self>) {
+        let layout = self.session.layout();
+        let name = match fader {
+            Fader::Input(i) => layout.input(i).map(|i| i.name.clone()),
+            Fader::Bus(b) => layout.bus(b).map(|b| b.name.clone()),
+            Fader::Source(_) => None,
+        };
+        let Some(name) = name else { return };
+        let field = cx.new(|cx| Field::new(&name, window, cx));
+        cx.subscribe_in(&field, window, move |this, field, ended, window, cx| {
+            if let Ended::With(new) = ended
+                // left empty, it keeps the old name
+                && !new.is_empty()
+            {
+                this.problem = match fader {
+                    Fader::Input(i) => this.session.rename_input(i, new),
+                    Fader::Bus(b) => this.session.rename_bus(b, new),
+                    Fader::Source(_) => Ok(()),
+                }
+                .err();
+            }
+            // another one may have been started by the click that ended this one
+            if this.renaming.as_ref().is_some_and(|(_, now)| now == field) {
+                this.renaming = None;
+                if this.menu.is_none() {
+                    window.focus(&this.focus.clone(), cx);
+                }
+            }
+            cx.notify();
+        })
+        .detach();
+        self.renaming = Some((fader, field));
+        cx.notify();
+    }
+
+    /// What a source is called: by the system, or as the setup names it.
+    pub fn label(&self, source: &SourcePlace) -> String {
+        let name = &self.status.sources[source.index].name;
+        match &source.from {
+            // the status is from a moment ago, when this place may have had another source
+            From::Output => "Output in apps".into(),
+            _ if !name.is_empty() => name.clone(),
+            From::App(name) | From::Device(name) => name.clone(),
+            From::Tone(hz) => format!("{hz} Hz tone"),
+        }
+    }
+
+    fn buses(&self, physical: bool) -> impl Iterator<Item = usize> {
+        let is = move |g: &Goes| matches!(g, Goes::Device(_)) == physical;
+        self.layout.buses.iter().filter(move |b| is(&b.goes)).map(|b| b.index)
+    }
+
+    pub fn add_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.session.layout().free_name("Input");
+        let input = Input { id: new_id(), name, gain: 0.0, mute: false, solo: false, to: vec![], sources: vec![] };
+        match self.session.add_input(&input) {
+            Ok(index) => {
+                self.open_menu(List::Sources(index), window, cx);
+                self.fresh = Some(index);
+            }
+            Err(e) => self.problem = Some(e),
+        }
+        cx.notify();
+    }
+
+    fn add_bus(&mut self, name: &str, device: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.session.layout().free_name(&name.chars().take(60).collect::<String>());
+        let microphone = device.is_none();
+        let bus = Bus { id: new_id(), name, device, microphone, gain: 0.0, mute: false, to: vec![] };
+        match self.session.add_bus(&bus) {
+            Ok(index) => self.rename(Fader::Bus(index), window, cx),
+            Err(e) => self.problem = Some(e),
+        }
+        cx.notify();
+    }
+    pub fn add_virtual_bus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.add_bus("Virtual bus", None, window, cx);
+    }
+
+    fn toggle_source(&mut self, input: usize, from: From, text: &str) -> busmix_io::Result<()> {
+        let layout = self.session.layout();
+        let place = layout.input(input).ok_or("the input is gone")?;
+        if let Some(there) = place.sources.iter().find(|s| s.from == from) {
+            self.session.remove_source(there.index);
+            return Ok(());
+        }
+        let (first, output) = (place.sources.is_empty(), from == From::Output);
+        let device = matches!(from, From::Device(_));
+        self.session.add_source(input, &Source::new(from))?;
+        let strip = &self.controls().inputs[input];
+        // Something new must go somewhere to be of use: a captured application would only fall silent. Microphones go
+        // to calls, as playing them on speakers would howl.
+        if first && !layout.buses.iter().any(|b| strip.routed(b.index)) {
+            self.buses(!device).take(1).for_each(|b| strip.route(b, true));
+        }
+        if first && !output && self.fresh == Some(input) {
+            let name: String = text.chars().take(60).collect();
+            self.session.rename_input(input, &layout.free_name(&name))?;
+        }
+        Ok(())
+    }
+
+    /// Does what was chosen in the open list.
+    pub fn act(&mut self, act: Act, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(list) = self.menu.as_ref().map(|m| m.list) else { return };
+        if let (Act::Source(from), List::Sources(input)) = (&act, list) {
+            // several can be chosen, so the list stays open
+            self.problem = self.toggle_source(input, from.clone(), text).err();
+            cx.notify();
+            return;
+        }
+        self.close_menu(window, cx);
+        let result = match (act, list) {
+            (Act::Device(Some(bus), device), _) => {
+                self.session.set_goes(bus, Goes::Device(device));
+                Ok(())
+            }
+            (Act::Device(None, device), _) => {
+                let name = if device == "default" { "Speakers" } else { text };
+                self.add_bus(name, Some(device), window, cx);
+                return;
+            }
+            (Act::Rename, List::Strip(fader)) => {
+                self.rename(fader, window, cx);
+                Ok(())
+            }
+            (Act::Microphone(microphone), List::Strip(Fader::Bus(b))) => {
+                self.session.set_goes(b, Goes::Virtual { microphone });
+                Ok(())
+            }
+            (Act::Direct(source, on), _) => {
+                self.session.set_direct(source, on);
+                Ok(())
+            }
+            (Act::Duplicate, List::Strip(Fader::Input(i))) => self.session.duplicate_input(i).map(drop),
+            (Act::Duplicate, List::Strip(Fader::Bus(b))) => self.session.duplicate_bus(b).map(drop),
+            (Act::Remove, List::Strip(Fader::Input(i))) => {
+                self.session.remove_input(i);
+                Ok(())
+            }
+            (Act::Remove, List::Strip(Fader::Bus(b))) => {
+                self.session.remove_bus(b);
+                Ok(())
+            }
+            _ => Ok(()),
+        };
+        self.problem = result.err();
+        cx.notify();
+    }
+
     /// Reads the audio side.
-    fn update(&mut self) {
+    pub fn update(&mut self) {
         let fall = self.timing.frame().as_secs_f32() * FALL;
         self.status = self.session.status();
+        self.layout = self.session.layout();
         let controls = self.session.controls();
         let levels = controls.inputs.iter().map(|s| &s.level).chain(controls.buses.iter().map(|b| &b.level));
         for (shown, level) in self.meters.iter_mut().zip(levels) {
@@ -116,371 +376,214 @@ impl Mixer {
             }
         }
     }
-
-    pub fn report(&self) {
-        let slots = || self.status.inputs.iter().chain(&self.status.buses);
-        println!("{}", self.timing.report());
-        println!(
-            "audio glitches: {}, clock: {}",
-            slots().map(|s| s.glitches).sum::<u64>(),
-            self.status.master.map_or("computer".into(), bus_name)
-        );
+    pub fn meter(&self, fader: Fader) -> [f32; 2] {
+        match fader {
+            Fader::Input(i) => self.meters[i],
+            Fader::Bus(b) => self.meters[INPUTS + b],
+            Fader::Source(_) => [Level::MIN_DB; 2],
+        }
     }
 
-    fn nudge(&mut self, fader: Fader, by: f32, cx: &mut Context<Self>) {
+    pub fn report(&self) {
+        let slots = || self.status.sources.iter().chain(&self.status.buses);
+        println!("{}", self.timing.report());
+        println!("audio glitches: {}", slots().map(|s| s.glitches).sum::<u64>());
+    }
+
+    pub fn nudge(&mut self, fader: Fader, by: f32, cx: &mut Context<Self>) {
         let level = fader.level(self.controls());
         level.set_db(level.db() + by);
         cx.notify();
     }
 
-    fn drag_to(&mut self, e: &MouseMoveEvent, cx: &mut Context<Self>) {
+    pub fn take(&mut self, fader: Fader, from: Point<Pixels>, clicks: usize, path: f32, up: bool) {
+        let level = fader.level(self.controls());
+        if clicks == 2 {
+            level.set_db(0.0);
+            self.drag = None;
+        } else {
+            let position = position(level.db());
+            self.drag = Some(Drag { fader, from, position, path, up });
+        }
+    }
+
+    pub fn drag_to(&mut self, e: &MouseMoveEvent, cx: &mut Context<Self>) {
         let Some(drag) = &self.drag else { return };
         if e.pressed_button != Some(MouseButton::Left) {
             self.drag = None;
             return;
         }
-        let moved = f32::from(drag.from - e.position.y) / (TRAVEL - KNOB);
-        drag.fader.level(self.controls()).set_db(decibels(drag.position + moved));
+        let moved = if drag.up { drag.from.y - e.position.y } else { e.position.x - drag.from.x };
+        let position = drag.position + moved / px(drag.path);
+        drag.fader.level(self.controls()).set_db(decibels(position));
         cx.notify();
     }
 
-    fn button(
-        &self,
-        id: impl Into<SharedString>,
-        text: impl Into<SharedString>,
-        label: String,
-        on: Option<u32>,
-        press: impl Fn(&Controls) + 'static,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let id = id.into();
-        let selector = id.to_string();
-        div()
-            .id(id)
-            .debug_selector(move || selector)
-            .role(Role::Switch)
-            .aria_label(label)
-            .aria_toggled(if on.is_some() { Toggled::True } else { Toggled::False })
-            .focusable()
-            .tab_stop(true)
-            .flex()
-            .flex_1()
-            .min_w_0()
-            .overflow_hidden()
-            .h(px(22.))
-            .items_center()
-            .justify_center()
-            .rounded(px(4.))
-            .cursor_pointer()
-            .text_size(px(11.))
-            .bg(rgb(on.unwrap_or(LINE)))
-            .text_color(rgb(if on.is_some() { 0xffffff } else { FAINT }))
-            .hover(|s| s.opacity(0.85))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                press(this.controls());
-                cx.notify();
-            }))
-            .child(text.into())
-            .into_any_element()
-    }
-
-    fn fader(&self, fader: Fader, cx: &mut Context<Self>) -> impl IntoElement {
-        let level = fader.level(self.controls());
-        let (db, muted) = (level.db(), level.mute.load(Relaxed));
-        let top = (1.0 - position(db)) * (TRAVEL - KNOB);
-        let zero = (1.0 - position(0.0)) * (TRAVEL - KNOB) + KNOB / 2.0;
-        let id = SharedString::from(format!("fader-{}", fader.index()));
-        let selector = id.to_string();
-        let (up, down) = (cx.entity().downgrade(), cx.entity().downgrade());
-        div()
-            .id(id)
-            .debug_selector(move || selector)
-            .role(Role::Slider)
-            .aria_label(format!("{} level", fader.label()))
-            .aria_numeric_value(db as f64)
-            .aria_min_numeric_value(Level::MIN_DB as f64)
-            .aria_max_numeric_value(Level::MAX_DB as f64)
-            .on_a11y_action(AccessibleAction::Increment, move |_, _, cx| {
-                let _ = up.update(cx, |this, cx| this.nudge(fader, 1.0, cx));
-            })
-            .on_a11y_action(AccessibleAction::Decrement, move |_, _, cx| {
-                let _ = down.update(cx, |this, cx| this.nudge(fader, -1.0, cx));
-            })
-            .focusable()
-            .tab_stop(true)
-            .relative()
-            .w(px(34.))
-            .h(px(TRAVEL))
-            .rounded(px(4.))
-            .cursor_pointer()
-            .focus_visible(|s| s.bg(rgb(LINE)))
-            .on_key_down(cx.listener(move |this, e: &KeyDownEvent, _, cx| match e.keystroke.key.as_str() {
-                "up" => this.nudge(fader, 1.0, cx),
-                "down" => this.nudge(fader, -1.0, cx),
-                _ => {}
-            }))
-            .on_scroll(cx.listener(move |this, e: &ScrollEvent, _, cx| {
-                let lines = f32::from(e.delta.pixel_delta(px(20.)).y) / 20.0;
-                this.nudge(fader, lines * 0.5, cx);
-            }))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                    let level = fader.level(this.controls());
-                    if e.click_count == 2 {
-                        level.set_db(0.0);
-                        this.drag = None;
-                    } else {
-                        let position = position(level.db());
-                        this.drag = Some(Drag { fader, from: e.position.y, position });
-                    }
-                    cx.notify();
-                }),
-            )
-            // the path, a mark at 0 dB, and the knob
-            .child(div().absolute().left(px(15.)).top_0().w(px(4.)).h_full().rounded(px(2.)).bg(rgb(BACKGROUND)))
-            .child(div().absolute().left(px(4.)).top(px(zero - 0.5)).w(px(26.)).h(px(1.)).bg(rgb(FAINT)))
-            .child(
-                div()
-                    .absolute()
-                    .left(px(3.))
-                    .top(px(top))
-                    .w(px(28.))
-                    .h(px(KNOB))
-                    .rounded(px(4.))
-                    .border_1()
-                    .border_color(rgb(BACKGROUND))
-                    .bg(rgb(if muted { 0x6d7380 } else { 0xc9ced8 }))
-                    .flex()
-                    .items_center()
-                    .child(div().w_full().h(px(2.)).bg(rgb(BACKGROUND))),
-            )
-    }
-
-    fn meter(&self, fader: Fader) -> impl IntoElement {
-        let shown = self.meters[fader.index()];
-        canvas(
-            |_, _, _| (),
-            move |bounds, (), window, _| {
-                let width = (bounds.size.width - px(2.)) / 2.0;
-                // on the fader's scale, so that both can be compared
-                let y = |db: f32| bounds.size.height * (1.0 - position(db));
-                for (c, db) in shown.into_iter().enumerate() {
-                    let x = bounds.origin.x + (width + px(2.)) * c as f32;
-                    let mut bar = |from: f32, to: f32, colour: u32| {
-                        let top = bounds.origin.y + y(to);
-                        let bar = gpui::Bounds::new(point(x, top), size(width, y(from) - y(to)));
-                        window.paint_quad(fill(bar, rgb(colour)));
-                    };
-                    bar(Level::MIN_DB, Level::MAX_DB, BACKGROUND);
-                    for (from, to, colour) in
-                        [(Level::MIN_DB, -18.0, 0x2f9e6e), (-18.0, -3.0, 0xd9a13b), (-3.0, Level::MAX_DB, 0xd9483b)]
-                    {
-                        if db > from {
-                            bar(from, db.min(to), colour);
-                        }
-                    }
-                }
-            },
-        )
-        .w(px(14.))
-        .h(px(TRAVEL))
-    }
-
-    fn strip(&self, fader: Fader, slot: &SlotStatus, cx: &mut Context<Self>) -> impl IntoElement {
-        let controls = self.controls().clone();
-        let level = fader.level(&controls);
-        let db = level.db();
-        let muted = level.mute.load(Relaxed);
-        let (name, state, problem) = describe(slot);
-        let title = match fader {
-            Fader::Input(i) => format!("{}", i + 1),
-            Fader::Bus(b) => bus_name(b),
-        };
-        let n = fader.index();
-        let mute = self.button(
-            format!("mute-{n}"),
-            "Mute",
-            format!("Mute {}", fader.label()),
-            muted.then_some(MUTED),
-            move |c| toggle(&fader.level(c).mute),
-            cx,
-        );
-        let mut buttons = div().flex().gap(px(4.)).w_full().child(mute);
-        let mut routes = None;
-        if let Fader::Input(i) = fader {
-            let solo = controls.inputs[i].solo.load(Relaxed).then_some(SOLOED);
-            let label = format!("Solo {}", fader.label());
-            buttons = buttons.child(self.button(
-                format!("solo-{n}"),
-                "Solo",
-                label,
-                solo,
-                move |c| toggle(&c.inputs[i].solo),
-                cx,
-            ));
-            let mut rows = div().flex().flex_col().gap(px(4.)).w_full();
-            for row in 0..2 {
-                let mut line = div().flex().gap(px(4.)).w_full();
-                for b in row * 4..(row + 1) * 4 {
-                    let on = controls.inputs[i].routed(b).then_some(ROUTED);
-                    line = line.child(self.button(
-                        format!("route-{i}-{b}"),
-                        bus_name(b),
-                        format!("{} to {}", fader.label(), bus_name(b)),
-                        on,
-                        move |c| c.inputs[i].route(b, !c.inputs[i].routed(b)),
-                        cx,
-                    ));
-                }
-                rows = rows.child(line);
-            }
-            routes = Some(rows);
-        }
-        let shown = if db <= Level::MIN_DB { "Off".to_owned() } else { format!("{db:+.1} dB") };
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w_0()
-            .items_center()
-            .gap(px(8.))
-            .p(px(6.))
-            .rounded(px(6.))
-            .bg(rgb(PANEL))
-            .when(slot.unused, |s| s.opacity(0.55))
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .child(div().text_size(px(13.)).child(title))
-                    .child(div().text_size(px(11.)).truncate().child(name))
-                    .child(
-                        div()
-                            .text_size(px(10.))
-                            .h(px(14.))
-                            .truncate()
-                            .text_color(rgb(if problem { 0xf08a80 } else { FAINT }))
-                            .child(state),
-                    ),
-            )
-            .children(routes)
-            .child(div().flex().gap(px(4.)).child(self.fader(fader, cx)).child(self.meter(fader)))
-            .child(div().text_size(px(11.)).whitespace_nowrap().child(shown))
-            .child(buttons)
-    }
-}
-
-impl Render for Mixer {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.update();
-        window.request_animation_frame();
-        let status = self.status.clone();
-        let inputs: Vec<_> =
-            (0..INPUTS).map(|i| self.strip(Fader::Input(i), &status.inputs[i], cx).into_any_element()).collect();
-        let buses: Vec<_> =
-            (0..BUSES).map(|b| self.strip(Fader::Bus(b), &status.buses[b], cx).into_any_element()).collect();
-        // While a fader is held, the mouse may be anywhere, even outside the window
-        let mixer = cx.entity().downgrade();
-        let follow = self.drag.is_some().then(|| {
-            canvas(
-                |_, _, _| (),
-                move |_, (), window, _| {
-                    let moved = mixer.clone();
-                    window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
-                        if phase == DispatchPhase::Capture {
-                            let _ = moved.update(cx, |this, cx| this.drag_to(e, cx));
-                        }
-                    });
-                    window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
-                        if phase == DispatchPhase::Capture {
-                            let _ = mixer.update(cx, |this, _| this.drag = None);
-                        }
-                    });
-                },
-            )
-            .absolute()
-            .size_0()
-        });
-        let section = |title: &'static str, strips: Vec<AnyElement>, width: f32| {
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(6.))
-                .flex_basis(gpui::relative(width))
-                .min_w_0()
-                .child(div().text_size(px(12.)).text_color(rgb(FAINT)).child(title))
-                .child(div().flex().flex_1().gap(px(6.)).children(strips))
-        };
-        div()
-            .id("mixer")
-            .role(Role::Application)
-            .aria_label("Busmix")
-            .size_full()
-            .flex()
-            .gap(px(16.))
-            .p(px(12.))
-            .bg(rgb(BACKGROUND))
-            .text_color(rgb(TEXT))
-            .children(follow)
-            .child(section("Inputs", inputs, 0.56))
-            .child(section("Buses", buses, 0.44))
+    pub fn toggle(&mut self, fader: Fader, cx: &mut Context<Self>) {
+        fader.level(self.controls()).mute.fetch_xor(true, Relaxed);
+        cx.notify();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use busmix_io::Config;
-    use gpui::{Modifiers, TestAppContext, VisualTestContext};
+    use gpui::{Modifiers, TestAppContext, VisualTestContext, point, size};
 
-    fn open(cx: &mut TestAppContext) -> (Arc<Controls>, &mut VisualTestContext) {
-        let config = Config::parse("[[input]]\nsource = { tone = 440.0 }\nto = [\"A1\"]").unwrap();
-        let session = Session::start(&config).unwrap();
-        let (view, cx) = cx.add_window_view(|_, _| Mixer::new(session));
-        cx.simulate_resize(size(px(1180.), px(720.)));
-        let controls = view.read_with(cx, |m, _| m.controls().clone());
-        (controls, cx)
+    /// Buses that need no device: `a` and `b` are virtual, and `out`'s device doesn't exist.
+    const SETUP: &str = r#"
+        input = [{ id = "tone", name = "Tone", to = ["a"], source = [{ from = { tone = 440.0 } }] }]
+        [[bus]]
+        id = "out"
+        name = "Out"
+        device = "nothing"
+        [[bus]]
+        id = "a"
+        name = "First"
+        [[bus]]
+        id = "b"
+        name = "Second"
+    "#;
+
+    fn open(file: Option<PathBuf>, cx: &mut TestAppContext) -> (Entity<Mixer>, &mut VisualTestContext) {
+        let session = Session::start(&Config::parse(SETUP).unwrap(), None).unwrap();
+        let (view, cx) = cx.add_window_view(|window, cx| Mixer::new(session, file, false, window, cx));
+        cx.simulate_resize(size(px(1500.), px(720.)));
+        // only an active window tells when something loses the keyboard
+        cx.update(|window, _| window.activate_window());
+        (view, cx)
+    }
+    fn click(cx: &mut VisualTestContext, name: &'static str) {
+        cx.run_until_parked();
+        let bounds = cx.debug_bounds(name).unwrap_or_else(|| panic!("no {name}"));
+        cx.simulate_click(bounds.center(), Modifiers::none());
+        cx.run_until_parked();
+    }
+    fn read<T>(view: &Entity<Mixer>, cx: &mut VisualTestContext, f: impl FnOnce(&Mixer) -> T) -> T {
+        view.read_with(cx, |m, _| f(m))
+    }
+    fn config(view: &Entity<Mixer>, cx: &mut VisualTestContext) -> Config {
+        read(view, cx, |m| m.session.config())
     }
 
     #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "GPUI knows where things are only in debug builds")]
     fn buttons_reach_the_engine(cx: &mut TestAppContext) {
-        let (controls, cx) = open(cx);
-        let mut click = |name: &'static str| {
-            let bounds = cx.debug_bounds(name).unwrap_or_else(|| panic!("no {name}"));
-            cx.simulate_click(bounds.center(), Modifiers::none());
-        };
-        assert!(controls.inputs[0].routed(0));
-        click("route-0-0");
-        click("route-0-6");
-        assert!(!controls.inputs[0].routed(0) && controls.inputs[0].routed(6));
-        click("mute-0");
-        click("solo-0");
-        click("mute-9");
-        assert!(controls.inputs[0].level.mute.load(Relaxed) && controls.inputs[0].solo.load(Relaxed));
-        assert!(controls.buses[1].level.mute.load(Relaxed));
-        click("mute-0");
-        assert!(!controls.inputs[0].level.mute.load(Relaxed));
+        let (view, cx) = open(None, cx);
+        click(cx, "route-input-0-1");
+        click(cx, "route-input-0-2");
+        assert_eq!(config(&view, cx).inputs[0].to, ["b"]);
+        click(cx, "mute-input-0");
+        click(cx, "solo-input-0");
+        click(cx, "mute-bus-1");
+        let now = config(&view, cx);
+        assert!(now.inputs[0].mute && now.inputs[0].solo && now.buses[1].mute && !now.buses[0].mute);
+        click(cx, "mute-input-0");
+        assert!(!config(&view, cx).inputs[0].mute);
+        // buses to buses, both kinds, but never in a circle
+        click(cx, "route-bus-0-1");
+        click(cx, "route-bus-1-2");
+        click(cx, "route-bus-2-0");
+        click(cx, "route-bus-2-1");
+        let to: Vec<_> = config(&view, cx).buses.into_iter().map(|b| b.to).collect();
+        assert_eq!(to, [vec!["a".to_owned()], vec!["b".into()], vec![]]);
+        assert!(cx.debug_bounds("route-bus-1-1").is_none(), "a bus can't go to itself");
     }
 
     #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "GPUI knows where things are only in debug builds")]
     fn faders_follow_the_mouse(cx: &mut TestAppContext) {
-        let (controls, cx) = open(cx);
-        let bounds = cx.debug_bounds("fader-0").unwrap();
-        let from = bounds.center();
+        let (view, cx) = open(None, cx);
+        cx.run_until_parked();
+        let from = cx.debug_bounds("fader-input-0").unwrap().center();
+        let db = |cx: &mut VisualTestContext| read(&view, cx, |m| m.controls().inputs[0].level.db());
         cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
         // out of the fader sideways: it stays taken
         cx.simulate_mouse_move(point(from.x + px(200.), from.y + px(50.)), MouseButton::Left, Modifiers::none());
-        let db = controls.inputs[0].level.db();
-        assert!((-25.0..-8.0).contains(&db), "{db}");
+        assert!((-25.0..-8.0).contains(&db(cx)));
         cx.simulate_mouse_move(point(from.x, from.y + px(900.)), MouseButton::Left, Modifiers::none());
-        assert_eq!(controls.inputs[0].level.db(), Level::MIN_DB);
+        assert_eq!(db(cx), Level::MIN_DB);
         cx.simulate_mouse_move(point(from.x, from.y - px(900.)), MouseButton::Left, Modifiers::none());
-        assert!((controls.inputs[0].level.db() - Level::MAX_DB).abs() < 0.01);
+        assert!((db(cx) - Level::MAX_DB).abs() < 0.01);
         cx.simulate_mouse_up(from, MouseButton::Left, Modifiers::none());
         cx.simulate_mouse_move(from, None, Modifiers::none());
-        assert!((controls.inputs[0].level.db() - Level::MAX_DB).abs() < 0.01, "released");
+        assert!((db(cx) - Level::MAX_DB).abs() < 0.01, "released");
+    }
+
+    #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "GPUI knows where things are only in debug builds")]
+    fn an_input_gets_several_sources(cx: &mut TestAppContext) {
+        let (view, cx) = open(None, cx);
+        click(cx, "add-input");
+        // this list has nothing found by chance: it's always there
+        click(cx, "choice-Show as an output in other apps");
+        let new = config(&view, cx).inputs.swap_remove(1);
+        assert_eq!((new.name.as_str(), &new.to), ("Input", &vec!["out".to_owned()]));
+        assert!(read(&view, cx, |m| m.menu.is_some()), "it stays open for more");
+        // an app that isn't there: nothing is recorded
+        let from = From::App("no-such-app".into());
+        view.update(cx, |m, _| m.toggle_source(1, from.clone(), "No such app")).unwrap();
+        let sources: Vec<_> = config(&view, cx).inputs[1].sources.iter().map(|s| s.from.clone()).collect();
+        assert_eq!(sources, [From::Output, from]);
+        cx.simulate_keystrokes("escape");
+        // both have a volume now
+        cx.run_until_parked();
+        let slider = cx.debug_bounds("fader-source-2").expect("no volume").center();
+        cx.simulate_mouse_down(slider, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(point(slider.x - px(99.), slider.y), MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(slider, MouseButton::Left, Modifiers::none());
+        assert_eq!(config(&view, cx).inputs[1].sources[1].gain, Level::MIN_DB);
+        click(cx, "add-source-1");
+        click(cx, "choice-Show as an output in other apps");
+        assert_eq!(config(&view, cx).inputs[1].sources.len(), 1);
+    }
+
+    #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "GPUI knows where things are only in debug builds")]
+    fn buses_come_go_and_change_names(cx: &mut TestAppContext) {
+        let file = std::env::temp_dir().join(format!("busmix-ui-test-{}.toml", std::process::id()));
+        let (view, cx) = open(Some(file.clone()), cx);
+        let names = |cx: &mut VisualTestContext| -> Vec<String> {
+            config(&view, cx).buses.into_iter().map(|b| b.name).collect()
+        };
+        click(cx, "menu-bus-1");
+        click(cx, "choice-Rename");
+        cx.simulate_input("Team calls");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(names(cx), ["Out", "Team calls", "Second"]);
+        // cancelled, left empty, and ended by a click
+        click(cx, "menu-bus-1");
+        click(cx, "choice-Rename");
+        cx.simulate_input("x");
+        cx.simulate_keystrokes("escape");
+        click(cx, "menu-bus-1");
+        click(cx, "choice-Rename");
+        cx.simulate_keystrokes("backspace enter");
+        assert_eq!(names(cx)[1], "Team calls");
+        click(cx, "menu-input-0");
+        click(cx, "choice-Rename");
+        cx.simulate_input("Guitar");
+        click(cx, "mute-bus-2");
+        assert_eq!(config(&view, cx).inputs[0].name, "Guitar");
+        assert!(read(&view, cx, |m| m.renaming.is_none()));
+
+        click(cx, "menu-bus-1");
+        click(cx, "choice-Duplicate");
+        assert_eq!(config(&view, cx).inputs[0].to.len(), 2, "the copy gets the same");
+        click(cx, "menu-bus-1");
+        click(cx, "choice-Remove bus");
+        assert_eq!(names(cx), ["Out", "Second", "Team calls 2"]);
+        // a click beside the list closes it, and does nothing else
+        click(cx, "menu-bus-2");
+        click(cx, "mute-input-0");
+        assert!(read(&view, cx, |m| m.menu.is_none()) && !config(&view, cx).inputs[0].mute);
+
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        let saved = Config::parse(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(saved, config(&view, cx));
+        assert_eq!(saved.inputs[0].name, "Guitar");
     }
 
     #[test]

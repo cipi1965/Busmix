@@ -524,7 +524,7 @@ fn label(want: &Want, devices: &[Device]) -> String {
             From::Tone(hz) => format!("{hz} Hz tone"),
             From::Output => String::new(),
         },
-        Want::Source(_, Origin::Apps(_)) => "Apps that play here".into(),
+        Want::Source(_, Origin::Apps(_)) => "Output in apps".into(),
         Want::Output(d) if d == "default" => "Default output".into(),
         Want::Output(d) => device(d, false),
         Want::Microphone(_) => "Microphone in apps".into(),

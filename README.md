@@ -1,9 +1,11 @@
 # Busmix (working name)
 
-A virtual audio mixer for macOS and Windows: 8 inputs, 8 outputs, any input to any output.
+A virtual audio mixer for macOS and Windows. Inputs and buses are added, renamed and removed while it runs.
 
-- **Inputs:** audio devices, single applications, virtual outputs (`Busmix In 1` to `3`), test tones
-- **Outputs:** audio devices on buses A1 to A5, virtual microphones on B1 to B3
+- **Inputs** each mix any number of sources: devices, single applications, and what applications play to the input
+  itself, which can show as an output in their lists.
+- **Physical buses** play to a device. **Virtual buses** can show as a microphone in other applications.
+- Inputs go to any bus, and buses to any other bus, as long as nothing comes back to itself.
 
 ## Layout
 
@@ -13,26 +15,34 @@ A virtual audio mixer for macOS and Windows: 8 inputs, 8 outputs, any input to a
 | `crates/io` | Devices, applications and virtual devices on both systems; `Session` opens them and reopens what fails. |
 | `crates/mac-driver` | The virtual devices on macOS, an AudioServerPlugIn. Windows uses usbip-win2 instead. |
 | `crates/cli` | `busmix`, which runs a mixer from a file. See `examples/`. |
-| `crates/ui` | `busmix-ui`, a prototype of the window, with GPUI. |
+| `crates/ui` | `busmix-ui`, the window, with GPUI. The design is `Busmix.figcraft`, page "Version 2 - dynamic". |
 
-The first connected output is the clock: its audio callback runs the engine. Every other device is joined by a `link`,
+The first physical bus with a connected device is the clock: its audio callback runs the engine. Every other device is joined by a `link`,
 which resamples very slightly faster or slower to keep a constant delay. Nothing on an audio thread locks, allocates or
 waits.
 
 ## Using it
 
     cargo build --release
+    ./target/release/busmix-ui
     ./target/release/busmix devices
     ./target/release/busmix run examples/call.toml
 
+The window keeps its setup in `~/Library/Application Support/Busmix` or `%APPDATA%\Busmix`. Only one mixer can run at a
+time. `busmix run` also reads files from before buses had names.
+
+Applications know a virtual device by the ID in the setup, so it can get another name while they use it.
+
 **macOS** (14.2 or later) asks for permission to record the microphone and other applications; until then they're
-silent. For the virtual devices, install the driver; this stops all sound for a second or two:
+silent. For the virtual devices, install the driver; this stops all sound for a second or two. The mixer then adds and
+renames devices by itself, and they stay when it ends:
 
     crates/mac-driver/build.sh && sudo crates/mac-driver/install.sh
     sudo crates/mac-driver/install.sh remove
 
 **Windows** (10 2004 or later, x64) needs [usbip-win2](https://github.com/vadimgrn/usbip-win2) for virtual devices.
-Windows can't mute an application that is being recorded: to hear it only through the mixer, let it play to `Busmix In`.
+Windows can't mute an application that is being recorded: to hear it only through the mixer, let it play to an input that shows as
+an output. Windows adds "(Busmix)" to the devices' names, and they go when the mixer ends.
 
 Windows makes a new output the default one. `default` in a configuration still means the last real one.
 
@@ -48,9 +58,10 @@ busmix-ui`) also needs shaders compiled once on Windows, by `tools/compile-shade
     cargo test --release -p busmix-io -- --ignored                   unplugging, on the Mac's real output (silent)
     BUSMIX_BUNDLE=$PWD/target/Busmix.driver cargo test -p busmix-mac-driver    the built driver, without installing it
     cargo test -p busmix-ui                                          the window, with a simulated mouse
-    tools/test-windows.ps1 -Seconds 600                              on Windows: the whole path, sample by sample
+    cargo test --release -p busmix-io --test virtual_devices -- --ignored      renaming devices in use. Replaces yours
+    tools/test-mac.sh 60, tools/test-windows.ps1 -Seconds 60         the whole path, sample by sample. Replaces yours
 
 ## Not done yet
 
-EQ, compressor, gate, more than two channels, choosing devices in the window, tray icon, ASIO, VBAN, installers. A
+EQ, compressor, gate, more than two channels, changing the order of strips, tray icon, ASIO, VBAN, installers. A
 release for Windows needs its own USB product ID: the current one is for private tests.

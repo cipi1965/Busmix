@@ -1,0 +1,726 @@
+//! How the window looks: sections of strips, and the lists over them.
+
+use crate::choices::{self, Act, Row};
+use crate::look::*;
+use crate::mixer::{Fader, List, Menu, Mixer, position};
+use busmix_io::engine::Level;
+use busmix_io::{From, Goes, SlotStatus, SourcePlace};
+use gpui::{
+    AccessibleAction, AnyElement, Bounds, Context, DispatchPhase, Div, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Render, Role, ScrollEvent, SharedString, Stateful,
+    Toggled, Window, anchored, canvas, deferred, div, fill, point, prelude::*, px, rgb, size,
+};
+use std::sync::atomic::Ordering::Relaxed;
+
+/// An app that isn't open is nothing to worry about.
+fn is_waiting(slot: &SlotStatus) -> bool {
+    slot.problem.as_ref().is_some_and(|p| p.starts_with("not running"))
+}
+
+/// Lines through points of a square of this size.
+fn icon(side: f32, colour: u32, lines: &'static [&'static [(f32, f32)]]) -> impl IntoElement {
+    let draw = move |bounds: Bounds<gpui::Pixels>, (), window: &mut Window, _: &mut gpui::App| {
+        for line in lines {
+            let mut path = PathBuilder::stroke(px(1.5));
+            for (i, (x, y)) in line.iter().enumerate() {
+                let at = bounds.origin + point(px(x * side), px(y * side));
+                if i == 0 { path.move_to(at) } else { path.line_to(at) }
+            }
+            if let Ok(path) = path.build() {
+                window.paint_path(path, rgb(colour));
+            }
+        }
+    };
+    canvas(|_, _, _| (), draw).size(px(side)).flex_none()
+}
+const DOWN: &[&[(f32, f32)]] = &[&[(0.1, 0.3), (0.5, 0.7), (0.9, 0.3)]];
+const PLUS: &[&[(f32, f32)]] = &[&[(0.5, 0.0), (0.5, 1.0)], &[(0.0, 0.5), (1.0, 0.5)]];
+const TICK: &[&[(f32, f32)]] = &[&[(0.1, 0.55), (0.4, 0.85), (0.9, 0.2)]];
+
+impl Mixer {
+    /// Something to click, also with the keyboard and a screen reader.
+    fn pressable(
+        &self,
+        id: String,
+        role: Role,
+        label: String,
+        press: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let selector = id.clone();
+        div()
+            .id(SharedString::from(id))
+            .debug_selector(move || selector)
+            .role(role)
+            .aria_label(label)
+            .focusable()
+            .tab_stop(true)
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, window, cx| press(this, window, cx)))
+    }
+
+    fn button(
+        &self,
+        id: String,
+        text: &str,
+        label: String,
+        on: Option<(u32, u32)>,
+        press: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let (back, front) = on.unwrap_or((BUTTON, SECONDARY));
+        self.pressable(id, Role::Switch, label, press, cx)
+            .aria_toggled(if on.is_some() { Toggled::True } else { Toggled::False })
+            .flex_1()
+            .min_w_0()
+            .h(px(24.))
+            .px(px(4.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(4.))
+            .border_1()
+            .border_color(rgb(back))
+            .focus_visible(|s| s.border_color(rgb(TEXT)))
+            .hover(|s| s.opacity(0.85))
+            .bg(rgb(back))
+            .text_color(rgb(front))
+            .text_size(px(11.))
+            .child(div().min_w_0().truncate().child(text.to_owned()))
+    }
+
+    fn slider(&self, fader: Fader, name: &str, path: f32, up: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+        let db = fader.level(self.controls()).db();
+        let id = format!("fader-{}", fader.key());
+        let selector = id.clone();
+        let (more, less) = (cx.entity().downgrade(), cx.entity().downgrade());
+        div()
+            .id(SharedString::from(id))
+            .debug_selector(move || selector)
+            .role(Role::Slider)
+            .aria_label(format!("{name} level"))
+            .aria_numeric_value(db as f64)
+            .aria_min_numeric_value(Level::MIN_DB as f64)
+            .aria_max_numeric_value(Level::MAX_DB as f64)
+            .on_a11y_action(AccessibleAction::Increment, move |_, _, cx| {
+                let _ = more.update(cx, |this, cx| this.nudge(fader, 1.0, cx));
+            })
+            .on_a11y_action(AccessibleAction::Decrement, move |_, _, cx| {
+                let _ = less.update(cx, |this, cx| this.nudge(fader, -1.0, cx));
+            })
+            .focusable()
+            .tab_stop(true)
+            .relative()
+            .flex_none()
+            .rounded(px(4.))
+            .cursor_pointer()
+            .focus_visible(|s| s.bg(rgb(BUTTON)))
+            .on_key_down(cx.listener(move |this, e: &KeyDownEvent, _, cx| match e.keystroke.key.as_str() {
+                "up" | "right" => this.nudge(fader, 1.0, cx),
+                "down" | "left" => this.nudge(fader, -1.0, cx),
+                _ => {}
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                    this.take(fader, e.position, e.click_count, path, up);
+                    cx.notify();
+                }),
+            )
+    }
+
+    fn fader(&self, fader: Fader, name: &str, cx: &mut Context<Self>) -> impl IntoElement {
+        let level = fader.level(self.controls());
+        let (db, muted) = (level.db(), level.mute.load(Relaxed));
+        let path = TRAVEL - KNOB_HEIGHT;
+        let top = (1.0 - position(db)) * path;
+        let zero = (1.0 - position(0.0)) * path + KNOB_HEIGHT / 2.0;
+        self.slider(fader, name, path, true, cx)
+            .w(px(32.))
+            .h(px(TRAVEL))
+            .on_scroll(cx.listener(move |this, e: &ScrollEvent, _, cx| {
+                let moved = e.delta.pixel_delta(px(20.));
+                // sideways, it's for the strips
+                if moved.y.abs() > moved.x.abs() {
+                    this.nudge(fader, f32::from(moved.y) / 40.0, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            // the path, a mark at 0 dB, and the knob
+            .child(div().absolute().left(px(14.)).top_0().w(px(4.)).h_full().rounded(px(2.)).bg(rgb(TRACK)))
+            .child(div().absolute().left(px(4.)).top(px(zero - 0.5)).w(px(24.)).h(px(1.)).bg(rgb(0x5b606b)))
+            .child(
+                div()
+                    .absolute()
+                    .left(px(2.))
+                    .top(px(top))
+                    .w(px(28.))
+                    .h(px(KNOB_HEIGHT))
+                    .rounded(px(5.))
+                    .shadow_sm()
+                    .bg(rgb(if muted { 0x7a7f89 } else { KNOB }))
+                    .flex()
+                    .items_center()
+                    .child(div().w_full().h(px(2.)).bg(rgb(TRACK))),
+            )
+    }
+
+    fn meter_of(&self, fader: Fader) -> impl IntoElement {
+        let shown = self.meter(fader);
+        let draw = move |bounds: Bounds<gpui::Pixels>, (), window: &mut Window, _: &mut gpui::App| {
+            let width = (bounds.size.width - px(2.)) / 2.0;
+            // on the fader's scale, so that both can be compared
+            let y = |db: f32| bounds.size.height * (1.0 - position(db));
+            for (c, db) in shown.into_iter().enumerate() {
+                let x = bounds.origin.x + (width + px(2.)) * c as f32;
+                let mut bar = |from: f32, to: f32, colour: u32| {
+                    let bar = Bounds::new(point(x, bounds.origin.y + y(to)), size(width, y(from) - y(to)));
+                    window.paint_quad(fill(bar, rgb(colour)));
+                };
+                bar(Level::MIN_DB, Level::MAX_DB, TRACK);
+                let steps = [Level::MIN_DB, -18.0, -3.0, Level::MAX_DB];
+                for (step, colour) in steps.windows(2).zip(METER) {
+                    if db > step[0] {
+                        bar(step[0], db.min(step[1]), colour);
+                    }
+                }
+            }
+        };
+        canvas(|_, _, _| (), draw).w(px(12.)).h(px(TRAVEL)).flex_none()
+    }
+
+    /// A button for each bus, in the same order on every strip.
+    fn routes(&self, fader: Fader, name: &str, cx: &mut Context<Self>) -> impl IntoElement {
+        let controls = self.controls().clone();
+        let mut all = div().id(SharedString::from(format!("routes-{}", fader.key())));
+        let kinds = [true, false].map(|physical| {
+            let is = move |g: &Goes| matches!(g, Goes::Device(_)) == physical;
+            (self.layout.buses.iter().filter(move |b| is(&b.goes)), if physical { PHYSICAL } else { VIRTUAL })
+        });
+        for (buses, colour) in kinds {
+            for bus in buses {
+                let to = bus.index;
+                let on = match fader {
+                    Fader::Input(i) => controls.inputs[i].routed(to),
+                    Fader::Bus(b) => controls.buses[b].routed(to),
+                    Fader::Source(_) => false,
+                };
+                if fader == Fader::Bus(to) {
+                    all = all.child(div().h(px(24.)).flex_none());
+                    continue;
+                }
+                let id = format!("route-{}-{to}", fader.key());
+                let label = format!("{name} to {}", bus.name);
+                if let Fader::Bus(b) = fader
+                    && !on
+                    && controls.would_loop(b, to)
+                {
+                    let label = format!("{label}: not possible, it comes back here");
+                    let button = self.button(id, &bus.name, label, None, |_, _, _| (), cx);
+                    all = all.child(button.flex_none().line_through().opacity(0.4).cursor_default());
+                    continue;
+                }
+                let press = move |this: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
+                    let controls = this.controls();
+                    match fader {
+                        Fader::Input(i) => controls.inputs[i].route(to, !controls.inputs[i].routed(to)),
+                        Fader::Bus(b) => {
+                            controls.send_bus(b, to, !controls.buses[b].routed(to));
+                        }
+                        Fader::Source(_) => {}
+                    }
+                    cx.notify();
+                };
+                let button = self.button(id, &bus.name, label, on.then_some(colour), press, cx);
+                all = all.child(button.flex_none());
+            }
+        }
+        all.flex_1().min_w_0().h(px(TRAVEL)).overflow_y_scroll().flex().flex_col().gap(px(4.))
+    }
+
+    fn source(&self, source: &SourcePlace, alone: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let (slot, name) = (&self.status.sources[source.index], self.label(source));
+        let problem = slot.problem.clone().filter(|_| !is_waiting(slot));
+        let fader = Fader::Source(source.index);
+        let db = fader.level(self.controls()).db();
+        // a single source needs no volume of its own, but one that was changed has to show
+        let volume = (!alone || db.abs() > 0.05).then(|| {
+            self.slider(fader, &name, VOLUME, false, cx)
+                .w(px(VOLUME))
+                .h(px(16.))
+                .child(div().absolute().left_0().top(px(6.)).w_full().h(px(4.)).rounded(px(2.)).bg(rgb(TRACK)))
+                .child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top(px(6.))
+                        .w(px(VOLUME * position(db)))
+                        .h(px(4.))
+                        .rounded(px(2.))
+                        .bg(rgb(SECONDARY)),
+                )
+        });
+        let colour = match &problem {
+            Some(_) => PROBLEM,
+            None if is_waiting(slot) => SECONDARY,
+            None => TEXT,
+        };
+        div()
+            .flex_none()
+            .child(
+                div()
+                    .h(px(20.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(div().flex_1().min_w_0().truncate().text_color(rgb(colour)).child(name))
+                    .children(volume),
+            )
+            .children(problem.map(|p| div().pb(px(4.)).text_size(px(10.)).text_color(rgb(SECONDARY)).child(p)))
+    }
+
+    fn strip(&self, fader: Fader, name: &str, cx: &mut Context<Self>) -> AnyElement {
+        let level = fader.level(self.controls());
+        let (db, muted) = (level.db(), level.mute.load(Relaxed));
+        let key = fader.key();
+        let link = |id: String, text: &'static str, list: List, cx: &mut Context<Self>| {
+            self.pressable(
+                id,
+                Role::Button,
+                format!("{name}: {text}"),
+                move |this, window, cx| this.open_menu(list, window, cx),
+                cx,
+            )
+            .flex_none()
+            .h(px(18.))
+            .rounded(px(3.))
+            .text_color(rgb(SECONDARY))
+            .hover(|s| s.text_color(rgb(TEXT)))
+            .focus_visible(|s| s.text_color(rgb(TEXT)).bg(rgb(BUTTON)))
+            .child(text)
+        };
+        let mut below = div()
+            .id(SharedString::from(format!("below-{key}")))
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .text_size(px(11.));
+        let (mut kind, mut wrong) = ("Virtual bus", false);
+        let (mut solo, mut under) = (None, None);
+        match fader {
+            Fader::Input(i) => {
+                let sources = self.layout.input(i).map(|i| i.sources.as_slice()).unwrap_or_default();
+                let problem = |s: &SourcePlace| {
+                    let slot = &self.status.sources[s.index];
+                    slot.problem.is_some() && !is_waiting(slot)
+                };
+                wrong = sources.iter().any(problem);
+                kind = match sources {
+                    _ if wrong => "Not open",
+                    [] => "No sources",
+                    _ if sources.iter().all(|s| matches!(s.from, From::Device(_))) => "Device",
+                    _ => "Virtual input",
+                };
+                for source in sources {
+                    below = below.child(self.source(source, sources.len() == 1, cx));
+                }
+                below = below.child(link(format!("add-source-{i}"), "+ Add source", List::Sources(i), cx));
+                under = Some(List::Sources(i));
+                let on = self.controls().inputs[i].solo.load(Relaxed).then_some(SOLOED);
+                let press = move |this: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
+                    this.controls().inputs[i].solo.fetch_xor(true, Relaxed);
+                    cx.notify();
+                };
+                solo = Some(self.button(format!("solo-{key}"), "Solo", format!("Solo {name}"), on, press, cx));
+            }
+            Fader::Bus(b) => {
+                let slot = &self.status.buses[b];
+                let physical = matches!(self.layout.bus(b).map(|b| &b.goes), Some(Goes::Device(_)));
+                let microphone =
+                    matches!(self.layout.bus(b).map(|b| &b.goes), Some(Goes::Virtual { microphone: true }));
+                wrong = slot.problem.is_some();
+                kind = match (wrong, physical) {
+                    (true, _) => "Not open",
+                    (_, true) => "Physical bus",
+                    (_, false) => "Virtual bus",
+                };
+                let what = match (physical, microphone) {
+                    (true, _) => slot.name.clone(),
+                    (_, true) => "Microphone in apps".into(),
+                    _ => "Only to other buses".into(),
+                };
+                below = below.child(div().h(px(20.)).flex_none().truncate().child(what)).children(
+                    slot.problem
+                        .clone()
+                        .map(|p| div().pb(px(4.)).text_size(px(10.)).text_color(rgb(SECONDARY)).child(p)),
+                );
+                if physical {
+                    let list = List::Outputs(Some(b));
+                    below = below.child(link(format!("device-{key}"), "Change device", list, cx));
+                    under = Some(list);
+                }
+            }
+            Fader::Source(_) => {}
+        }
+
+        let title = match &self.renaming {
+            Some((now, field)) if *now == fader => {
+                div().w_full().h(px(18.)).child(div().mx(px(-6.)).mt(px(-5.)).child(field.clone())).into_any_element()
+            }
+            _ => self
+                .pressable(
+                    format!("menu-{key}"),
+                    Role::Button,
+                    format!("{name}, {kind}: rename and more"),
+                    move |this, window, cx| this.open_menu(List::Strip(fader), window, cx),
+                    cx,
+                )
+                .w_full()
+                .h(px(18.))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .rounded(px(3.))
+                .hover(|s| s.bg(rgb(BUTTON)))
+                .focus_visible(|s| s.bg(rgb(BUTTON)))
+                .text_size(px(13.))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child(div().flex_1().min_w_0().truncate().child(name.to_owned()))
+                .child(icon(10., SECONDARY, DOWN))
+                .into_any_element(),
+        };
+        let mute = self.button(
+            format!("mute-{key}"),
+            "Mute",
+            format!("Mute {name}"),
+            muted.then_some(MUTED),
+            move |this, _, cx| this.toggle(fader, cx),
+            cx,
+        );
+        let shown = if db <= Level::MIN_DB { "Off".to_owned() } else { format!("{db:+.1} dB") };
+        // where lists open: under the name, or over the sources, as there's little room below them
+        let menu = match &self.menu {
+            Some(menu) if menu.list == List::Strip(fader) => Some((48., self.list(menu, cx))),
+            Some(menu) if Some(menu.list) == under => Some((132., self.list(menu, cx))),
+            _ => None,
+        };
+        div()
+            .relative()
+            .flex_none()
+            .w(px(STRIP_WIDTH))
+            .min_h(px(STRIP_HEIGHT))
+            .h_full()
+            .child(
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .p(px(10.))
+                    .rounded(px(8.))
+                    .bg(rgb(STRIP))
+                    .child(
+                        div().flex_none().h(px(34.)).child(title).child(
+                            div()
+                                .h(px(16.))
+                                .text_size(px(11.))
+                                .text_color(rgb(if wrong { PROBLEM } else { SECONDARY }))
+                                .child(kind),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .gap(px(8.))
+                            .child(self.fader(fader, name, cx))
+                            .child(self.meter_of(fader))
+                            .child(self.routes(fader, name, cx)),
+                    )
+                    .child(div().flex_none().h(px(14.)).line_height(px(14.)).text_size(px(11.)).child(shown))
+                    .child(div().flex().flex_none().gap(px(6.)).child(mute).children(solo))
+                    .child(div().flex_none().h(px(1.)).bg(rgb(LINE)))
+                    .child(below),
+            )
+            .children(menu.map(|(top, list)| div().absolute().top(px(top)).left(px(6.)).child(list)))
+            .into_any_element()
+    }
+
+    fn add(
+        &self,
+        id: &'static str,
+        text: &'static str,
+        label: &'static str,
+        list: Option<List>,
+        press: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let menu = match &self.menu {
+            Some(menu) if Some(menu.list) == list => Some(self.list(menu, cx)),
+            _ => None,
+        };
+        let tile = self
+            .pressable(id.into(), Role::Button, label.into(), press, cx)
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(6.))
+            .rounded(px(8.))
+            .border_1()
+            .border_dashed()
+            .border_color(rgb(LINE))
+            .hover(|s| s.bg(rgb(STRIP)))
+            .focus_visible(|s| s.border_color(rgb(TEXT)))
+            .text_size(px(11.))
+            .text_color(rgb(SECONDARY))
+            .child(icon(14., SECONDARY, PLUS))
+            .child(div().flex().flex_col().items_center().child("Add").child(text));
+        div()
+            .relative()
+            .flex_none()
+            .w(px(64.))
+            .min_h(px(STRIP_HEIGHT))
+            .h_full()
+            .child(tile)
+            .children(menu.map(|m| div().absolute().top(px(132.)).left(px(6.)).child(m)))
+            .into_any_element()
+    }
+
+    fn list(&self, menu: &Menu, cx: &mut Context<Self>) -> AnyElement {
+        let label = |s: &SourcePlace| self.label(s);
+        let found = menu.found.as_ref();
+        let (title, rows, width) = match menu.list {
+            List::Strip(fader) => ("What to do", Some(choices::strip(&self.layout, fader, label)), 300.),
+            List::Sources(input) => {
+                let rows = found.map(|(devices, apps)| choices::sources(&self.layout, input, devices, apps, label));
+                ("Sources", rows, 320.)
+            }
+            List::Outputs(bus) => {
+                let rows = found.map(|(devices, _)| {
+                    let name = || bus.map(|b| self.status.buses[b].name.clone()).unwrap_or_default();
+                    choices::outputs(bus.and_then(|b| self.layout.bus(b)), devices, name)
+                });
+                ("Devices", rows, 320.)
+            }
+        };
+        let mut below = 0;
+        let mut items: Vec<AnyElement> = match rows {
+            None => vec![div().p(px(8.)).text_color(rgb(SECONDARY)).child("Looking for devices").into_any_element()],
+            Some(rows) => {
+                // what's under the line is always visible
+                below = rows.iter().rposition(|r| *r == Row::Line).map_or(0, |line| rows.len() - line);
+                rows.into_iter().map(|row| self.row(row, cx)).collect()
+            }
+        };
+        let below = items.split_off(items.len() - below);
+        let list = div()
+            .id("list")
+            .role(Role::Menu)
+            .aria_label(title)
+            .track_focus(&menu.focus)
+            .tab_stop(true)
+            .occlude()
+            .w(px(width))
+            .flex()
+            .flex_col()
+            .p(px(5.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(rgb(POPUP_BORDER))
+            .shadow_lg()
+            .bg(rgb(POPUP))
+            .text_color(rgb(TEXT))
+            .text_size(px(13.))
+            .child(div().id("rows").max_h(px(400.)).min_h_0().overflow_y_scroll().flex().flex_col().children(items))
+            .children(below);
+        deferred(anchored().snap_to_window_with_margin(px(8.)).child(list)).with_priority(2).into_any_element()
+    }
+
+    fn row(&self, row: Row, cx: &mut Context<Self>) -> AnyElement {
+        match row {
+            Row::Title(text) => div()
+                .flex_none()
+                .h(px(26.))
+                .pt(px(8.))
+                .pl(px(28.))
+                .text_size(px(11.))
+                .text_color(rgb(SECONDARY))
+                .child(text)
+                .into_any_element(),
+            Row::Line => div().flex_none().h(px(1.)).my(px(1.)).bg(rgb(POPUP_BORDER)).into_any_element(),
+            Row::Item { text, detail, chosen, act } => {
+                let label = if detail.is_empty() { text.clone() } else { format!("{text}. {detail}") };
+                let colour = if act == Act::Remove { PROBLEM } else { TEXT };
+                let name = text.clone();
+                // the same in a changed list, so that it keeps the keyboard
+                let id = format!("{act:?}");
+                let press = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                    this.act(act.clone(), &name, window, cx);
+                };
+                let selector = format!("choice-{text}");
+                self.pressable(id, Role::MenuItemCheckBox, label, press, cx)
+                    .debug_selector(move || selector)
+                    .aria_toggled(if chosen { Toggled::True } else { Toggled::False })
+                    .flex_none()
+                    .h(px(28.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .rounded(px(5.))
+                    .hover(|s| s.bg(rgb(HIGHLIGHT)))
+                    .focus_visible(|s| s.bg(rgb(HIGHLIGHT)))
+                    .child(div().size(px(10.)).flex_none().children(chosen.then(|| icon(10., TEXT, TICK))))
+                    .child(div().flex_1().min_w_0().truncate().text_color(rgb(colour)).child(text))
+                    .child(
+                        div()
+                            .flex_none()
+                            .max_w(px(140.))
+                            .truncate()
+                            .text_size(px(11.))
+                            .text_color(rgb(SECONDARY))
+                            .child(detail),
+                    )
+                    .into_any_element()
+            }
+        }
+    }
+
+    /// A line under the strips: what needs attention, or that all is well.
+    fn footer(&self) -> impl IntoElement {
+        let main = self.status.master.and_then(|b| self.layout.bus(b));
+        let main = main.map_or("No output connected".into(), |b| format!("Main output: {}", b.name));
+        let (saving, wrong) = match (&self.problem, &self.save_problem, &self.file) {
+            (Some(problem), _, _) => (problem.clone(), true),
+            (_, Some(problem), _) => (format!("Changes aren't saved: {problem}"), true),
+            (_, _, Some(_)) => ("Changes are saved automatically".into(), false),
+            _ => ("Changes to this setup aren't saved".into(), false),
+        };
+        div()
+            .flex_none()
+            .h(px(42.))
+            .px(px(16.))
+            .flex()
+            .items_center()
+            .justify_between()
+            .text_size(px(11.))
+            .text_color(rgb(SECONDARY))
+            .child(main)
+            .child(div().when(wrong, |d| d.text_color(rgb(PROBLEM))).child(saving))
+    }
+
+    /// While a fader is held, the mouse may be anywhere, even outside the window.
+    fn follow(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mixer = cx.entity().downgrade();
+        let listen = move |_: Bounds<gpui::Pixels>, (), window: &mut Window, _: &mut gpui::App| {
+            let moved = mixer.clone();
+            window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
+                if phase == DispatchPhase::Capture {
+                    let _ = moved.update(cx, |this, cx| this.drag_to(e, cx));
+                }
+            });
+            window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
+                if phase == DispatchPhase::Capture {
+                    let _ = mixer.update(cx, |this, _| this.drag = None);
+                }
+            });
+        };
+        canvas(|_, _, _| (), listen).absolute().size_0()
+    }
+}
+
+/// Drawn by us, so that it's dark whatever the system's colours are. The buttons in it are the Mac's.
+fn title_bar() -> impl IntoElement {
+    div()
+        .id("title-bar")
+        .flex_none()
+        .h(px(40.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(rgb(TITLE_BAR))
+        .text_size(px(13.))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .on_mouse_down(MouseButton::Left, |e, window, _| {
+            if e.click_count == 2 { window.titlebar_double_click() } else { window.start_window_move() }
+        })
+        .child("Busmix")
+}
+
+impl Render for Mixer {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.update();
+        window.request_animation_frame();
+        let layout = self.layout.clone();
+        let mut inputs: Vec<_> = layout.inputs.iter().map(|i| self.strip(Fader::Input(i.index), &i.name, cx)).collect();
+        // its list belongs to the new strip, which is there by the next frame
+        inputs.push(self.add("add-input", "input", "Add input", None, Self::add_input, cx));
+        let mut kinds = [true, false].map(|physical| {
+            let is = |g: &Goes| matches!(g, Goes::Device(_)) == physical;
+            let buses = layout.buses.iter().filter(|b| is(&b.goes));
+            buses.map(|b| self.strip(Fader::Bus(b.index), &b.name, cx)).collect::<Vec<_>>()
+        });
+        let new = List::Outputs(None);
+        let press = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| this.open_menu(new, window, cx);
+        kinds[0].push(self.add("add-physical", "bus", "Add physical bus", Some(new), press, cx));
+        kinds[1].push(self.add("add-virtual", "bus", "Add virtual bus", None, Self::add_virtual_bus, cx));
+        let [physical, virtual_] = kinds;
+        let section = |title: &'static str, colour: u32, strips: Vec<AnyElement>| {
+            div()
+                .flex_none()
+                .h_full()
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex_none()
+                        .h(px(20.))
+                        .text_size(px(13.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(colour))
+                        .child(title),
+                )
+                .child(div().flex_1().min_h_0().flex().gap(px(8.)).children(strips))
+        };
+        div()
+            .id("mixer")
+            .role(Role::Application)
+            .aria_label("Busmix")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::key))
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(WINDOW))
+            .text_color(rgb(TEXT))
+            .line_height(px(16.))
+            .children(self.drag.is_some().then(|| self.follow(cx)))
+            .children(cfg!(target_os = "macos").then(title_bar))
+            .child(
+                div()
+                    .id("sections")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_x_scroll()
+                    .flex()
+                    .gap(px(24.))
+                    .px(px(16.))
+                    .pt(px(12.))
+                    .child(section("Inputs", TEXT, inputs))
+                    .child(section("Physical buses", PHYSICAL.0, physical))
+                    .child(section("Virtual buses", VIRTUAL.0, virtual_)),
+            )
+            .child(self.footer())
+            // under an open list: a click anywhere else only closes it
+            .children(self.menu.is_some().then(|| {
+                let close = cx.listener(|this, _: &MouseDownEvent, window, cx| this.close_menu(window, cx));
+                let cover = div().id("cover").absolute().top_0().left_0().size_full().occlude();
+                deferred(cover.on_mouse_down(MouseButton::Left, close)).with_priority(1)
+            }))
+    }
+}

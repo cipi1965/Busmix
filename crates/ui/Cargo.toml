@@ -1,12 +1,13 @@
 [package]
 name = "busmix-ui"
-description = "Prototype of the mixer's window"
+description = "The mixer's window"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
 [dependencies]
 busmix-io = { path = "../io" }
+toml = "1"
 gpui = "=0.3.0"
 gpui_platform = { version = "=0.3.0", features = ["font-kit"] }
 
