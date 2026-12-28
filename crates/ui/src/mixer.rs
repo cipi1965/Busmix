@@ -7,10 +7,10 @@ use crate::look::ROUTE_WIDTH;
 use crate::plugins::Picker;
 use crate::remote::Control;
 use crate::timing::Timing;
-use busmix_io::engine::{BUSES, CHANNELS, Controls, INPUTS, Level, Routes};
+use busmix_io::engine::{BUSES, CHANNELS, Cell, Controls, INPUTS, Level, Routes};
 use busmix_io::{
     App, Bus, Config, Device, From, Goes, Input, Layout, PluginStatus, Session, SlotStatus, Source, SourcePlace,
-    Status, files, new_id, platform,
+    Status, Strip, files, new_id, platform,
 };
 use gpui::{
     AppContext, Context, Entity, FocusHandle, KeyDownEvent, MouseButton, MouseMoveEvent, Pixels, Point, Window,
@@ -71,6 +71,13 @@ impl Fader {
             Fader::Source(_) => {}
         }
     }
+    pub fn strip(self) -> Option<Strip> {
+        match self {
+            Fader::Input(i) => Some(Strip::Input(i)),
+            Fader::Bus(b) => Some(Strip::Bus(b)),
+            Fader::Source(_) => None,
+        }
+    }
     /// For element IDs
     pub fn key(self) -> String {
         match self {
@@ -87,6 +94,8 @@ pub enum Held {
     Fader(Fader),
     /// The level of a route to a bus, and what it was in dB when it was taken
     Route(Fader, usize, f32),
+    /// The level of a crossing on the way to a bus, by its channels, and what it was
+    Cell(Fader, usize, (usize, usize), f32),
     /// A setting of an input's effects
     Dial(usize, Dial),
     /// A point of an input's equalizer
@@ -121,6 +130,10 @@ pub enum List {
     Plugins(Fader),
     /// Those that can be added there
     Picker(Fader),
+    /// Which channels of an input or a bus go where
+    Matrix(Fader),
+    /// Which channels of its device a source or a bus has
+    Channels(Fader),
 }
 
 pub struct Menu {
@@ -144,6 +157,8 @@ pub struct Mixer {
     pub picker: Option<Picker>,
     /// What's getting another name
     pub renaming: Option<(Fader, Entity<Field>)>,
+    /// The bus whose grid is shown, if one was chosen
+    pub matrix_to: Option<usize>,
     /// An input that was just added: its first source names it
     fresh: Option<usize>,
     pub focus: FocusHandle,
@@ -154,7 +169,7 @@ pub struct Mixer {
     /// Why the last thing didn't work
     pub problem: Option<String>,
     /// Shown on each meter, in dB
-    meters: Vec<[f32; CHANNELS]>,
+    pub meters: Vec<[f32; CHANNELS]>,
     pub drag: Option<Drag>,
     /// Whether the mouse moved a route's level since it was pressed. Then letting go is no click.
     pub dragged: bool,
@@ -233,6 +248,7 @@ impl Mixer {
             menu: None,
             picker: None,
             renaming: None,
+            matrix_to: None,
             fresh: None,
             focus: cx.focus_handle(),
             file,
@@ -296,7 +312,10 @@ impl Mixer {
             self.picker = Some(Picker::new(window, cx));
             self.session.look_for_plugins(false);
         }
-        if matches!(list, List::Sound | List::Remote | List::Plugins(_) | List::Picker(_)) {
+        if matches!(
+            list,
+            List::Sound | List::Remote | List::Plugins(_) | List::Picker(_) | List::Matrix(_) | List::Channels(_)
+        ) {
             cx.notify();
             return;
         }
@@ -614,6 +633,15 @@ impl Mixer {
                 if on != from.routed(controls, to) {
                     from.send(controls, to, on);
                 }
+                self.dragged = true;
+            }
+            Held::Cell(from, to, at, before) => {
+                if !self.dragged && (e.position.x - drag.from.x).abs() < px(3.) {
+                    return;
+                }
+                let db = route_decibels(across);
+                let on = db > Level::MIN_DB;
+                self.set_cell(from, to, at, Cell { on, db: if on { db } else { before } });
                 self.dragged = true;
             }
             Held::Dial(input, dial) => dial.set_position(&self.controls().inputs[input].effects, across),
@@ -1091,6 +1119,84 @@ mod tests {
         click(cx, "mute-input-0");
         assert_eq!(list(cx), None);
         assert!(!config(&view, cx).inputs[0].mute);
+    }
+
+    #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "GPUI knows where things are only in debug builds")]
+    fn channels_are_set_in_their_panels(cx: &mut TestAppContext) {
+        let (view, cx) = open(None, cx);
+        let list = |cx: &mut VisualTestContext| read(&view, cx, |m| m.menu.as_ref().map(|m| m.list));
+        let tone = Fader::Input(0);
+        // a strip gets wider in its menu, which stays open to try others
+        click(cx, "menu-input-0");
+        click(cx, "width-8");
+        click(cx, "width-6");
+        assert_eq!((config(&view, cx).inputs[0].channels, list(cx)), (6, Some(List::Strip(tone))));
+        cx.simulate_keystrokes("escape");
+        // plugins don't work there, and it says so instead of offering them
+        click(cx, "plugins-input-0");
+        assert!(cx.debug_bounds("add-plugin").is_none());
+        click(cx, "plugins-close");
+
+        // the panel shows the bus it goes to, with the surround fold as nothing was changed
+        click(cx, "matrix-input-0");
+        assert_eq!(list(cx), Some(List::Matrix(tone)));
+        assert!(cx.debug_bounds("cell-6-2").is_some());
+        assert!(cx.debug_bounds("cell-7-1").is_none() && cx.debug_bounds("cell-1-3").is_none());
+        assert!(cx.debug_bounds("matrix-to-1").is_some() && cx.debug_bounds("matrix-to-2").is_none());
+        let cell = |cx: &mut VisualTestContext, i, j| read(&view, cx, |m| m.cell(tone, 1, (i, j)));
+        assert_eq!((cell(cx, 2, 0), cell(cx, 0, 1).on), (Cell { on: true, db: -3.0 }, false));
+        let kept = |cx: &mut VisualTestContext| config(&view, cx).inputs[0].grids.len();
+        assert_eq!(kept(cx), 0);
+        click(cx, "cell-1-2");
+        assert!(cell(cx, 0, 1).on && kept(cx) == 1);
+        // as at first again: nothing to keep
+        click(cx, "cell-1-2");
+        assert_eq!(kept(cx), 0);
+        // sideways it gets quieter, which is no click; all the way is off
+        let drag = |cx: &mut VisualTestContext, name: &'static str, x: f32| {
+            cx.run_until_parked();
+            let from = cx.debug_bounds(name).unwrap().center();
+            cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+            cx.simulate_mouse_move(point(from.x + px(x), from.y), MouseButton::Left, Modifiers::none());
+            cx.simulate_mouse_up(point(from.x + px(x), from.y), MouseButton::Left, Modifiers::none());
+            cx.run_until_parked();
+        };
+        assert_eq!(cx.debug_bounds("cell-1-1").unwrap().size.width, px(crate::channels::CELL));
+        drag(cx, "cell-1-1", -10.);
+        let now = cell(cx, 0, 0);
+        assert!(now.on && (-12.0..-6.0).contains(&now.db), "{now:?}");
+        drag(cx, "cell-2-2", -300.);
+        assert!(!cell(cx, 1, 1).on && cell(cx, 0, 0) == now);
+        click(cx, "cell-2-2");
+        assert_eq!(cell(cx, 1, 1), Cell { on: true, db: 0.0 }, "at the level it had");
+        cx.simulate_keystrokes("left left right");
+        assert_eq!(cell(cx, 1, 1).db, -1.0);
+        click(cx, "matrix-reset");
+        assert_eq!((kept(cx), cell(cx, 0, 0).db), (0, 0.0));
+        cx.simulate_keystrokes("escape");
+
+        // a right click opens it for that bus, also where the strip doesn't go, and changes no route
+        cx.run_until_parked();
+        let at = cx.debug_bounds("route-input-0-2").unwrap().center();
+        cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+        cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!((list(cx), config(&view, cx).inputs[0].to.len()), (Some(List::Matrix(tone)), 1));
+        click(cx, "cell-1-2");
+        assert_eq!(config(&view, cx).inputs[0].grids.keys().collect::<Vec<_>>(), ["b"]);
+        click(cx, "matrix-to-1");
+        click(cx, "matrix-close");
+        // one that goes nowhere has nothing to show
+        click(cx, "matrix-bus-2");
+        assert!(cx.debug_bounds("cell-1-1").is_none());
+        cx.simulate_keystrokes("escape");
+        // a grid that no longer fits is as at first
+        click(cx, "menu-input-0");
+        click(cx, "width-2");
+        assert_eq!((config(&view, cx).inputs[0].channels, kept(cx)), (2, 0));
+        cx.simulate_keystrokes("escape");
+        assert!(cx.debug_bounds("channels-bus-0").is_none(), "nothing is known of a device that isn't there");
     }
 
     #[test]

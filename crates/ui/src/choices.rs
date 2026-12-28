@@ -23,6 +23,8 @@ pub enum Act {
 pub enum Row {
     Title(&'static str),
     Line,
+    /// How many channels a strip has
+    Channels(Fader, usize),
     Note(String),
     Problem(String),
     /// An item that can't be chosen now, and why
@@ -194,6 +196,7 @@ pub fn sound(sound: Sound, status: &Status, main: &str) -> Vec<Row> {
 /// What can be done with an input or a bus.
 pub fn strip(layout: &Layout, fader: Fader, label: impl Fn(&SourcePlace) -> String) -> Vec<Row> {
     let mut rows = vec![item("Rename", "", false, Act::Rename)];
+    rows.extend(fader.strip().map(|s| Row::Channels(fader, layout.channels(s))));
     let mut what = "input";
     match fader {
         Fader::Bus(b) => {

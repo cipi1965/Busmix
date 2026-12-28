@@ -5,7 +5,7 @@ use crate::field::Field;
 use crate::look::*;
 use crate::mixer::{Fader, Held, List, Mixer};
 use crate::strips::icon;
-use busmix_io::{Condition, Found, FoundPlugin, Plugin, PluginPlace, Strip};
+use busmix_io::{Condition, Found, FoundPlugin, Plugin, PluginPlace};
 use gpui::{
     AnyElement, AppContext, Bounds, Context, Div, Entity, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent,
     PathBuilder, Role, ScrollStrategy, SharedString, Stateful, UniformListScrollHandle, Window, anchored, canvas,
@@ -72,14 +72,6 @@ fn matching(found: &Found, search: &str) -> Vec<Choice> {
     }
     all.extend(unusable);
     all
-}
-
-fn strip(fader: Fader) -> Option<Strip> {
-    match fader {
-        Fader::Input(i) => Some(Strip::Input(i)),
-        Fader::Bus(b) => Some(Strip::Bus(b)),
-        Fader::Source(_) => None,
-    }
 }
 
 fn count(many: usize) -> String {
@@ -158,7 +150,7 @@ fn names(name: String, below: String, colours: [u32; 2]) -> Div {
 
 impl Mixer {
     fn plugins_of(&self, fader: Fader) -> &[PluginPlace] {
-        strip(fader).map_or(&[], |s| self.layout.plugins(s))
+        fader.strip().map_or(&[], |s| self.layout.plugins(s))
     }
     fn condition(&self, key: u64) -> Condition {
         self.plugins.plugins.get(&key).cloned().unwrap_or_default()
@@ -168,31 +160,29 @@ impl Mixer {
     pub fn plugin_button(&self, fader: Fader, name: &str, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let all = self.plugins_of(fader);
         let wrong = all.iter().any(|p| self.condition(p.key).is_problem());
-        let (back, front) = match () {
+        // they rest on a strip with more channels, and the panel says so
+        let rests = self.is_wide(fader);
+        let colours = match () {
+            _ if rests => (BUTTON, OFF),
             _ if wrong => WARNING,
             _ if all.iter().any(|p| p.on) => LIT,
             _ => (BUTTON, SECONDARY),
         };
         let text = if all.is_empty() { "Plugins".into() } else { count(all.len()) };
-        let label = format!("{name}: {text}{}", if wrong { ", one needs a look" } else { "" });
+        let more = match () {
+            _ if rests => ", only with 2 channels",
+            _ if wrong => ", one needs a look",
+            _ => "",
+        };
+        let label = format!("{name}: {text}{more}");
         let press = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
             this.open_menu(List::Plugins(fader), window, cx)
         };
-        self.pressable(format!("plugins-{}", fader.key()), Role::Button, label, press, cx)
-            .flex_none()
-            .h(px(24.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(4.))
-            .border_1()
-            .border_color(rgb(back))
-            .focus_visible(|s| s.border_color(rgb(TEXT)))
-            .hover(|s| s.opacity(0.85))
-            .bg(rgb(back))
-            .text_color(rgb(front))
-            .text_size(px(11.))
-            .child(text)
+        self.panel_button(format!("plugins-{}", fader.key()), text, label, colours, press, cx)
+    }
+
+    fn is_wide(&self, fader: Fader) -> bool {
+        fader.strip().is_some_and(|s| self.layout.channels(s) > 2)
     }
 
     /// The frame both panels have.
@@ -245,6 +235,17 @@ impl Mixer {
     pub fn plugin_panel(&self, fader: Fader, name: &str, focus: &FocusHandle, cx: &mut Context<Self>) -> AnyElement {
         let all = self.plugins_of(fader);
         let mut content: Vec<AnyElement> = vec![];
+        if self.is_wide(fader) {
+            let rest = match all.len() {
+                0 => String::new(),
+                1 => " Its plugin rests until then.".into(),
+                n => format!(" Its {n} plugins rest until then."),
+            };
+            let text = format!("Plugins work on strips with 2 channels, and this one has more.{rest}");
+            let text = div().px(px(15.)).pb(px(14.)).text_size(px(11.)).line_height(px(13.)).child(text);
+            content.push(text.text_color(rgb(SECONDARY)).into_any_element());
+            return self.plugin_frame(format!("Plugins of {name}"), focus, Self::close_menu, content, cx);
+        }
         if all.is_empty() {
             let after = if matches!(fader, Fader::Input(_)) { "after Gate, EQ and Comp, and " } else { "" };
             let text = format!("No plugins yet. They work on the sound {after}before the fader.");
@@ -267,7 +268,7 @@ impl Mixer {
             .hover(|s| s.bg(rgb(HIGHLIGHT)))
             .focus_visible(|s| s.bg(rgb(HIGHLIGHT)))
             .child("+ Add plugin");
-        let delay = strip(fader).and_then(|s| self.plugins.delays_ms.get(&s));
+        let delay = fader.strip().and_then(|s| self.plugins.delays_ms.get(&s));
         let without = all.iter().any(|p| p.on && self.condition(p.key).is_problem());
         let note = match delay {
             _ if without => format!("{name} plays without {}", if all.len() == 1 { "it" } else { "them" }),
@@ -395,7 +396,7 @@ impl Mixer {
     /// Adds a plugin and goes back to the strip's list.
     pub fn pick(&mut self, plugin: &FoundPlugin, window: &mut Window, cx: &mut Context<Self>) {
         let Some(List::Picker(fader)) = self.menu.as_ref().map(|m| m.list) else { return };
-        let Some(strip) = strip(fader) else { return };
+        let Some(strip) = fader.strip() else { return };
         let added = self.session.add_plugin(strip, &Plugin::new(plugin));
         self.open_menu(List::Plugins(fader), window, cx);
         self.problem = added.err();
@@ -435,7 +436,7 @@ impl Mixer {
     }
 
     pub fn picker_panel(&self, fader: Fader, name: &str, focus: &FocusHandle, cx: &mut Context<Self>) -> AnyElement {
-        debug_assert!(strip(fader).is_some());
+        debug_assert!(fader.strip().is_some());
         let Some(picker) = &self.picker else { return div().into_any_element() };
         let found = self.session.found_plugins();
         let choices = matching(&found, &picker.text);

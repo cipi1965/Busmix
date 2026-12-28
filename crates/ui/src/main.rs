@@ -10,12 +10,15 @@
 //! window, as it does at login.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod channels;
 mod choices;
 mod effects;
 mod field;
 mod look;
 mod menubar;
 mod mixer;
+#[cfg(feature = "pictures")]
+mod pictures;
 mod plugins;
 mod remote;
 mod strips;
@@ -76,6 +79,8 @@ fn open(source: Option<&str>) -> busmix_io::Result<Opened> {
 }
 
 fn main() {
+    #[cfg(feature = "pictures")]
+    let start = || pictures::draw(Path::new(&std::env::args().nth(1).ok_or("which folder?")?));
     if let Err(e) = start() {
         eprintln!("busmix-ui: {e}");
         std::process::exit(1);

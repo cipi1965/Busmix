@@ -163,12 +163,20 @@ impl Mixer {
 
     fn meter_of(&self, fader: Fader) -> impl IntoElement {
         let shown = self.meter(fader);
+        let channels = fader.strip().map_or(2, |s| self.layout.channels(s));
+        // more of them are narrower, and take some of the room beside them
+        let (width, gap, left) = match channels {
+            2 => (5., 2., 0.),
+            4 => (3., 1., -3.),
+            6 => (3., 1., -7.),
+            _ => (2., 1., -8.),
+        };
+        let width = px(width);
         let draw = move |bounds: Bounds<gpui::Pixels>, (), window: &mut Window, _: &mut gpui::App| {
-            let width = (bounds.size.width - px(2.)) / 2.0;
             // on the fader's scale, so that both can be compared
             let y = |db: f32| bounds.size.height * (1.0 - position(db));
-            for (c, db) in shown.into_iter().take(2).enumerate() {
-                let x = bounds.origin.x + (width + px(2.)) * c as f32;
+            for (c, db) in shown.into_iter().take(channels).enumerate() {
+                let x = bounds.origin.x + px(left) + (width + px(gap)) * c as f32;
                 let mut bar = |from: f32, to: f32, colour: u32| {
                     let bar = Bounds::new(point(x, bounds.origin.y + y(to)), size(width, y(from) - y(to)));
                     window.paint_quad(fill(bar, rgb(colour)));
@@ -250,6 +258,10 @@ impl Mixer {
                     this.take_route(from, to, e.position);
                     cx.notify();
                 }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, _: &MouseDownEvent, window, cx| this.open_matrix(from, to, window, cx)),
             )
             .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
                 if !(this.dragged && matches!(e, ClickEvent::Mouse(_))) {
@@ -342,9 +354,17 @@ impl Mixer {
                     .items_center()
                     .gap(px(8.))
                     .child(div().flex_1().min_w_0().truncate().text_color(rgb(colour)).child(name))
+                    .children(self.channel_chip(fader, cx))
                     .children(volume),
             )
             .children(problem.map(|p| div().pb(px(4.)).text_size(px(10.)).text_color(rgb(SECONDARY)).child(p)))
+    }
+
+    /// Whether something is in a strip: itself, or one of its sources.
+    fn has(&self, strip: Fader, what: Fader) -> bool {
+        let source =
+            |i: usize| self.layout.input(i).is_some_and(|i| i.sources.iter().any(|s| what == Fader::Source(s.index)));
+        strip == what || matches!(strip, Fader::Input(i) if source(i))
     }
 
     fn strip(&self, fader: Fader, name: &str, cx: &mut Context<Self>) -> AnyElement {
@@ -420,7 +440,15 @@ impl Mixer {
                     (_, true) => "Microphone in apps".into(),
                     _ => "Only to other buses".into(),
                 };
-                below = below.child(div().h(px(20.)).flex_none().truncate().child(what)).children(
+                let what = div()
+                    .h(px(20.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(div().flex_1().min_w_0().truncate().child(what))
+                    .children(self.channel_chip(fader, cx));
+                below = below.child(what).children(
                     slot.problem
                         .clone()
                         .map(|p| div().pb(px(4.)).text_size(px(10.)).text_color(rgb(SECONDARY)).child(p)),
@@ -434,6 +462,8 @@ impl Mixer {
             Fader::Source(_) => {}
         }
 
+        let channels = fader.strip().map_or(2, |s| self.layout.channels(s));
+        let kind = if channels > 2 { format!("{kind}, {channels} channels") } else { kind.to_owned() };
         let title = match &self.renaming {
             Some((now, field)) if *now == fader => {
                 div().w_full().h(px(18.)).child(div().mx(px(-6.)).mt(px(-5.)).child(field.clone())).into_any_element()
@@ -480,6 +510,12 @@ impl Mixer {
             Some(Menu { list: List::Plugins(f), focus, .. }) if *f == fader => {
                 Some((STRIP_WIDTH + 4., 320., self.plugin_panel(fader, name, focus, cx)))
             }
+            Some(Menu { list: List::Matrix(f), focus, .. }) if *f == fader => {
+                Some((STRIP_WIDTH + 4., 180., self.matrix_panel(fader, name, focus, cx)))
+            }
+            Some(Menu { list: List::Channels(f), focus, .. }) if self.has(fader, *f) => {
+                Some((6., 180., self.channel_panel(*f, focus, cx)))
+            }
             Some(Menu { list: List::Picker(f), focus, .. }) if *f == fader => {
                 Some((STRIP_WIDTH + 4., 100., self.picker_panel(fader, name, focus, cx)))
             }
@@ -521,7 +557,14 @@ impl Mixer {
                     .child(div().flex_none().h(px(14.)).line_height(px(14.)).text_size(px(11.)).child(shown))
                     .child(div().flex().flex_none().gap(px(6.)).child(mute).children(solo))
                     .children(effects)
-                    .child(self.plugin_button(fader, name, cx))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .gap(px(6.))
+                            .child(self.plugin_button(fader, name, cx))
+                            .child(self.matrix_button(fader, name, cx)),
+                    )
                     .child(div().flex_none().h(px(1.)).bg(rgb(LINE)))
                     .child(below),
             )
@@ -586,7 +629,12 @@ impl Mixer {
                 ("Sources", rows, 320.)
             }
             // drawn by their own panels
-            List::Remote | List::Effects(_) | List::Plugins(_) | List::Picker(_) => ("", Some(vec![]), 0.),
+            List::Remote
+            | List::Effects(_)
+            | List::Plugins(_)
+            | List::Picker(_)
+            | List::Matrix(_)
+            | List::Channels(_) => ("", Some(vec![]), 0.),
             List::Outputs(bus) => {
                 let rows = found.map(|(devices, _)| {
                     let name = || bus.map(|b| self.status.buses[b].name.clone()).unwrap_or_default();
@@ -656,6 +704,7 @@ impl Mixer {
                 .child(text)
                 .child(div().text_size(px(11.)).max_w(px(140.)).truncate().child(detail))
                 .into_any_element(),
+            Row::Channels(fader, now) => self.channel_row(fader, now, cx),
             Row::Line => div().flex_none().h(px(1.)).my(px(1.)).bg(rgb(POPUP_BORDER)).into_any_element(),
             Row::Item { text, detail, chosen, act } => {
                 let label = if detail.is_empty() { text.clone() } else { format!("{text}. {detail}") };

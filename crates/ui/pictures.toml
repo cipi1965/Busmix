@@ -1,0 +1,42 @@
+# What the pictures of the window show.
+[[input]]
+id = "i1"
+name = "Microphone"
+to = ["mic", "rec"]
+levels = { rec = -6.0 }
+source = [{ from = { device = "UMC202 HD" }, channels = [1] }]
+gate = { on = true }
+[[input]]
+id = "i2"
+name = "Guitar"
+to = ["speakers"]
+source = [{ from = { device = "UMC202 HD" }, channels = [2] }, { from = { tone = 440.0 } }]
+[[input]]
+id = "i3"
+name = "Film"
+channels = 6
+to = ["speakers", "rec"]
+levels = { rec = -9.0 }
+source = [{ from = { tone = 331.0 } }]
+[[input]]
+id = "i4"
+name = "Session"
+channels = 8
+to = ["speakers", "rec"]
+source = [{ from = { tone = 60.0 } }]
+grids = { rec = [[1, 1, 0.0], [2, 2, 0.0], [3, 3, 0.0], [5, 5, 0.0], [5, 1, -6.0], [6, 2, -6.0], [8, 8, -20.5]] }
+
+[[bus]]
+id = "speakers"
+name = "Speakers"
+device = "DeckLink Duo 2"
+outputs = [3, 4]
+[[bus]]
+id = "rec"
+name = "Recording"
+channels = 8
+microphone = false
+[[bus]]
+id = "mic"
+name = "Call mic"
+channels = 4
