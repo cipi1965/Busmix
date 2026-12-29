@@ -6,7 +6,8 @@ use crate::files::{self, Only};
 use crate::plugins::{Event, Manager, PluginPlace, PluginStatus, Strip};
 use crate::stream::{Activity, InputFn, OutputFn, Shape, Stream};
 use crate::{
-    Cable, Compressor, Detour, Device, Equalizer, Gate, Limiter, Result, Routed, clock, platform, sendspin, volume,
+    Cable, Compressor, Detour, Device, Ducking, Equalizer, Gate, Limiter, NoiseRemoval, Result, Routed, clock,
+    platform, sendspin, volume,
 };
 use busmix_daw_link::{Name, Server};
 use busmix_engine::{
@@ -656,6 +657,14 @@ impl Session {
             session.send(from, bus);
         }
         config.inputs.iter().try_for_each(|i| session.add_input(i).map(drop))?;
+        // now that all they listen to is there
+        let layout = session.layout();
+        for (place, input) in layout.inputs.iter().zip(&config.inputs) {
+            session.listen(Strip::Input(place.index), &input.ducking);
+        }
+        for (place, bus) in layout.buses.iter().zip(&config.buses) {
+            session.listen(Strip::Bus(place.index), &Ducking { acts_on: None, ..bus.ducking.clone() });
+        }
         let volumes = shared.clone();
         let (run, sound) = (shared, config.sound);
         let supervisor = std::thread::Builder::new().name("supervisor".into());
@@ -741,9 +750,12 @@ impl Session {
         strip.level.set_db(input.gain);
         strip.level.mute.store(input.mute, Relaxed);
         strip.solo.store(input.solo, Relaxed);
+        input.noise.apply(&strip.effects.noise);
         input.gate.apply(&strip.effects.gate);
         input.equalizer.apply(&strip.effects.equalizer);
         input.compressor.apply(&strip.effects.compressor);
+        input.ducking.apply(&strip.effects.ducking);
+        self.listen(Strip::Input(index), &input.ducking);
         input.detour.apply(&strip.detour);
         set_routes(&strip.routes, &input.levels, &input.grids, &layout);
         layout.buses.iter().filter(|b| input.to.contains(&b.id)).for_each(|b| strip.route(b.index, true));
@@ -766,7 +778,19 @@ impl Session {
     pub fn remove_input(&self, index: usize) {
         self.edit(|l| l.inputs.retain(|i| i.index != index));
         // unused, it must not keep others silent
-        self.controls().inputs[index].reset();
+        self.controls().close_input(index);
+    }
+    /// What a strip's ducking listens to and acts on. Inputs and buses that aren't there are left out.
+    fn listen(&self, strip: Strip, ducking: &Ducking) {
+        let layout = self.layout();
+        let set = |indices: &mut dyn Iterator<Item = usize>| indices.fold(0u64, |all, i| all | 1 << i);
+        let inputs =
+            layout.inputs.iter().filter(|i| ducking.listens_to.contains(&i.id) && strip != Strip::Input(i.index));
+        let to = &strip.effects(self.controls()).ducking;
+        to.listens.store(set(&mut inputs.map(|i| i.index)), Relaxed);
+        let buses = layout.buses.iter().filter(|b| ducking.acts_on.as_ref().is_some_and(|a| a.contains(&b.id)));
+        to.only.store(set(&mut buses.map(|b| b.index)), Relaxed);
+        to.everywhere.store(ducking.acts_on.is_none(), Relaxed);
     }
 
     pub fn add_source(&self, input: usize, source: &Source) -> Result<usize> {
@@ -881,6 +905,8 @@ impl Session {
         effects.reset();
         bus.equalizer.apply(&effects.equalizer);
         bus.compressor.apply(&effects.compressor);
+        bus.ducking.apply(&effects.ducking);
+        self.listen(Strip::Bus(index), &Ducking { acts_on: None, ..bus.ducking.clone() });
         bus.limiter.apply(&effects.limiter);
         bus.detour.apply(&self.controls().buses[index].detour);
         let level = &self.controls().buses[index].level;
@@ -1115,6 +1141,11 @@ impl Session {
         layout.inputs.iter().filter(|i| controls.inputs[i.index].routed(index)).for_each(|i| {
             controls.inputs[i.index].route(copy, true);
         });
+        layout.inputs.iter().map(|i| &controls.inputs[i.index].effects.ducking.only).for_each(|only| {
+            if only.load(Relaxed) & 1 << index != 0 {
+                only.fetch_or(1 << copy, Relaxed);
+            }
+        });
         layout.buses.iter().filter(|b| controls.buses[b.index].routed(index)).for_each(|b| {
             controls.send_bus(b.index, copy, true);
         });
@@ -1149,6 +1180,16 @@ impl Session {
                 layout.buses.iter().filter_map(|b| Some((b.id.clone(), config::crossings(&routes.grid(b.index)?))));
             grids.collect()
         };
+        let ducking = |ducking: &busmix_engine::Ducking| {
+            let (listens, only) = (ducking.listens.load(Relaxed), ducking.only.load(Relaxed));
+            let inputs = layout.inputs.iter().filter(|i| listens & 1 << i.index != 0);
+            let everywhere = ducking.everywhere.load(Relaxed);
+            Ducking {
+                listens_to: inputs.map(|i| i.id.clone()).collect(),
+                acts_on: (!everywhere).then(|| to(&|b| only & 1 << b != 0)),
+                ..Ducking::of(ducking)
+            }
+        };
         let states = lock(&self.shared.plugin_states);
         let plugin = |p: &PluginPlace| config::Plugin {
             kind: p.kind,
@@ -1182,9 +1223,11 @@ impl Session {
                 to: to(&|b| strip.routed(b)),
                 levels: levels(&strip.routes),
                 grids: grids(&strip.routes),
+                noise: NoiseRemoval::of(&strip.effects.noise),
                 gate: Gate::of(&strip.effects.gate),
                 equalizer: Equalizer::of(&strip.effects.equalizer),
                 compressor: Compressor::of(&strip.effects.compressor),
+                ducking: ducking(&strip.effects.ducking),
                 detour: detour(&strip.detour, &i.detour),
                 plugins: i.plugins.iter().map(plugin).collect(),
                 sources: i.sources.iter().map(source).collect(),
@@ -1216,6 +1259,7 @@ impl Session {
                 grids: grids(&bus.routes),
                 equalizer: Equalizer::of(&bus.effects.equalizer),
                 compressor: Compressor::of(&bus.effects.compressor),
+                ducking: ducking(&bus.effects.ducking),
                 limiter: Limiter::of(&bus.effects.limiter),
                 detour: detour(&bus.detour, &b.detour),
                 plugins: b.plugins.iter().map(plugin).collect(),

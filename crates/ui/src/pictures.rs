@@ -1,5 +1,6 @@
 //! Draws the window into pictures, without showing it: `cargo run --features pictures -- <folder>`.
 
+use crate::effects::Reach;
 use crate::login;
 use crate::mixer::{End, Fader, List, Mixer};
 use busmix_io::engine::Cell;
@@ -37,6 +38,8 @@ pub fn draw(folder: &Path) -> busmix_io::Result<()> {
         ("device-volume", Some(List::Strip(Fader::Bus(0)))),
         ("buffer", Some(List::Sound)),
         ("effects", Some(List::Effects(Strip::Input(1)))),
+        ("ducking-listens", Some(List::Effects(Strip::Input(1)))),
+        ("ducking-acts", Some(List::Effects(Strip::Input(1)))),
         ("bus-effects", Some(List::Effects(Strip::Bus(0)))),
         ("plugins", Some(List::Plugins(Fader::Input(2)))),
         ("insert-missing", Some(List::Insert(Strip::Input(1)))),
@@ -77,6 +80,11 @@ pub fn draw(folder: &Path) -> busmix_io::Result<()> {
                     login::toggle();
                     mixer.login.found(login::state());
                 }
+                mixer.reach = match name {
+                    "ducking-listens" => Some(Reach::Listens),
+                    "ducking-acts" => Some(Reach::Acts),
+                    _ => None,
+                };
                 mixer.update();
                 mixer.ends = [-14.0, -20.0];
                 if let Some(source) = mixer.sendspin_source(4) {

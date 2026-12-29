@@ -41,6 +41,17 @@ impl Controls {
             r.set_db(bus, 0.0);
             r.set_grid(bus, None);
         });
+        self.inputs.iter().for_each(|i| {
+            i.effects.ducking.only.fetch_and(!(1 << bus), Relaxed);
+        });
+    }
+    /// Stops an input, and what listens to it.
+    pub fn close_input(&self, input: usize) {
+        self.inputs[input].reset();
+        let all = self.inputs.iter().map(|i| &i.effects).chain(self.buses.iter().map(|b| &b.effects));
+        all.for_each(|e| {
+            e.ducking.listens.fetch_and(!(1 << input), Relaxed);
+        });
     }
     pub fn is_open(&self, bus: usize) -> bool {
         self.open_buses() & 1 << bus != 0
@@ -167,7 +178,7 @@ pub struct Strip {
     pub width: Width,
     pub level: Level,
     pub solo: AtomicBool,
-    /// Before the fader
+    /// Before the fader, but for ducking, which comes with it
     pub effects: Effects,
     /// After the effects
     pub detour: Detour,

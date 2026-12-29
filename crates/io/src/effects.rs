@@ -5,13 +5,14 @@ use serde::{Deserialize, Serialize};
 use std::sync::atomic::Ordering::Relaxed;
 
 macro_rules! settings {
-    ($(#[$doc:meta])* $name:ident { $($switch:ident)* ; $($param:ident)* }) => {
+    ($(#[$doc:meta])* $name:ident { $($switch:ident)* ; $($param:ident)* $(; $($(#[$about:meta])* $more:ident: $type:ty)*)? }) => {
         $(#[$doc])*
         #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
         #[serde(default, deny_unknown_fields)]
         pub struct $name {
             $(pub $switch: bool,)*
             $(pub $param: f32,)*
+            $($($(#[$about])* pub $more: $type,)*)?
         }
         impl Default for $name {
             fn default() -> Self {
@@ -22,7 +23,7 @@ macro_rules! settings {
             pub fn of(effect: &engine::$name) -> Self {
                 // as shown; exact values would never look tidy
                 let round = |value: f32| (value * 10.0).round() / 10.0;
-                Self { $($switch: effect.$switch.load(Relaxed),)* $($param: round(effect.$param.get()),)* }
+                Self { $($switch: effect.$switch.load(Relaxed),)* $($param: round(effect.$param.get()),)* $($($more: Default::default(),)*)? }
             }
             pub fn apply(&self, effect: &engine::$name) {
                 let normal = Self::default();
@@ -34,6 +35,22 @@ macro_rules! settings {
     };
 }
 
+settings! {
+    /// See [`engine::NoiseRemoval`].
+    NoiseRemoval { on; amount }
+}
+settings! {
+    /// See [`engine::Ducking`].
+    Ducking {
+        on; threshold range attack hold release;
+        /// The IDs of the inputs that turn it down
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        listens_to: Vec<String>
+        /// Of an input: the IDs of the buses it goes down in, if that's not all of them
+        #[serde(skip_serializing_if = "Option::is_none")]
+        acts_on: Option<Vec<String>>
+    }
+}
 settings! {
     /// See [`engine::Gate`].
     Gate { on; threshold range hold release }

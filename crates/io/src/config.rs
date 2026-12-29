@@ -1,4 +1,4 @@
-use crate::{Compressor, Equalizer, Gate, Limiter, Result, Shape, old};
+use crate::{Compressor, Ducking, Equalizer, Gate, Limiter, NoiseRemoval, Result, Shape, old};
 use busmix_engine::{BUSES, CHANNELS, Cell, Grid, INPUTS, Level, Matrix, SOURCES};
 use busmix_plugin_link::Kind;
 use serde::{Deserialize, Serialize};
@@ -248,11 +248,15 @@ pub struct Input {
     pub grids: BTreeMap<String, Vec<Crossing>>,
     /// Its effects, in the order the sound goes through them
     #[serde(default, skip_serializing_if = "is_default")]
+    pub noise: NoiseRemoval,
+    #[serde(default, skip_serializing_if = "is_default")]
     pub gate: Gate,
     #[serde(default, skip_serializing_if = "is_default")]
     pub equalizer: Equalizer,
     #[serde(default, skip_serializing_if = "is_default")]
     pub compressor: Compressor,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub ducking: Ducking,
     #[serde(default, rename = "insert", skip_serializing_if = "is_default")]
     pub detour: Detour,
     #[serde(default, rename = "plugin", skip_serializing_if = "Vec::is_empty")]
@@ -276,9 +280,11 @@ impl Input {
             to: vec![],
             levels: BTreeMap::new(),
             grids: BTreeMap::new(),
+            noise: NoiseRemoval::default(),
             gate: Gate::default(),
             equalizer: Equalizer::default(),
             compressor: Compressor::default(),
+            ducking: Ducking::default(),
             detour: Detour::default(),
             plugins: vec![],
             sources: vec![],
@@ -339,6 +345,8 @@ pub struct Bus {
     #[serde(default, skip_serializing_if = "is_default")]
     pub compressor: Compressor,
     #[serde(default, skip_serializing_if = "is_default")]
+    pub ducking: Ducking,
+    #[serde(default, skip_serializing_if = "is_default")]
     pub limiter: Limiter,
     #[serde(default, rename = "insert", skip_serializing_if = "is_default")]
     pub detour: Detour,
@@ -369,6 +377,7 @@ impl Bus {
             grids: BTreeMap::new(),
             equalizer: Equalizer::default(),
             compressor: Compressor::default(),
+            ducking: Ducking::default(),
             limiter: Limiter::default(),
             detour: Detour::default(),
             plugins: vec![],

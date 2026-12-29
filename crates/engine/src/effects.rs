@@ -1,11 +1,13 @@
-//! What each input goes through before its fader: a gate, an equalizer and a compressor. A bus has the last two, and a
-//! limiter after its fader. They add no delay.
+//! What each input goes through before its fader: noise removal, a gate, an equalizer and a compressor. A bus has the last
+//! two, and a limiter after its fader. Only noise removal adds a delay. Both can go down while others are heard, too.
 //!
 //! Switching one on or off and changing its settings never clicks: everything glides to its new value.
 
+use crate::denoise::{self, Denoising};
+use crate::engine::peaks;
 use crate::{Frame, PAIRS};
 use std::ops::RangeInclusive;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 /// A number that a user interface sets, kept within its range.
 pub struct Param {
@@ -61,7 +63,7 @@ macro_rules! effect {
             pub fn take_reduction(&self) -> f32 {
                 f32::from_bits(self.reduction.swap(0, Relaxed))
             }
-            fn add_reduction(&self, db: f32) {
+            pub(crate) fn add_reduction(&self, db: f32) {
                 // the bits of non-negative floats sort like the floats
                 self.reduction.fetch_max(db.max(0.0).to_bits(), Relaxed);
             }
@@ -106,6 +108,100 @@ effect! {
         ceiling: -1.0, -24.0..=0.0;
         /// In ms
         release: 100.0, 5.0..=2000.0;
+    }
+}
+
+/// Takes the noise away from a voice, which makes it late: see [`NoiseRemoval::delay`].
+pub struct NoiseRemoval {
+    pub on: AtomicBool,
+    /// How far down it turns the noise, in dB. It may not find all of it.
+    pub amount: Param,
+}
+
+impl Default for NoiseRemoval {
+    fn default() -> Self {
+        Self { on: AtomicBool::new(false), amount: Param::new(40.0, 0.0..=60.0) }
+    }
+}
+
+impl NoiseRemoval {
+    pub fn reset(&self) {
+        self.on.store(false, Relaxed);
+        self.amount.reset();
+    }
+    /// How much later the sound is with it, in ms
+    pub fn delay(rate: u32) -> f32 {
+        denoise::delay(rate) as f32 / rate as f32 * 1000.0
+    }
+}
+
+/// Turns the strip down while one of the inputs it listens to is louder than the threshold.
+pub struct Ducking {
+    pub on: AtomicBool,
+    /// The inputs, a bit each. It hears them before their faders, but not if they're silent there.
+    pub listens: AtomicU64,
+    /// Whether an input goes down in all buses. A bus always goes down as a whole.
+    pub everywhere: AtomicBool,
+    /// If not, the buses it goes down in, a bit each
+    pub only: AtomicU64,
+    /// In dB
+    pub threshold: Param,
+    /// How far down it turns the strip, in dB
+    pub range: Param,
+    /// How long that takes, in ms
+    pub attack: Param,
+    /// How long it stays down after the others got quiet, in ms
+    pub hold: Param,
+    /// How long coming back takes, in ms
+    pub release: Param,
+    reduction: AtomicU32,
+    /// The highest peak of the others since the last look
+    level: AtomicU32,
+}
+
+impl Default for Ducking {
+    fn default() -> Self {
+        Self {
+            on: AtomicBool::new(false),
+            listens: AtomicU64::new(0),
+            everywhere: AtomicBool::new(true),
+            only: AtomicU64::new(0),
+            threshold: Param::new(-40.0, -80.0..=0.0),
+            range: Param::new(12.0, 0.0..=40.0),
+            attack: Param::new(50.0, 5.0..=2000.0),
+            hold: Param::new(500.0, 0.0..=5000.0),
+            release: Param::new(800.0, 5.0..=5000.0),
+            reduction: AtomicU32::new(0),
+            level: AtomicU32::new(0),
+        }
+    }
+}
+
+impl Ducking {
+    pub fn reset(&self) {
+        self.on.store(false, Relaxed);
+        self.everywhere.store(true, Relaxed);
+        [&self.listens, &self.only].iter().for_each(|set| set.store(0, Relaxed));
+        [&self.threshold, &self.range, &self.attack, &self.hold, &self.release].iter().for_each(|p| p.reset());
+        [&self.reduction, &self.level].iter().for_each(|most| most.store(0, Relaxed));
+    }
+    /// How much it turned the strip down at most since the last call, in dB
+    pub fn take_reduction(&self) -> f32 {
+        f32::from_bits(self.reduction.swap(0, Relaxed))
+    }
+    /// The highest peak of the inputs it listens to since the last call (1.0 is full scale), to set the threshold by
+    pub fn take_level(&self) -> f32 {
+        f32::from_bits(self.level.swap(0, Relaxed))
+    }
+    /// Whether an input goes down in a bus
+    pub fn acts_on(&self, bus: usize) -> bool {
+        self.everywhere.load(Relaxed) || self.only.load(Relaxed) & 1 << bus != 0
+    }
+    pub(crate) fn add_reduction(&self, db: f32) {
+        self.reduction.fetch_max(db.max(0.0).to_bits(), Relaxed);
+    }
+    pub(crate) fn add_level(&self, peak: f32) {
+        self.level.fetch_max(peak.to_bits(), Relaxed);
     }
 }
 
@@ -278,27 +374,32 @@ impl Equalizer {
 #[derive(Default)]
 pub struct Effects {
     /// Only inputs use it
+    pub noise: NoiseRemoval,
+    /// Only inputs use it
     pub gate: Gate,
     pub equalizer: Equalizer,
     pub compressor: Compressor,
+    pub ducking: Ducking,
     /// Only buses use it
     pub limiter: Limiter,
-    /// The highest peak that came in
+    /// The highest peak that came to the gate
     peak: AtomicU32,
 }
 
 impl Effects {
-    /// The highest peak that came in since the last call (1.0 is full scale), to set the gate by
+    /// The highest peak that came to the gate since the last call (1.0 is full scale), to set it by
     pub fn take_peak(&self) -> f32 {
         f32::from_bits(self.peak.swap(0, Relaxed))
     }
-    pub(crate) fn add_peak(&self, peaks: Frame) {
+    fn add_peak(&self, peaks: Frame) {
         self.peak.fetch_max(peaks[0].max(peaks[1]).to_bits(), Relaxed);
     }
     pub fn reset(&self) {
+        self.noise.reset();
         self.gate.reset();
         self.equalizer.reset();
         self.compressor.reset();
+        self.ducking.reset();
         self.limiter.reset();
         self.take_peak();
     }
@@ -313,15 +414,15 @@ const STEEP: [f32; 2] = [0.541_196_1, 1.306_563];
 /// Settings move in steps this long.
 const STEP: usize = 32;
 /// How fast settings glide, and effects go when they're switched off
-const GLIDE: f32 = 0.02;
+pub(crate) const GLIDE: f32 = 0.02;
 /// Between opening and closing the gate, so that it doesn't flutter
 const HYSTERESIS: f32 = 6.0;
 const KNEE: f32 = 6.0;
 
-fn gain(db: f32) -> f32 {
+pub(crate) fn gain(db: f32) -> f32 {
     10f32.powf(db / 20.0)
 }
-fn decibels(gain: f32) -> f32 {
+pub(crate) fn decibels(gain: f32) -> f32 {
     20.0 * gain.max(1e-6).log10()
 }
 /// The highest of all channels
@@ -332,12 +433,14 @@ fn turn(audio: &mut [Box<[Frame]>], i: usize, gain: f32) {
     audio.iter_mut().for_each(|pair| pair[i] = pair[i].map(|s| s * gain));
 }
 /// What a one-pole filter keeps with each step, for a time constant in seconds.
-fn keep(seconds: f32, rate: f32) -> f32 {
+pub(crate) fn keep(seconds: f32, rate: f32) -> f32 {
     (-1.0 / (seconds * rate)).exp()
 }
 
 /// The state of the effects before a fader, on the audio thread.
 pub(crate) struct Chain {
+    /// Only of inputs
+    noise: Option<Denoising>,
     gate: Gating,
     bands: [Band; STAGES],
     compressor: Compressing,
@@ -348,9 +451,11 @@ pub(crate) struct Chain {
 }
 
 impl Chain {
+    /// Of a bus
     pub fn new(rate: u32) -> Self {
         let rate = rate as f32;
         Self {
+            noise: None,
             gate: Gating { rate, gain: 1.0, envelope: 0.0, held: 0.0, open: true },
             bands: std::array::from_fn(|_| Band::new(rate)),
             compressor: Compressing { rate, held: 0.0, reduction: 0.0, makeup: 0.0 },
@@ -359,10 +464,21 @@ impl Chain {
         }
     }
 
+    pub fn of_input(rate: u32, index: usize) -> Self {
+        Self { noise: Some(Denoising::new(rate, index)), ..Self::new(rate) }
+    }
+
+    /// Makes this thread ready for noise removal.
+    pub fn prepare(&mut self) {
+        self.noise.iter_mut().for_each(Denoising::prepare);
+    }
+
     /// Forgets what was heard.
     pub fn reset(&mut self) {
         if !self.fresh {
-            *self = Self::new(self.gate.rate as u32);
+            let mut noise = self.noise.take();
+            noise.iter_mut().for_each(Denoising::reset);
+            *self = Self { noise, ..Self::new(self.gate.rate as u32) };
         }
     }
 
@@ -370,6 +486,10 @@ impl Chain {
     pub fn run(&mut self, effects: &Effects, audio: &mut [Box<[Frame]>], frames: usize) {
         let Effects { gate, equalizer: eq, compressor, .. } = effects;
         let fresh = std::mem::take(&mut self.fresh);
+        if let Some(noise) = &mut self.noise {
+            noise.run(&effects.noise, effects.noise.on.load(Relaxed), fresh, audio, frames);
+            audio.iter().for_each(|pair| effects.add_peak(peaks(&pair[..frames])));
+        }
         let on = [&gate.on, &eq.on, &compressor.on].map(|on| on.load(Relaxed));
         if self.resting && on == [false; 3] {
             return;

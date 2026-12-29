@@ -1,11 +1,11 @@
 //! The panel with the effects of an input or a bus, from the design (FigCraft, "Effects", "Effects of
-//! buses" and "Equalizer with six bands").
+//! buses", "Equalizer with six bands" and "Ducking and noise removal").
 
 use crate::look::*;
 use crate::mixer::{Held, List, Mixer};
-use crate::strips::icon;
+use crate::strips::{DOWN, TICK, icon};
 use busmix_io::Strip;
-use busmix_io::engine::{Effects, Equalizer, Param};
+use busmix_io::engine::{Ducking, Effects, Equalizer, NoiseRemoval, Param};
 use gpui::{
     AccessibleAction, AnyElement, Bounds, Context, Div, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent,
     PathBuilder, Role, ScrollEvent, SharedString, Stateful, Toggled, Window, anchored, canvas, deferred, div, point,
@@ -22,6 +22,7 @@ const MOST: f32 = 24.0;
 /// A setting with a slider.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Dial {
+    Noise,
     GateThreshold,
     GateRange,
     GateHold,
@@ -31,6 +32,11 @@ pub enum Dial {
     Attack,
     Release,
     Makeup,
+    DuckThreshold,
+    DuckRange,
+    DuckAttack,
+    DuckHold,
+    DuckRelease,
     Ceiling,
     LimiterRelease,
     /// Of a band of the equalizer
@@ -85,6 +91,7 @@ fn hertz(value: f32) -> String {
 impl Dial {
     fn param(self, e: &Effects) -> &Param {
         match self {
+            Dial::Noise => &e.noise.amount,
             Dial::GateThreshold => &e.gate.threshold,
             Dial::GateRange => &e.gate.range,
             Dial::GateHold => &e.gate.hold,
@@ -94,6 +101,11 @@ impl Dial {
             Dial::Attack => &e.compressor.attack,
             Dial::Release => &e.compressor.release,
             Dial::Makeup => &e.compressor.makeup,
+            Dial::DuckThreshold => &e.ducking.threshold,
+            Dial::DuckRange => &e.ducking.range,
+            Dial::DuckAttack => &e.ducking.attack,
+            Dial::DuckHold => &e.ducking.hold,
+            Dial::DuckRelease => &e.ducking.release,
             Dial::Ceiling => &e.limiter.ceiling,
             Dial::LimiterRelease => &e.limiter.release,
             Dial::Frequency(band) => band.params(&e.equalizer).hz,
@@ -107,10 +119,12 @@ impl Dial {
             | Dial::Ratio
             | Dial::Attack
             | Dial::Release
+            | Dial::DuckAttack
+            | Dial::DuckRelease
             | Dial::LimiterRelease
             | Dial::Frequency(_)
             | Dial::Width(_) => Scale::Ratios,
-            Dial::GateHold => Scale::Squares,
+            Dial::GateHold | Dial::DuckHold => Scale::Squares,
             _ => Scale::Even,
         }
     }
@@ -120,14 +134,18 @@ impl Dial {
     }
     fn name(self) -> &'static str {
         match self {
-            Dial::GateThreshold | Dial::Threshold => "Threshold",
-            Dial::GateRange => "Turns down by",
+            Dial::Noise => "Turns noise down by",
+            Dial::GateThreshold | Dial::Threshold | Dial::DuckThreshold => "Threshold",
+            Dial::GateRange | Dial::DuckRange => "Turns down by",
             Dial::GateHold => "Stays open",
             Dial::GateRelease => "Closes in",
             Dial::Ratio => "Ratio",
             Dial::Attack => "Reacts in",
             Dial::Release | Dial::LimiterRelease => "Lets go in",
             Dial::Makeup => "Louder by",
+            Dial::DuckAttack => "Goes down in",
+            Dial::DuckHold => "Stays down",
+            Dial::DuckRelease => "Comes back in",
             Dial::Ceiling => "Never above",
             Dial::Frequency(_) => "Frequency",
             Dial::Gain(_) => "Gain",
@@ -137,9 +155,18 @@ impl Dial {
     fn text(self, e: &Effects) -> String {
         let value = self.param(e).get();
         match self {
-            Dial::GateHold | Dial::GateRelease | Dial::Attack | Dial::Release | Dial::LimiterRelease => {
+            Dial::GateHold
+            | Dial::GateRelease
+            | Dial::Attack
+            | Dial::Release
+            | Dial::DuckAttack
+            | Dial::DuckHold
+            | Dial::DuckRelease
+            | Dial::LimiterRelease => {
                 format!("{} ms", tidy(value))
             }
+            // it may not find all of it
+            Dial::Noise => format!("up to {value:.0} dB"),
             Dial::Ratio => format!("{} : 1", tidy(value)),
             Dial::Frequency(_) => hertz(value),
             Dial::Gain(_) => format!("{value:+.1} dB"),
@@ -281,15 +308,19 @@ pub struct Shown {
     reduction: f32,
     /// By the limiter
     limited: f32,
+    /// Of the inputs that ducking listens to
+    heard: f32,
 }
 impl Default for Shown {
     fn default() -> Self {
-        Self { level: -80.0, reduction: 0.0, limited: 0.0 }
+        Self { level: -80.0, reduction: 0.0, limited: 0.0, heard: -80.0 }
     }
 }
 impl Shown {
     pub fn update(&mut self, e: &Effects, fall: f32) {
-        self.level = (20.0 * e.take_peak().log10()).max(self.level - fall).clamp(-80.0, 0.0);
+        let level = |peak: f32, before: f32| (20.0 * peak.log10()).max(before - fall).clamp(-80.0, 0.0);
+        self.level = level(e.take_peak(), self.level);
+        self.heard = level(e.ducking.take_level(), self.heard);
         self.reduction = e.compressor.take_reduction().max(self.reduction - fall).clamp(0.0, MOST);
         self.limited = e.limiter.take_reduction().max(self.limited - fall).clamp(0.0, MOST);
     }
@@ -297,34 +328,78 @@ impl Shown {
 
 #[derive(Clone, Copy)]
 enum Effect {
+    Noise,
     Gate,
     Equalizer,
     Compressor,
+    Ducking,
     Limiter,
 }
 impl Effect {
-    /// Those of a strip, in the order the sound goes through them
-    fn all(strip: Strip) -> [Effect; 3] {
+    /// The rows of buttons on a strip, in the order the sound goes through them
+    fn rows(strip: Strip) -> [&'static [Effect]; 2] {
         match strip {
-            Strip::Input(_) => [Effect::Gate, Effect::Equalizer, Effect::Compressor],
-            Strip::Bus(_) => [Effect::Equalizer, Effect::Compressor, Effect::Limiter],
+            Strip::Input(_) => {
+                [&[Effect::Noise, Effect::Gate, Effect::Equalizer], &[Effect::Compressor, Effect::Ducking]]
+            }
+            Strip::Bus(_) => [&[Effect::Equalizer, Effect::Compressor], &[Effect::Ducking, Effect::Limiter]],
         }
     }
     /// For element IDs, on a button, and in full
     fn names(self) -> (&'static str, &'static str, &'static str) {
         match self {
+            Effect::Noise => ("noise", "Noise", "Noise removal"),
             Effect::Gate => ("gate", "Gate", "Gate"),
             Effect::Equalizer => ("equalizer", "EQ", "Equalizer"),
             Effect::Compressor => ("compressor", "Comp", "Compressor"),
+            Effect::Ducking => ("ducking", "Duck", "Ducking"),
             Effect::Limiter => ("limiter", "Limit", "Limiter"),
         }
     }
     fn on(self, e: &Effects) -> &AtomicBool {
         match self {
+            Effect::Noise => &e.noise.on,
             Effect::Gate => &e.gate.on,
             Effect::Equalizer => &e.equalizer.on,
             Effect::Compressor => &e.compressor.on,
+            Effect::Ducking => &e.ducking.on,
             Effect::Limiter => &e.limiter.on,
+        }
+    }
+}
+
+/// A list in the panel, of what ducking goes by
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Reach {
+    /// The inputs it listens to
+    Listens,
+    /// The buses an input goes down in
+    Acts,
+}
+
+impl Reach {
+    /// Whether everything is chosen, and what is, a bit each
+    fn chosen(self, ducking: &Ducking) -> (bool, u64) {
+        match self {
+            Reach::Listens => (false, ducking.listens.load(Relaxed)),
+            Reach::Acts => (ducking.everywhere.load(Relaxed), ducking.only.load(Relaxed)),
+        }
+    }
+    /// Chooses one, or not any more. None is all of them.
+    fn choose(self, ducking: &Ducking, which: Option<usize>) {
+        match (self, which) {
+            (Reach::Listens, Some(input)) => {
+                ducking.listens.fetch_xor(1 << input, Relaxed);
+            }
+            (Reach::Listens, None) => {}
+            // the first one that's chosen instead of all is the only one
+            (Reach::Acts, Some(bus)) if ducking.everywhere.swap(false, Relaxed) => {
+                ducking.only.store(1 << bus, Relaxed);
+            }
+            (Reach::Acts, Some(bus)) => {
+                ducking.only.fetch_xor(1 << bus, Relaxed);
+            }
+            (Reach::Acts, None) => ducking.everywhere.store(true, Relaxed),
         }
     }
 }
@@ -360,7 +435,7 @@ impl Mixer {
             Strip::Input(i) => i.to_string(),
             Strip::Bus(b) => format!("bus-{b}"),
         };
-        let buttons = Effect::all(strip).map(|effect| {
+        let mut button = |effect: Effect| {
             let (id, short, long) = effect.names();
             let on = effect.on(self.effects(strip)).load(Relaxed);
             let (back, front) = if on { LIT } else { (BUTTON, SECONDARY) };
@@ -383,8 +458,9 @@ impl Mixer {
                 .text_color(rgb(front))
                 .text_size(px(11.))
                 .child(short)
-        });
-        div().flex().flex_none().gap(px(5.)).children(buttons)
+        };
+        let rows = Effect::rows(strip).map(|row| div().flex().gap(px(5.)).children(row.iter().map(|e| button(*e))));
+        div().flex().flex_col().flex_none().gap(px(5.)).children(rows)
     }
 
     fn change(&mut self, strip: Strip, cx: &mut Context<Self>, change: impl FnOnce(&Effects)) {
@@ -485,7 +561,130 @@ impl Mixer {
             .font_weight(gpui::FontWeight::SEMIBOLD)
             .text_color(rgb(if on { TEXT } else { SECONDARY }))
             .child(name)
+            .children(matches!(effect, Effect::Noise).then(|| {
+                let late = format!("+{:.0} ms", NoiseRemoval::delay(self.layout.sound.rate));
+                let late = div().flex_1().pr(px(8.)).flex().justify_end().child(late);
+                late.text_size(px(11.)).font_weight(gpui::FontWeight::NORMAL).text_color(rgb(SECONDARY))
+            }))
             .child(switch)
+    }
+
+    /// What ducking goes by, and what's chosen of it. Opens the list.
+    fn reach(&self, strip: Strip, reach: Reach, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let layout = &self.layout;
+        let (id, what, title, all, none, many) = match reach {
+            Reach::Listens => ("listens", "Listens to", "Goes down while it hears", None, "No input", "inputs"),
+            Reach::Acts => ("acts", "Acts on", "Goes down in", Some("All buses"), "No bus", "buses"),
+        };
+        let choices: Vec<(usize, String)> = match reach {
+            Reach::Listens => {
+                let others = layout.inputs.iter().filter(|i| Strip::Input(i.index) != strip);
+                others.map(|i| (i.index, i.name.clone())).collect()
+            }
+            Reach::Acts => layout.buses.iter().map(|b| (b.index, b.name.clone())).collect(),
+        };
+        let (every, some) = reach.chosen(&self.effects(strip).ducking);
+        let chosen: Vec<_> = choices.iter().filter(|(i, _)| some & 1 << i != 0).collect();
+        let shown = match (all, &chosen[..]) {
+            (Some(all), _) if every => all.to_owned(),
+            (_, []) => none.to_owned(),
+            (_, [(_, name)]) => name.clone(),
+            (_, several) => format!("{} {many}", several.len()),
+        };
+        let open = move |this: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
+            this.reach = if this.reach == Some(reach) { None } else { Some(reach) };
+            cx.notify();
+        };
+        let button = self
+            .pressable(format!("ducking-{id}"), Role::Button, format!("{what} {shown}"), open, cx)
+            .w(px(110.))
+            .h(px(24.))
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .rounded(px(4.))
+            .border_1()
+            .border_color(rgb(HIGHLIGHT))
+            .focus_visible(|s| s.border_color(rgb(TEXT)))
+            .bg(rgb(HIGHLIGHT))
+            .hover(|s| s.bg(rgb(POPUP_BORDER)))
+            .text_color(rgb(TEXT))
+            .child(div().flex_1().min_w_0().truncate().child(shown))
+            .child(icon(9., SECONDARY, DOWN));
+        let list = (self.reach == Some(reach)).then(|| {
+            let all = all.map(|all| (None, all.to_owned(), every));
+            let ones = choices.iter().map(|(i, name)| (Some(*i), name.clone(), !every && some & 1 << i != 0));
+            let mut rows: Vec<_> = all
+                .into_iter()
+                .chain(ones)
+                .map(|(which, name, chosen)| {
+                    let press = move |this: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
+                        this.change(strip, cx, |e| reach.choose(&e.ducking, which));
+                    };
+                    let id = which.map_or("all".to_owned(), |i| i.to_string());
+                    self.pressable(format!("reach-{id}"), Role::MenuItemCheckBox, name.clone(), press, cx)
+                        .aria_toggled(if chosen { Toggled::True } else { Toggled::False })
+                        .flex_none()
+                        .h(px(28.))
+                        .px(px(8.))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .rounded(px(5.))
+                        .hover(|s| s.bg(rgb(HIGHLIGHT)))
+                        .focus_visible(|s| s.bg(rgb(HIGHLIGHT)))
+                        .child(div().flex_1().min_w_0().truncate().child(name))
+                        .children(chosen.then(|| icon(10., TEXT, TICK)))
+                        .into_any_element()
+                })
+                .collect();
+            if rows.is_empty() {
+                rows.push(div().px(px(8.)).py(px(6.)).child("There are no other inputs").into_any_element());
+            }
+            let close = cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                this.reach = None;
+                cx.stop_propagation();
+                cx.notify();
+            });
+            // a click anywhere else closes only this list
+            let cover = div().id("reach-cover").w(px(10_000.)).h(px(10_000.)).occlude();
+            let cover = anchored().position(point(px(0.), px(0.))).child(cover.on_mouse_down(MouseButton::Left, close));
+            let list = div()
+                .id("reach")
+                .role(Role::Menu)
+                .aria_label(title)
+                .occlude()
+                .w(px(200.))
+                .p(px(5.))
+                .rounded(px(10.))
+                .border_1()
+                .border_color(rgb(POPUP_BORDER))
+                .shadow_lg()
+                .bg(rgb(POPUP))
+                .text_size(px(12.))
+                .text_color(rgb(TEXT))
+                .child(div().px(px(7.)).pb(px(4.)).text_size(px(11.)).text_color(rgb(SECONDARY)).child(title))
+                .child(div().id("reach-rows").max_h(px(280.)).overflow_y_scroll().flex().flex_col().children(rows));
+            let list = anchored().snap_to_window_with_margin(px(8.)).child(list);
+            div()
+                .absolute()
+                .top(px(26.))
+                .left(px(70.))
+                .child(deferred(cover).with_priority(3))
+                .child(deferred(list).with_priority(4))
+        });
+        div()
+            .relative()
+            .h(px(24.))
+            .flex()
+            .items_center()
+            .justify_between()
+            .text_size(px(11.))
+            .text_color(rgb(SECONDARY))
+            .child(what)
+            .child(button)
+            .children(list)
     }
 
     fn graph(&self, strip: Strip, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -617,7 +816,12 @@ impl Mixer {
 
     /// Turns a dial by scrolling, in whole steps.
     fn scroll(&mut self, strip: Strip, dial: Dial, e: &ScrollEvent, cx: &mut Context<Self>) {
-        self.scrolled += f32::from(e.delta.pixel_delta(px(20.)).y) / 10.0;
+        let by = e.delta.pixel_delta(px(20.));
+        if by.x.abs() > by.y.abs() {
+            // sideways it's for the panel
+            return;
+        }
+        self.scrolled += f32::from(by.y) / 10.0;
         let steps = self.scrolled.trunc();
         if steps != 0.0 {
             self.scrolled -= steps;
@@ -718,21 +922,22 @@ impl Mixer {
         let effects = self.effects(strip);
         // on the slider's scale, so that its knob is where the mark is
         let path = SIDE - 12.0;
-        let level = (self.shown.level + 80.0) / 80.0;
-        let mark = position(&effects.gate.threshold, Scale::Even);
-        let level = div()
-            .relative()
-            .flex_none()
-            .h(px(12.))
-            .child(bar(3., 0., SIDE, 6., TRACK))
-            .children((level > 0.0).then(|| bar(3., 0., 6. + path * level, 6., METER[0])))
-            .child(bar(0., 5. + path * mark, 2., 12., TEXT));
+        let level = |db: f32, threshold: &Param| {
+            let (level, mark) = ((db + 80.0) / 80.0, position(threshold, Scale::Even));
+            div()
+                .relative()
+                .flex_none()
+                .h(px(12.))
+                .child(bar(3., 0., SIDE, 6., TRACK))
+                .children((level > 0.0).then(|| bar(3., 0., 6. + path * level, 6., METER[0])))
+                .child(bar(0., 5. + path * mark, 2., 12., TEXT))
+        };
         let reduction = |db: f32| {
             let width = SIDE * db / MOST;
             let bars = div().relative().flex_none().h(px(12.)).child(bar(3., 0., SIDE, 6., TRACK));
             bars.child(bar(3., SIDE - width, width, 6., METER[1]))
         };
-        let side = |effect: Effect, meter: Div, dials: &[Dial], cx: &mut Context<Self>| {
+        let side = |effect: Effect, meter: Div, between: Option<Div>, dials: &[Dial], cx: &mut Context<Self>| {
             let head = self.switch(strip, effect, cx).into_any_element();
             let dials: Vec<_> = dials.iter().map(|d| self.dial(strip, *d, SIDE, cx).into_any_element()).collect();
             div()
@@ -743,6 +948,7 @@ impl Mixer {
                 .gap(px(6.))
                 .child(head)
                 .child(div().h(px(18.)).pt(px(3.)).child(meter))
+                .children(between)
                 .children(dials)
         };
         let reset = move |this: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
@@ -791,18 +997,38 @@ impl Mixer {
             .child(div().mt(px(10.)).child(self.band_head(strip, cx)))
             .child(div().mt(px(10.)).flex().gap(px(gap)).children(dials));
         let compressor = [Dial::Threshold, Dial::Ratio, Dial::Attack, Dial::Release, Dial::Makeup];
-        let compressor = side(Effect::Compressor, reduction(self.shown.reduction), &compressor, cx);
-        let columns = div().flex().gap(px(24.));
+        let compressor = side(Effect::Compressor, reduction(self.shown.reduction), None, &compressor, cx);
+        let reaches: &[Reach] = match strip {
+            Strip::Input(_) => &[Reach::Listens, Reach::Acts],
+            Strip::Bus(_) => &[Reach::Listens],
+        };
+        let reaches: Vec<_> = reaches.iter().map(|r| self.reach(strip, *r, cx).into_any_element()).collect();
+        let reaches = div().flex_none().flex().flex_col().gap(px(4.)).pb(px(6.)).children(reaches);
+        let ducking = [Dial::DuckThreshold, Dial::DuckRange, Dial::DuckAttack, Dial::DuckHold, Dial::DuckRelease];
+        let heard = level(self.shown.heard, &effects.ducking.threshold);
+        let ducking = side(Effect::Ducking, heard, Some(reaches), &ducking, cx);
+        // in a narrow window they're scrolled sideways
+        let columns = div().id("effects-columns").flex_1().min_h_0().overflow_x_scroll().flex().gap(px(24.));
         // in the order the sound goes through them
         let columns = match strip {
             Strip::Input(_) => {
                 let gate = [Dial::GateThreshold, Dial::GateRange, Dial::GateHold, Dial::GateRelease];
-                columns.child(side(Effect::Gate, level, &gate, cx)).child(equalizer).child(compressor)
+                let level = level(self.shown.level, &effects.gate.threshold);
+                let noise = div()
+                    .w(px(SIDE))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .child(self.switch(strip, Effect::Noise, cx))
+                    .child(self.dial(strip, Dial::Noise, SIDE, cx));
+                let gate = side(Effect::Gate, level, None, &gate, cx);
+                let first = div().flex_none().flex().flex_col().gap(px(24.)).child(noise).child(gate);
+                columns.child(first).child(equalizer).child(compressor).child(ducking)
             }
             Strip::Bus(_) => {
                 let limiter = [Dial::Ceiling, Dial::LimiterRelease];
-                let limiter = side(Effect::Limiter, reduction(self.shown.limited), &limiter, cx);
-                columns.child(equalizer).child(compressor).child(limiter)
+                let limiter = side(Effect::Limiter, reduction(self.shown.limited), None, &limiter, cx);
+                columns.child(equalizer).child(compressor).child(ducking).child(limiter)
             }
         };
         let panel = div()
@@ -812,8 +1038,8 @@ impl Mixer {
             .track_focus(focus)
             .tab_stop(true)
             .occlude()
-            .w(px(782.))
-            .h(px(334.))
+            .w(px((986.0f32).min(self.room - 16.0)))
+            .h(px(if matches!(strip, Strip::Input(_)) { 348. } else { 334. }))
             .p(px(16.))
             .pt(px(12.))
             .flex()
@@ -835,7 +1061,8 @@ impl Mixer {
 mod tests {
     use super::*;
 
-    const DIALS: [Dial; 11] = [
+    const DIALS: [Dial; 17] = [
+        Dial::Noise,
         Dial::GateThreshold,
         Dial::GateRange,
         Dial::GateHold,
@@ -845,6 +1072,11 @@ mod tests {
         Dial::Attack,
         Dial::Release,
         Dial::Makeup,
+        Dial::DuckThreshold,
+        Dial::DuckRange,
+        Dial::DuckAttack,
+        Dial::DuckHold,
+        Dial::DuckRelease,
         Dial::Ceiling,
         Dial::LimiterRelease,
     ];

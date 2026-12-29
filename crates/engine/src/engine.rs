@@ -1,4 +1,5 @@
 use crate::detour::Detoured;
+use crate::duck::{Ducked, Heard, listen};
 use crate::effects::{Chain, Limiting};
 use crate::grid::{Gains, Grid};
 use crate::insert::{Insert, Inserted};
@@ -8,6 +9,7 @@ use crate::tap::{Tap, add_part};
 use crate::{
     BUSES, CHANNELS, Controls, DEVICE_PAIRS, FEEDS, Frame, INPUTS, OUTPUTS, PAIRS, Receiver, SOURCES, STRIPS, Sender,
 };
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -131,6 +133,10 @@ pub struct Engine {
     /// Of the inputs, then of the buses
     effects: Box<[Chain]>,
     limiters: Box<[Limiting]>,
+    /// Of the inputs, then of the buses
+    ducks: Box<[Ducked]>,
+    /// How loud the inputs are for those
+    heard: Box<[Heard]>,
     outputs: Box<[Option<Output>]>,
     /// The first output of each bus, then the second
     taps: Box<[Option<(usize, Tap)>]>,
@@ -191,8 +197,10 @@ pub fn engine(rate: u32, controls: Arc<Controls>) -> (Engine, Patch) {
         outs: vec![None; STRIPS].into(),
         backs: vec![None; STRIPS].into(),
         returns: vec![0; FEEDS].into(),
-        effects: (0..INPUTS + BUSES).map(|_| Chain::new(rate)).collect(),
+        effects: (0..STRIPS).map(|i| if i < INPUTS { Chain::of_input(rate, i) } else { Chain::new(rate) }).collect(),
         limiters: (0..BUSES).map(|_| Limiting::new(rate)).collect(),
+        ducks: (0..STRIPS).map(|_| Ducked::new(rate)).collect(),
+        heard: vec![[0.0; MAX_BLOCK / RAMP]; INPUTS].into(),
         outputs: (0..OUTPUTS).map(|_| None).collect(),
         taps: vec![None; TAPS].into(),
         crossed: (0..BUSES).map(|_| Crossed::new()).collect(),
@@ -216,7 +224,7 @@ fn silent_sends() -> Box<[Mixed]> {
 }
 
 /// The numbers of the bits that are set.
-fn bits(mut set: u64) -> impl Iterator<Item = usize> {
+pub(crate) fn bits(mut set: u64) -> impl Iterator<Item = usize> {
     std::iter::from_fn(move || {
         let bit = (set != 0).then(|| set.trailing_zeros() as usize)?;
         set &= set - 1;
@@ -233,6 +241,7 @@ impl Engine {
     /// has so many pairs; those of each frame come one after the other.
     pub fn render(&mut self, master: Option<usize>, out: &mut [Frame], pairs: usize, now_ns: u64) {
         self.take_changes();
+        self.effects[0].prepare();
         for block in out.chunks_mut(MAX_BLOCK * pairs) {
             self.block(block.len() / pairs, now_ns);
             block.fill([0.0; 2]);
@@ -374,6 +383,13 @@ impl Engine {
             self.mix[b][..pairs].iter_mut().for_each(|p| p[..frames].fill([0.0; 2]));
         }
         let solo = bits(live).any(|i| controls.inputs[i].solo.load(Relaxed));
+        let gain = |strip: &crate::Strip| match solo && !strip.solo.load(Relaxed) {
+            true => 0.0,
+            false => strip.level.target(),
+        };
+        let inputs = controls.inputs.iter().map(|i| &i.effects.ducking);
+        let duckings = inputs.chain(controls.buses.iter().map(|b| &b.effects.ducking));
+        let listened = duckings.clone().fold(0, |all, d| all | d.listens.load(Relaxed));
 
         for (i, strip) in controls.inputs.iter().enumerate() {
             if live & 1 << i == 0 {
@@ -385,7 +401,6 @@ impl Engine {
             }
             let state = &mut self.strips[i];
             let input = &mut self.inputs[i][..state.pairs];
-            input.iter().for_each(|p| strip.effects.add_peak(peaks(&p[..frames])));
             self.effects[i].run(&strip.effects, input, frames);
             if let [pair] = input {
                 let goes = self.outs[i].is_some();
@@ -394,16 +409,42 @@ impl Engine {
             } else {
                 self.detours[i].rest(&strip.detour);
             }
-            let gain = if solo && !strip.solo.load(Relaxed) { 0.0 } else { strip.level.target() };
+            if listened & 1 << i != 0 {
+                listen(&mut self.heard[i], input, gain(strip) > 0.0, frames);
+            }
+        }
+        for (ducked, ducking) in self.ducks.iter_mut().zip(duckings) {
+            ducked.run(ducking, &self.heard, live, frames);
+        }
+        for i in bits(live) {
+            let strip = &controls.inputs[i];
+            let state = &mut self.strips[i];
+            let input = &self.inputs[i][..state.pairs];
+            let (gain, ducking) = (gain(strip), &strip.effects.ducking);
+            let ducks = self.ducks[i].gains();
+            // turned down only in some buses, it's still as loud itself
+            let shown = ducks.filter(|_| ducking.everywhere.load(Relaxed));
             for (n, pair) in input.iter().enumerate() {
-                strip.level.add_peaks(n, peaks(&pair[..frames]).map(|p| p * gain));
+                match shown {
+                    Some(ducks) => pair[..frames].chunks(RAMP).zip(ducks).for_each(|(step, duck)| {
+                        strip.level.add_peaks(n, peaks(step).map(|p| p * gain * duck));
+                    }),
+                    None => strip.level.add_peaks(n, peaks(&pair[..frames]).map(|p| p * gain)),
+                }
             }
             for bus in bits((strip.routes.bits() | state.sounding) & open) {
                 let to = &mut self.mix[bus][..controls.buses[bus].width.pairs()];
                 let grid = grid(&strip.routes, bus, input.len(), to.len());
                 let target = gain * strip.routes.target(bus);
                 let mixed = &mut state.sends[bus];
-                let sounds = send(mixed, &grid, &self.gains, target, self.smoothing, input, to, frames);
+                let mut send = |target, part| send(mixed, &grid, &self.gains, target, self.smoothing, input, to, part);
+                let sounds = match ducks.filter(|_| ducking.acts_on(bus)) {
+                    Some(ducks) => (0..frames)
+                        .step_by(RAMP)
+                        .zip(ducks)
+                        .fold(false, |_, (start, duck)| send(target * duck, start..(start + RAMP).min(frames))),
+                    None => send(target, 0..frames),
+                };
                 state.sounding = state.sounding & !(1 << bus) | (sounds as u64) << bus;
             }
         }
@@ -442,6 +483,7 @@ impl Engine {
             self.effects[INPUTS + b].reset();
             self.detours[INPUTS + b].rest(&self.controls.buses[b].detour);
             self.limiters[b] = Limiting::new(self.rate);
+            self.ducks[INPUTS + b] = Ducked::new(self.rate);
             self.forget(b);
             self.mix[b].iter_mut().for_each(|p| p.fill([0.0; 2]));
         }
@@ -488,10 +530,11 @@ impl Engine {
             detour.rest(&bus.detour);
         }
         let (target, gain) = (bus.level.target(), &mut self.bus_gains[b]);
-        if *gain != 1.0 || target != 1.0 {
-            for start in (0..frames).step_by(RAMP) {
+        let ducks = self.ducks[INPUTS + b].gains();
+        if *gain != 1.0 || target != 1.0 || ducks.is_some() {
+            for (n, start) in (0..frames).step_by(RAMP).enumerate() {
                 let length = RAMP.min(frames - start);
-                let (from, to) = step(gain, target, self.smoothing);
+                let (from, to) = step(gain, target * ducks.map_or(1.0, |d| d[n]), self.smoothing);
                 let slope = (to - from) / length as f32;
                 for pair in mix.iter_mut() {
                     for (i, frame) in pair[start..start + length].iter_mut().enumerate() {
@@ -517,8 +560,16 @@ impl Engine {
             if left & 1 << to != 0 {
                 let out = &mut self.mix[to][..self.controls.buses[to].width.pairs()];
                 let grid = grid(&bus.routes, to, mix.len(), out.len());
-                sounds =
-                    send(mixed, &grid, &self.gains, bus.routes.target(to) * device, self.smoothing, mix, out, frames);
+                sounds = send(
+                    mixed,
+                    &grid,
+                    &self.gains,
+                    bus.routes.target(to) * device,
+                    self.smoothing,
+                    mix,
+                    out,
+                    0..frames,
+                );
             } else {
                 *mixed = Default::default();
             }
@@ -589,7 +640,7 @@ pub(crate) fn step(gain: &mut f32, target: f32, smoothing: f32) -> (f32, f32) {
     (from, *gain)
 }
 
-/// Adds a strip to a bus, moving the gains towards their targets without a click. Returns whether any of it is still
+/// Adds a part of a block of a strip to a bus, moving the gains towards their targets without a click. Returns whether any of it is still
 /// heard.
 #[allow(clippy::too_many_arguments)]
 fn send(
@@ -600,7 +651,7 @@ fn send(
     smoothing: f32,
     from: &[Box<[Frame]>],
     to: &mut [Box<[Frame]>],
-    frames: usize,
+    part: Range<usize>,
 ) -> bool {
     let mut sounds = false;
     for (p, from) in from.iter().enumerate() {
@@ -614,10 +665,10 @@ fn send(
             }
             let straight = |g: [[f32; 2]; 2]| g[0][1] == 0.0 && g[1][0] == 0.0 && g[0][0] == g[1][1];
             if straight(now) && straight(targets) {
-                add(&mut now[0][0], targets[0][0], smoothing, &from[..frames], &mut to[..frames]);
+                add(&mut now[0][0], targets[0][0], smoothing, &from[part.clone()], &mut to[part.clone()]);
                 now[1][1] = now[0][0];
             } else {
-                add_crossed(&mut now, targets, smoothing, &from[..frames], &mut to[..frames]);
+                add_crossed(&mut now, targets, smoothing, &from[part.clone()], &mut to[part.clone()]);
             }
             sounds |= now != [[0.0; 2]; 2];
             for (s, now) in sides.iter().zip(now) {

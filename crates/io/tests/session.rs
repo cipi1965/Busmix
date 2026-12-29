@@ -280,7 +280,14 @@ fn a_saved_setup_comes_back_the_same() {
     (equalizer.low_q, equalizer.low_mid, equalizer.low_mid_gain) = (1.4, 380.0, -4.0);
     (equalizer.high_cutting, equalizer.high_cut) = (true, 15_500.0);
     (input.compressor.on, input.compressor.ratio, input.compressor.makeup) = (true, 4.5, 3.1);
+    (input.noise.on, input.noise.amount) = (true, 25.0);
+    (input.ducking.on, input.ducking.range, input.ducking.hold) = (true, 18.0, 700.0);
+    // one before it and one after it
+    input.ducking.acts_on = Some(vec!["b0".into(), "b2".into()]);
+    input.ducking.listens_to = vec!["i0".into()];
+    config.inputs[0].ducking.listens_to = vec!["i1".into()];
     let bus = &mut config.buses[2];
+    (bus.ducking.on, bus.ducking.listens_to) = (true, vec!["i0".into(), "i1".into()]);
     (bus.equalizer.on, bus.equalizer.low_gain) = (true, 2.5);
     (bus.compressor.on, bus.compressor.threshold) = (true, -31.2);
     (bus.limiter.on, bus.limiter.ceiling, bus.limiter.release) = (true, -3.5, 80.0);
@@ -288,6 +295,7 @@ fn a_saved_setup_comes_back_the_same() {
     assert_eq!(session.config(), config);
     let copy = session.duplicate_input(1).unwrap();
     assert_eq!(session.config().inputs[2].compressor, config.inputs[1].compressor);
+    assert_eq!(session.config().inputs[2].ducking, config.inputs[1].ducking);
     session.remove_input(copy);
     let again = Config::parse(&toml::to_string(&session.config()).unwrap()).unwrap();
     assert_eq!(again, config);

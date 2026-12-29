@@ -49,10 +49,12 @@ fn cost(inputs: usize, buses: usize, channels: usize, effects: bool, bands: bool
         let strip = &controls.inputs[i];
         strip.width.set(channels);
         (0..buses).for_each(|b| strip.route(b, true));
-        [&strip.effects.gate.on, &strip.effects.equalizer.on, &strip.effects.compressor.on]
+        let own = &strip.effects;
+        [&own.noise.on, &own.gate.on, &own.equalizer.on, &own.compressor.on, &own.ducking.on]
             .iter()
             .for_each(|on| on.store(effects, Relaxed));
-        strip.effects.equalizer.mid_gain.set(3.0);
+        own.ducking.listens.store(1, Relaxed);
+        own.equalizer.mid_gain.set(3.0);
         if bands {
             use_all(&strip.effects.equalizer);
         }

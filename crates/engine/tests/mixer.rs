@@ -314,16 +314,29 @@ fn the_audio_thread_never_allocates() {
     r.controls.inputs.iter().for_each(|s| (0..BUSES).for_each(|b| s.route(b, true)));
     let controls = r.controls.clone();
     let effects = |on: bool| {
-        for Effects { gate, equalizer, compressor, .. } in controls.inputs.iter().map(|s| &s.effects) {
+        let duck = |ducking: &Ducking| {
+            ducking.on.store(on, Relaxed);
+            ducking.listens.store(u64::MAX, Relaxed);
+        };
+        // one of each width: it does the same for all, and takes long in a test
+        controls.inputs[..4].iter().for_each(|s| s.effects.noise.on.store(on, Relaxed));
+        for Effects { gate, equalizer, compressor, ducking, .. } in controls.inputs.iter().map(|s| &s.effects) {
+            duck(ducking);
             [&gate.on, &equalizer.on, &equalizer.cutting, &compressor.on].iter().for_each(|s| s.store(on, Relaxed));
             equalizer.high_gain.set(6.0);
         }
-        for Effects { equalizer, compressor, limiter, .. } in controls.buses.iter().map(|b| &b.effects) {
+        for Effects { equalizer, compressor, ducking, limiter, .. } in controls.buses.iter().map(|b| &b.effects) {
+            duck(ducking);
             [&equalizer.on, &compressor.on, &limiter.on].iter().for_each(|s| s.store(on, Relaxed));
             equalizer.high_gain.set(6.0);
         }
     };
     effects(true);
+    // buses that inputs go down in, and others that they don't
+    controls.inputs.iter().skip(10).for_each(|s| {
+        s.effects.ducking.everywhere.store(false, Relaxed);
+        s.effects.ducking.only.store(0xff00, Relaxed);
+    });
     let mut receivers = vec![];
     for b in 1..BUSES {
         let (tx, rx) = link(RATE, 44_100);
@@ -341,6 +354,8 @@ fn the_audio_thread_never_allocates() {
     let mut out = vec![[0.0; 2]; BLOCK];
     let mut pulled = vec![[0.0; 2]; 441];
     let matrix = Matrix::usual(2, &[1]);
+    // makes the tables for noise removal, once for each thread
+    r.engine.render(Some(0), &mut out, 1, 1);
     let before = USES.get();
     for n in 1..200u64 {
         let now = n * 10_000_000;
@@ -505,4 +520,90 @@ fn what_a_device_turns_down_itself_is_missing_only_there() {
     // and more: nothing is boosted to make up for it
     rig.controls.buses[0].level.set_device(Some(-40.0));
     near(rig.settled(0), 0.8);
+}
+
+#[test]
+fn an_input_goes_down_where_it_should_while_another_is_heard() {
+    let mut r = Rig::new(&[0.2, 0.4]);
+    let c = r.controls.clone();
+    let (voice, music) = (&c.inputs[0], &c.inputs[1]);
+    [0, 1].iter().for_each(|b| music.route(*b, true));
+    voice.route(2, true);
+    let ducking = &music.effects.ducking;
+    ducking.range.set(20.0);
+    ducking.hold.set(0.0);
+    ducking.release.set(20.0);
+    ducking.listens.store(1, Relaxed);
+    ducking.on.store(true, Relaxed);
+    near(r.settled(0), 0.04);
+    near(r.settled(1), 0.04);
+    near(r.settled(2), 0.2);
+    music.level.take_peaks();
+    r.settled(0);
+    assert!((music.level.take_peaks()[0] - 0.04).abs() < 1e-3);
+    // only in one bus: then it's as loud itself
+    ducking.everywhere.store(false, Relaxed);
+    ducking.only.store(1 << 1, Relaxed);
+    near(r.settled(0), 0.4);
+    near(r.settled(1), 0.04);
+    r.settled(1);
+    assert!((music.level.take_peaks()[0] - 0.4).abs() < 1e-3);
+    // who can't be heard turns nothing down, but the fader's place doesn't matter
+    voice.level.set_db(-30.0);
+    near(r.settled(1), 0.04);
+    voice.level.mute.store(true, Relaxed);
+    near(r.settled(1), 0.4);
+    voice.level.mute.store(false, Relaxed);
+    music.solo.store(true, Relaxed);
+    near(r.settled(1), 0.4);
+    music.solo.store(false, Relaxed);
+    near(r.settled(1), 0.04);
+    // the only bus it went down in is gone: that isn't all of them
+    c.close_bus(1);
+    near(r.settled(0), 0.4);
+    ducking.everywhere.store(true, Relaxed);
+    near(r.settled(0), 0.04);
+    c.close_input(0);
+    assert_eq!(ducking.listens.load(Relaxed), 0);
+    near(r.settled(0), 0.4);
+}
+
+#[test]
+fn a_bus_goes_down_before_its_limiter() {
+    let mut r = Rig::new(&[0.2, 0.8]);
+    let c = r.controls.clone();
+    c.inputs[1].route(0, true);
+    let effects = &c.buses[0].effects;
+    effects.ducking.listens.store(1, Relaxed);
+    effects.ducking.range.set(20.0);
+    effects.ducking.on.store(true, Relaxed);
+    effects.limiter.ceiling.set(-6.0);
+    effects.limiter.on.store(true, Relaxed);
+    r.settled(0);
+    r.settled(0);
+    near(r.settled(0), 0.08);
+    effects.limiter.take_reduction();
+    r.settled(0);
+    assert!(effects.limiter.take_reduction() < 1e-3);
+}
+
+#[test]
+fn ducking_doesnt_click() {
+    let mut r = Rig::new(&[0.2, 0.5]);
+    let c = r.controls.clone();
+    let (voice, ducking) = (&c.inputs[0], &c.inputs[1].effects.ducking);
+    c.inputs[1].route(0, true);
+    ducking.listens.store(1, Relaxed);
+    ducking.on.store(true, Relaxed);
+    [(&ducking.range, 40.0), (&ducking.attack, 5.0), (&ducking.hold, 0.0), (&ducking.release, 5.0)]
+        .iter()
+        .for_each(|(param, value)| param.set(*value));
+    let mut all = r.run(30, Some(0));
+    for n in 0..12 {
+        voice.level.mute.fetch_xor(true, Relaxed);
+        ducking.everywhere.store(n % 3 > 0, Relaxed);
+        all.extend(r.run(5, Some(0)));
+    }
+    let steepest = all[RATE as usize / 10..].windows(2).map(|w| (w[1][0] - w[0][0]).abs()).fold(0.0, f32::max);
+    assert!(steepest < 0.005, "{steepest}");
 }

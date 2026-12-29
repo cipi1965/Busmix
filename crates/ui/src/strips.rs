@@ -29,9 +29,9 @@ pub fn icon(side: f32, colour: u32, lines: &'static [&'static [(f32, f32)]]) -> 
     };
     canvas(|_, _, _| (), draw).size(px(side)).flex_none()
 }
-const DOWN: &[&[(f32, f32)]] = &[&[(0.1, 0.3), (0.5, 0.7), (0.9, 0.3)]];
+pub const DOWN: &[&[(f32, f32)]] = &[&[(0.1, 0.3), (0.5, 0.7), (0.9, 0.3)]];
 pub const PLUS: &[&[(f32, f32)]] = &[&[(0.5, 0.0), (0.5, 1.0)], &[(0.0, 0.5), (1.0, 0.5)]];
-const TICK: &[&[(f32, f32)]] = &[&[(0.1, 0.55), (0.4, 0.85), (0.9, 0.2)]];
+pub const TICK: &[&[(f32, f32)]] = &[&[(0.1, 0.55), (0.4, 0.85), (0.9, 0.2)]];
 
 const BACK: &[&[(f32, f32)]] = &[&[(0.7, 0.0), (0.25, 0.5), (0.7, 1.0)]];
 const ONWARD: &[&[(f32, f32)]] = &[&[(0.3, 0.0), (0.75, 0.5), (0.3, 1.0)]];
@@ -979,6 +979,7 @@ fn title_bar() -> impl IntoElement {
 impl Render for Mixer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.update();
+        self.room = f32::from(window.viewport_size().width);
         window.request_animation_frame();
         let layout = self.layout.clone();
         let mut inputs: Vec<_> = layout.inputs.iter().map(|i| self.strip(Fader::Input(i.index), &i.name, cx)).collect();

@@ -176,6 +176,9 @@ fn every_command_works_and_others_hear_of_it() {
             json!({ "on": false, "level": -6.0 }),
         ),
         (json!({ "input": "input1", "effect": "gate", "on": true }), "/inputs/0/effects/gate", json!(true)),
+        (json!({ "input": "input1", "effect": "noise", "on": true }), "/inputs/0/effects/noise", json!(true)),
+        (json!({ "input": "input1", "effect": "ducking", "on": true }), "/inputs/0/effects/ducking", json!(true)),
+        (json!({ "bus": "virtual1", "effect": "ducking", "on": true }), "/buses/0/bus_effects/ducking", json!(true)),
         (
             json!({ "input": "input1", "effect": "equalizer", "on": "toggle" }),
             "/inputs/0/effects/equalizer",
@@ -245,6 +248,7 @@ fn mistakes_change_nothing_and_are_explained() {
         (json!({ "input": "input1", "on": true, "level": -5 }), "no on"),
         (json!({ "bus": "virtual1", "solo": true, "mute": true }), "no solo"),
         (json!({ "bus": "virtual1", "effect": "gate", "on": true }), "only inputs"),
+        (json!({ "bus": "virtual1", "effect": "noise", "on": true }), "only inputs"),
         (json!({ "input": "input1", "effect": "limiter", "on": true }), "only buses"),
         (json!({ "bus": "virtual1", "send": "virtual1", "on": true }), "itself"),
         (json!({ "input": "input1", "send": "virtual2", "plugin": "none", "on": true }), "only one of"),

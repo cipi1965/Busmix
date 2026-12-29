@@ -66,11 +66,14 @@ pub struct Source {
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Effects {
-    /// Only inputs have one
+    /// Only inputs have these two
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub noise: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gate: Option<bool>,
     pub equalizer: bool,
     pub compressor: bool,
+    pub ducking: bool,
     /// Only buses have one
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limiter: Option<bool>,
@@ -80,9 +83,11 @@ impl Effects {
     fn of(effects: &busmix_io::engine::Effects, input: bool) -> Self {
         let on = |switch: &AtomicBool| switch.load(Relaxed);
         Self {
+            noise: input.then(|| on(&effects.noise.on)),
             gate: input.then(|| on(&effects.gate.on)),
             equalizer: on(&effects.equalizer.on),
             compressor: on(&effects.compressor.on),
+            ducking: on(&effects.ducking.on),
             limiter: (!input).then(|| on(&effects.limiter.on)),
         }
     }

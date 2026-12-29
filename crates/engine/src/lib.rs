@@ -4,10 +4,13 @@
 //! One device, the master, calls [`Engine::render`] from its audio callback. Every other device has its own clock
 //! and is joined to the engine by a [`link`], which resamples continuously so that neither side runs dry.
 //!
-//! Nothing called from an audio thread locks, allocates, frees or makes a system call.
+//! Nothing called from an audio thread locks, allocates, frees or makes a system call. The one exception is the first
+//! [`Engine::render`] on a thread, which makes the tables that noise removal needs there.
 
 mod controls;
+mod denoise;
 mod detour;
+mod duck;
 mod effects;
 mod engine;
 mod grid;
@@ -21,7 +24,7 @@ mod tap;
 
 pub use controls::{Bus, Controls, Level, Routes, Strip};
 pub use detour::{Delay, Detour};
-pub use effects::{Compressor, Effects, Equalizer, Gate, Limiter, Param};
+pub use effects::{Compressor, Ducking, Effects, Equalizer, Gate, Limiter, NoiseRemoval, Param};
 pub use engine::{Disconnected, Engine, MAX_BLOCK, Patch, PatchError, engine};
 pub use grid::{Cell, Grid};
 pub use insert::{Insert, Seam};

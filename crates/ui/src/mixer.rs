@@ -1,7 +1,7 @@
 //! The window: what it knows and does. How it looks is in `strips`.
 
 use crate::choices::Act;
-use crate::effects::{Band, Dial, Shown};
+use crate::effects::{Band, Dial, Reach, Shown};
 use crate::field::{Ended, Field};
 use crate::login::{self, Login};
 use crate::look::ROUTE_WIDTH;
@@ -212,6 +212,10 @@ pub struct Mixer {
     pub dragged: bool,
     /// The levels in the open effects panel
     pub shown: Shown,
+    /// The list that's open in that panel
+    pub reach: Option<Reach>,
+    /// How wide the window is inside
+    pub room: f32,
     /// The levels in the open panel of an insert: out and back, in dB
     pub ends: [f32; 2],
     /// The band whose settings are shown there
@@ -324,6 +328,8 @@ impl Mixer {
             drag: None,
             dragged: false,
             shown: Shown::default(),
+            reach: None,
+            room: f32::INFINITY,
             ends: [Level::MIN_DB; 2],
             band: Band::HighMid,
             scrolled: 0.0,
@@ -374,7 +380,7 @@ impl Mixer {
         let before = self.menu.take().map_or_else(|| window.focused(cx), |m| m.before);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        (self.picker, self.pairing) = (None, None);
+        (self.picker, self.pairing, self.reach) = (None, None, None);
         if list == List::Remote {
             self.remote.look();
         }
@@ -441,7 +447,7 @@ impl Mixer {
     }
 
     pub fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        (self.fresh, self.picker) = (None, None);
+        (self.fresh, self.picker, self.reach) = (None, None, None);
         self.remote.finish(cx);
         if let Some(menu) = self.menu.take() {
             window.focus(menu.before.as_ref().unwrap_or(&self.focus), cx);
@@ -451,7 +457,9 @@ impl Mixer {
 
     /// One step back: to the panel a list belongs to, if it does.
     pub fn leave_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.leave_end(window, cx) {
+        if self.reach.take().is_some() {
+            cx.notify();
+        } else if !self.leave_end(window, cx) {
             self.close_menu(window, cx);
         }
     }
@@ -1411,6 +1419,56 @@ mod tests {
         drag(cx, "point-Low", 0., 20.);
         assert!(input(cx).equalizer.low_on);
 
+        // noise removal, and what ducking listens to and acts on
+        ["switch-noise", "switch-ducking"].into_iter().for_each(|s| click(cx, s));
+        drag(cx, "dial-Noise", 900., 0.);
+        drag(cx, "dial-DuckRange", 900., 0.);
+        let now = input(cx);
+        assert!(now.noise.on && now.ducking.on);
+        assert_eq!((now.noise.amount, now.ducking.range), (60.0, 40.0));
+        let voice = Config::parse("[[input]]\nid = 'voice'\nname = 'Voice'").unwrap().inputs.swap_remove(0);
+        read(&view, cx, |m| m.session.add_input(&voice).unwrap());
+        cx.run_until_parked();
+        let saved = config(&view, cx);
+        let (other, bus) = (saved.inputs[1].id.clone(), saved.buses[0].id.clone());
+        click(cx, "ducking-listens");
+        assert!(cx.debug_bounds("reach-0").is_none(), "it can't listen to itself");
+        click(cx, "reach-1");
+        assert_eq!(input(cx).ducking.listens_to, [other]);
+        // back to the panel, not out of it
+        cx.simulate_keystrokes("escape");
+        assert!(read(&view, cx, |m| m.menu.is_some() && m.reach.is_none()));
+        click(cx, "ducking-acts");
+        click(cx, "reach-0");
+        assert_eq!(input(cx).ducking.acts_on, Some(vec![bus]));
+        click(cx, "reach-0");
+        assert_eq!(input(cx).ducking.acts_on, Some(vec![]));
+        click(cx, "reach-all");
+        assert_eq!(input(cx).ducking.acts_on, None);
+        cx.simulate_keystrokes("escape");
+        // in the narrowest window there's less of the panel, and the rest is scrolled to
+        cx.simulate_resize(size(px(800.), px(720.)));
+        cx.run_until_parked();
+        let close = cx.debug_bounds("effects-close").unwrap();
+        assert!(close.left() > px(0.) && close.right() < px(800.), "{close:?}");
+        let column = |cx: &mut VisualTestContext| cx.debug_bounds("switch-ducking").unwrap();
+        assert!(column(cx).right() > px(800.));
+        // over a dial too
+        let position = cx.debug_bounds("dial-GateHold").unwrap().center();
+        cx.simulate_event(gpui::ScrollEvent {
+            position,
+            delta: gpui::ScrollDelta::Pixels(point(px(-900.), px(0.))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        assert!(column(cx).right() < px(800.), "{:?}", column(cx));
+        cx.simulate_resize(size(px(1500.), px(720.)));
+        cx.run_until_parked();
+        // a click elsewhere closes only the list
+        click(cx, "ducking-listens");
+        click(cx, "switch-gate");
+        assert!(read(&view, cx, |m| m.menu.is_some() && m.reach.is_none()));
+
         click(cx, "effects-reset");
         assert_eq!(input(cx), Config::parse(SETUP).unwrap().inputs[0]);
         cx.simulate_keystrokes("escape");
@@ -1424,7 +1482,8 @@ mod tests {
         let bus = |cx: &mut VisualTestContext| config(&view, cx).buses.swap_remove(0);
         assert!(cx.debug_bounds("effects-gate-bus-0").is_none());
         click(cx, "effects-limiter-bus-0");
-        assert!(cx.debug_bounds("switch-gate").is_none());
+        assert!(cx.debug_bounds("switch-gate").is_none() && cx.debug_bounds("switch-noise").is_none());
+        assert!(cx.debug_bounds("ducking-listens").is_some() && cx.debug_bounds("ducking-acts").is_none());
         ["switch-equalizer", "switch-compressor", "switch-limiter"].into_iter().for_each(|s| click(cx, s));
         drag(cx, "dial-Ceiling", -900., 0.);
         drag(cx, "point-Low", 0., -140. / 6.);

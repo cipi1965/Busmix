@@ -31,7 +31,7 @@ pub const KNOB: u32 = 0xd5d8dd;
 pub const STRIP_WIDTH: f32 = 156.0;
 pub const STRIP_HEIGHT: f32 = 540.0;
 /// The length of a fader's path
-pub const TRAVEL: f32 = 268.0;
+pub const TRAVEL: f32 = 239.0;
 pub const KNOB_HEIGHT: f32 = 24.0;
 /// What can't be chosen now
 pub const OFF: u32 = 0x6b707b;
