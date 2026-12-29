@@ -2,7 +2,7 @@
 
 use crate::mixer::{End, Fader, List, Mixer};
 use busmix_io::engine::Cell;
-use busmix_io::{Config, Session};
+use busmix_io::{Config, DetourPlace, Session, Strip};
 use gpui::{AppContext, HeadlessAppContext, px, size};
 use std::path::Path;
 use std::sync::Arc;
@@ -29,7 +29,16 @@ pub fn draw(folder: &Path) -> busmix_io::Result<()> {
         ("device", Some(List::Channels(Fader::Bus(0)))),
         ("outputs", Some(List::Channels(Fader::Bus(0)))),
         ("many", Some(List::Channels(Fader::Bus(0)))),
+        ("main", Some(List::Main)),
+        ("sound", Some(List::Sound)),
+        ("buffer", Some(List::Sound)),
+        ("effects", Some(List::Effects(Strip::Input(1)))),
+        ("bus-effects", Some(List::Effects(Strip::Bus(0)))),
         ("plugins", Some(List::Plugins(Fader::Input(2)))),
+        ("insert-missing", Some(List::Insert(Strip::Input(1)))),
+        ("insert", Some(List::Insert(Strip::Input(1)))),
+        ("insert-daw", Some(List::Insert(Strip::Input(1)))),
+        ("insert-bus", Some(List::Insert(Strip::Bus(0)))),
     ] {
         // a list is where it belongs by the second frame
         for _ in 0..3 {
@@ -44,9 +53,19 @@ pub fn draw(folder: &Path) -> busmix_io::Result<()> {
                 mixer.pretend = match name {
                     "outputs" => Some(8),
                     "many" => Some(32),
+                    "main" | "sound" | "buffer" | "insert" | "insert-daw" => Some(2),
                     _ => None,
                 };
+                if let ("buffer", Some(menu)) = (name, &mut mixer.menu) {
+                    let _ = mixer.session.set_buffer("decklink", Some(64));
+                    menu.device = Some("decklink".into());
+                }
+                if name == "insert-daw" {
+                    let place = DetourPlace { daw: true, ..Default::default() };
+                    let _ = mixer.session.set_detour(Strip::Input(1), place);
+                }
                 mixer.update();
+                mixer.ends = [-14.0, -20.0];
                 if name == "outputs" {
                     mixer.set_cell(Fader::Bus(0), End::Device, (0, 6), Cell { on: true, db: -6.0 });
                 }

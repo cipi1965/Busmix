@@ -12,6 +12,7 @@
 
 mod channels;
 mod choices;
+mod detour;
 mod effects;
 mod field;
 mod look;

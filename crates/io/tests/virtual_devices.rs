@@ -69,8 +69,7 @@ fn devices_follow_the_setup_while_in_use() {
         sources: vec![Source::new(From::Tone(HZ))],
         ..Input::new("test-out".into(), "Test Out".into())
     };
-    let config =
-        Config { sound: Sound::default(), inputs: vec![input], buses: vec![microphone("test-mic", "Test Mic")] };
+    let config = Config { inputs: vec![input], buses: vec![microphone("test-mic", "Test Mic")], ..Default::default() };
     let session = Session::start(&config, Some(files::only_one().unwrap())).unwrap();
     let first = until("the microphone appears", 15, || named("Test Mic").filter(|d| d.inputs == 2));
     let mut app = App::new(&first.id);
@@ -208,4 +207,67 @@ fn every_channel_of_wide_devices_arrives() {
         assert!(wrong.iter().all(|w| *w == 0), "{wrong:?}");
         assert!(loudest.iter().all(|l| (l - 0.25).abs() < 0.01), "{loudest:?}");
     }
+}
+
+/// A program that records the send and plays it back at half the level, like a DAW.
+#[test]
+#[ignore = "replaces the virtual devices of this computer"]
+#[cfg(target_os = "macos")]
+fn an_insert_goes_through_another_program() {
+    use busmix_io::engine::Delay;
+    let text = "[[input]]\nid = \"test\"\nname = \"Test\"\nto = [\"bus\"]\ninsert = { daw = true }\n\
+         source = [{ from = { tone = 440.0 } }]\n[[bus]]\nid = \"bus\"\nname = \"Bus\"\n";
+    let session = Session::start(&Config::parse(text).unwrap(), Some(files::only_one().unwrap())).unwrap();
+    let peak = || {
+        session.controls().buses[0].level.take_peaks();
+        std::thread::sleep(Duration::from_millis(100));
+        session.controls().buses[0].level.take_peaks()[0]
+    };
+    let level = |wanted: f32| move |now: f32| (now - wanted).abs() < 0.01;
+    let ends =
+        || Some((named("Test send").filter(|d| d.inputs == 2)?, named("Test return").filter(|d| d.outputs == 2)?));
+    let (send, back) = until("both devices", 15, ends);
+    until("its own sound", 5, || Some(peak()).filter(|p| level(0.1)(*p)));
+    assert_eq!(session.status().returns[0].problem.as_deref(), Some("no program plays to it"));
+
+    let detour = &session.controls().inputs[0].detour;
+    for buffer in [480, 64] {
+        session.set_sound(Sound { buffer, ..Sound::default() }).unwrap();
+        let sound = Sound { buffer, ..Sound::default() };
+        let (mut to, from) = busmix_io::engine::link(48_000, 48_000);
+        let mut from = Some(from);
+        let recorder = platform::open_input(&send.id, sound, |_| {
+            Box::new(move |frames, now| to.push(frames.iter().copied(), now))
+        });
+        let player = platform::open_output(&back.id, sound, |_| {
+            let mut from = from.take().unwrap();
+            Box::new(move |out, now| {
+                from.pull(out, now);
+                out.iter_mut().flatten().for_each(|s| *s *= 0.5);
+            })
+        });
+        let (mut recorder, mut player) = (recorder.unwrap(), player.unwrap());
+        until("it comes back", 10, || Some(peak()).filter(|p| level(0.05)(*p)));
+        std::thread::sleep(Duration::from_secs(2));
+        detour.measure();
+        let delay = until("the delay", 5, || match detour.delay() {
+            Delay::Measuring => None,
+            other => Some(other),
+        });
+        let Delay::Frames(frames) = delay else { panic!("{delay:?}") };
+        println!("  {buffer} samples: {:.1} ms", frames as f32 / 48.0);
+        assert!((64..9600).contains(&frames));
+        let before = session.status();
+        std::thread::sleep(Duration::from_secs(3));
+        let after = session.status();
+        for (b, a) in [(&before.sends[0], &after.sends[0]), (&before.returns[0], &after.returns[0])] {
+            assert_eq!(b.glitches, a.glitches);
+        }
+        assert_eq!((recorder.failure(), player.failure()), (None, None));
+        drop((recorder, player));
+        until("its own sound again", 5, || Some(peak()).filter(|p| level(0.1)(*p)));
+    }
+    // without the insert they go
+    session.set_detour(Strip::Input(0), Default::default()).unwrap();
+    until("both are gone", 15, || ours().is_empty().then_some(()));
 }

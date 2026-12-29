@@ -33,6 +33,9 @@ const DOWN: &[&[(f32, f32)]] = &[&[(0.1, 0.3), (0.5, 0.7), (0.9, 0.3)]];
 pub const PLUS: &[&[(f32, f32)]] = &[&[(0.5, 0.0), (0.5, 1.0)], &[(0.0, 0.5), (1.0, 0.5)]];
 const TICK: &[&[(f32, f32)]] = &[&[(0.1, 0.55), (0.4, 0.85), (0.9, 0.2)]];
 
+const BACK: &[&[(f32, f32)]] = &[&[(0.7, 0.0), (0.25, 0.5), (0.7, 1.0)]];
+const ONWARD: &[&[(f32, f32)]] = &[&[(0.3, 0.0), (0.75, 0.5), (0.3, 1.0)]];
+
 /// Of the lists of devices. ASIO devices have longer details.
 const DEVICES_WIDTH: f32 = if cfg!(windows) { 360. } else { 320. };
 
@@ -88,7 +91,7 @@ impl Mixer {
             .child(div().min_w_0().truncate().child(text.to_owned()))
     }
 
-    fn slider(&self, fader: Fader, name: &str, path: f32, up: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+    pub fn slider(&self, fader: Fader, name: &str, path: f32, up: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         let db = fader.level(self.controls()).db();
         let id = format!("fader-{}", fader.key());
         let selector = id.clone();
@@ -370,6 +373,11 @@ impl Mixer {
         strip == what || matches!(strip, Fader::Input(i) if source(i))
     }
 
+    /// Whether something is an end of a strip's insert.
+    fn has_end(&self, strip: Fader, what: Fader) -> bool {
+        matches!(what, Fader::Send(s) | Fader::Return(s) if Some(s) == strip.strip())
+    }
+
     fn strip(&self, fader: Fader, name: &str, cx: &mut Context<Self>) -> AnyElement {
         let level = fader.level(self.controls());
         let (db, muted) = (level.db(), level.mute.load(Relaxed));
@@ -399,7 +407,8 @@ impl Mixer {
             .flex_col()
             .text_size(px(11.));
         let (mut kind, mut wrong) = ("Virtual bus", false);
-        let (mut solo, mut under, mut effects) = (None, None, None);
+        let (mut solo, mut under) = (None, None);
+        let effects = fader.strip().map(|s| self.effect_buttons(s, name, cx));
         match fader {
             Fader::Input(i) => {
                 let sources = self.layout.input(i).map(|i| i.sources.as_slice()).unwrap_or_default();
@@ -424,7 +433,6 @@ impl Mixer {
                     this.controls().inputs[i].solo.fetch_xor(true, Relaxed);
                     cx.notify();
                 };
-                effects = Some(self.effect_buttons(i, name, cx));
                 solo = Some(self.button(format!("solo-{key}"), "Solo", format!("Solo {name}"), on, press, cx));
             }
             Fader::Bus(b) => {
@@ -466,7 +474,7 @@ impl Mixer {
                     under = Some(list);
                 }
             }
-            Fader::Source(_) => {}
+            _ => {}
         }
 
         let channels = fader.strip().map_or(2, |s| self.layout.channels(s));
@@ -511,14 +519,23 @@ impl Mixer {
             Some(menu) if menu.list == List::Strip(fader) => Some((6., 48., self.list(menu, cx))),
             Some(menu) if Some(menu.list) == under => Some((6., 132., self.list(menu, cx))),
             // beside it, so that its fader and buttons stay visible
-            Some(Menu { list: List::Effects(i), focus, .. }) if Fader::Input(*i) == fader => {
-                Some((STRIP_WIDTH + 4., 268., self.panel(*i, name, focus, cx)))
+            Some(Menu { list: List::Effects(s), focus, .. }) if Some(*s) == fader.strip() => {
+                Some((STRIP_WIDTH + 4., 268., self.panel(*s, name, focus, cx)))
             }
             Some(Menu { list: List::Plugins(f), focus, .. }) if *f == fader => {
                 Some((STRIP_WIDTH + 4., 320., self.plugin_panel(fader, name, focus, cx)))
             }
             Some(Menu { list: List::Matrix(f), focus, .. }) if *f == fader => {
                 Some((STRIP_WIDTH + 4., 180., self.matrix_panel(fader, name, focus, cx)))
+            }
+            Some(Menu { list: List::Insert(s), focus, .. }) if Some(*s) == fader.strip() => {
+                Some((STRIP_WIDTH + 4., 180., self.insert_panel(*s, name, focus, cx)))
+            }
+            Some(Menu { list: List::Channels(f), focus, .. }) if self.has_end(fader, *f) => {
+                Some((STRIP_WIDTH + 4., 180., self.channel_panel(*f, focus, cx)))
+            }
+            Some(menu @ Menu { list: List::End(f), .. }) if self.has_end(fader, *f) => {
+                Some((STRIP_WIDTH + 4., 180., self.list(menu, cx)))
             }
             Some(Menu { list: List::Channels(f), focus, .. }) if self.has(fader, *f) => {
                 Some((6., 180., self.channel_panel(*f, focus, cx)))
@@ -568,8 +585,9 @@ impl Mixer {
                         div()
                             .flex()
                             .flex_none()
-                            .gap(px(6.))
+                            .gap(px(5.))
                             .child(self.plugin_button(fader, name, cx))
+                            .children(self.insert_button(fader, name, cx))
                             .child(self.matrix_button(fader, name, cx)),
                     )
                     .child(div().flex_none().h(px(1.)).bg(rgb(LINE)))
@@ -629,8 +647,12 @@ impl Mixer {
             List::Sound => {
                 let main = self.status.master.and_then(|b| self.layout.bus(b));
                 let main = main.map_or("the main output", |b| &b.name);
-                ("Buffer and sample rate", Some(choices::sound(self.layout.sound, &self.status, main)), 300.)
+                let device = menu.device.as_ref();
+                let rows = device.and_then(|d| choices::buffers(&self.layout, &self.status, d));
+                let rows = rows.unwrap_or_else(|| choices::sound(&self.layout, &self.status, main));
+                ("Buffer and sample rate", Some(rows), 300.)
             }
+            List::Main => ("Main output", Some(choices::main_output(&self.layout, &self.status)), 300.),
             List::Sources(input) => {
                 let rows = found.map(|(devices, apps)| choices::sources(&self.layout, input, devices, apps, label));
                 ("Sources", rows, DEVICES_WIDTH)
@@ -641,7 +663,15 @@ impl Mixer {
             | List::Plugins(_)
             | List::Picker(_)
             | List::Matrix(_)
+            | List::Insert(_)
             | List::Channels(_) => ("", Some(vec![]), 0.),
+            List::End(end) => {
+                let rows = found.map(|(devices, _)| {
+                    let name = || self.end_status(end).map(|s| s.name.clone()).unwrap_or_default();
+                    choices::end(&self.layout, end, devices, name)
+                });
+                ("Devices", rows, DEVICES_WIDTH)
+            }
             List::Outputs(bus) => {
                 let rows = found.map(|(devices, _)| {
                     let name = || bus.map(|b| self.status.buses[b].name.clone()).unwrap_or_default();
@@ -681,7 +711,7 @@ impl Mixer {
             .child(div().id("rows").max_h(px(400.)).min_h_0().overflow_y_scroll().flex().flex_col().children(items))
             .children(below);
         // at the bottom of the window it opens upwards
-        let corner = if menu.list == List::Sound { Anchor::BottomLeft } else { Anchor::TopLeft };
+        let corner = if matches!(menu.list, List::Sound | List::Main) { Anchor::BottomLeft } else { Anchor::TopLeft };
         let list = anchored().anchor(corner).snap_to_window_with_margin(px(8.)).child(list);
         deferred(list).with_priority(2).into_any_element()
     }
@@ -733,6 +763,55 @@ impl Mixer {
                 div().flex_none().flex().pl(px(28.)).pr(px(8.)).py(px(4.)).child(button).into_any_element()
             }
             Row::Line | Row::Break => div().flex_none().h(px(1.)).my(px(1.)).bg(rgb(POPUP_BORDER)).into_any_element(),
+            Row::Back(text, act) => {
+                let label = format!("{text}. Back to all devices");
+                let press = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                    this.act(act.clone(), "", window, cx);
+                };
+                self.pressable("back".into(), Role::MenuItem, label, press, cx)
+                    .flex_none()
+                    .h(px(28.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .rounded(px(5.))
+                    .hover(|s| s.bg(rgb(HIGHLIGHT)))
+                    .focus_visible(|s| s.bg(rgb(HIGHLIGHT)))
+                    .child(div().size(px(10.)).flex_none().pl(px(2.)).child(icon(8., SECONDARY, BACK)))
+                    .child(div().flex_1().min_w_0().truncate().font_weight(gpui::FontWeight::SEMIBOLD).child(text))
+                    .into_any_element()
+            }
+            Row::Open { text, detail, own, act } => {
+                let label = format!("{text}. {detail}. Opens its sizes");
+                let id = format!("{act:?}");
+                let press = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                    this.act(act.clone(), "", window, cx);
+                };
+                let selector = format!("open-{text}");
+                self.pressable(id, Role::MenuItem, label, press, cx)
+                    .debug_selector(move || selector)
+                    .flex_none()
+                    .h(px(28.))
+                    .pl(px(28.))
+                    .pr(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .rounded(px(5.))
+                    .hover(|s| s.bg(rgb(HIGHLIGHT)))
+                    .focus_visible(|s| s.bg(rgb(HIGHLIGHT)))
+                    .child(div().flex_1().min_w_0().truncate().child(text))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(11.))
+                            .text_color(rgb(if own { TEXT } else { SECONDARY }))
+                            .child(detail),
+                    )
+                    .child(icon(7., if own { TEXT } else { SECONDARY }, ONWARD))
+                    .into_any_element()
+            }
             Row::Item { text, detail, chosen, act } => {
                 let label = if detail.is_empty() { text.clone() } else { format!("{text}. {detail}") };
                 let colour = if act == Act::Remove { PROBLEM } else { TEXT };
@@ -763,7 +842,7 @@ impl Mixer {
                             .max_w(px(140.))
                             .truncate()
                             .text_size(px(11.))
-                            .text_color(rgb(SECONDARY))
+                            .text_color(rgb(if detail == choices::GONE { PROBLEM } else { SECONDARY }))
                             .child(detail),
                     )
                     .into_any_element()
@@ -807,7 +886,9 @@ impl Mixer {
 
     fn footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let main = self.status.master.and_then(|b| self.layout.bus(b));
-        let main = main.map_or("No output connected".into(), |b| format!("Main output: {}", b.name));
+        let main = main.map_or("No output connected".to_owned(), |b| format!("Main output: {}", b.name));
+        let label = format!("{main}. Opens the outputs to choose from");
+        let main = self.foot_button("main", main, label, TEXT, List::Main, cx);
         let in_use = choices::sound_in_use(self.layout.sound, &self.status);
         let label = format!("{in_use}: buffer and sample rate");
         let sound = self.foot_button("sound", in_use, label, TEXT, List::Sound, cx);

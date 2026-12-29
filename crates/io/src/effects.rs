@@ -1,4 +1,4 @@
-//! The effects of an input, as in the configuration file. What isn't given has the engine's usual value.
+//! The effects of inputs and buses, as in the configuration file. What isn't given has the engine's usual value.
 
 use busmix_engine as engine;
 use serde::{Deserialize, Serialize};
@@ -25,7 +25,9 @@ macro_rules! settings {
                 Self { $($switch: effect.$switch.load(Relaxed),)* $($param: round(effect.$param.get()),)* }
             }
             pub fn apply(&self, effect: &engine::$name) {
-                $(effect.$param.set(self.$param);)*
+                let normal = Self::default();
+                // the usual value may have more digits than the file has
+                $(if self.$param == normal.$param { effect.$param.reset() } else { effect.$param.set(self.$param) })*
                 $(effect.$switch.store(self.$switch, Relaxed);)*
             }
         }
@@ -38,9 +40,16 @@ settings! {
 }
 settings! {
     /// See [`engine::Equalizer`].
-    Equalizer { on cutting; cut low low_gain mid mid_gain mid_q high high_gain }
+    Equalizer {
+        on cutting cut_steep low_on low_bell low_mid_on mid_on high_on high_bell high_cutting high_cut_steep;
+        cut low low_gain low_q low_mid low_mid_gain low_mid_q mid mid_gain mid_q high high_gain high_q high_cut
+    }
 }
 settings! {
     /// See [`engine::Compressor`].
     Compressor { on; threshold ratio attack release makeup }
+}
+settings! {
+    /// See [`engine::Limiter`].
+    Limiter { on; ceiling release }
 }

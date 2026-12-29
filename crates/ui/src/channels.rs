@@ -97,7 +97,7 @@ impl Mixer {
         )
     }
 
-    /// One that opens a panel, half as wide as a strip.
+    /// One that opens a panel. Three share the width of a strip.
     pub fn panel_button(
         &self,
         id: String,
@@ -265,7 +265,7 @@ impl Mixer {
     }
 
     /// The frame of a panel, with its name and a way to close it.
-    fn channel_frame(
+    pub fn channel_frame(
         &self,
         id: &'static str,
         title: String,
@@ -275,7 +275,7 @@ impl Mixer {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let cross = self
-            .pressable(format!("{id}-close"), Role::Button, "Close".into(), Self::close_menu, cx)
+            .pressable(format!("{id}-close"), Role::Button, "Close".into(), Self::leave_menu, cx)
             .p(px(3.))
             .rounded(px(3.))
             .hover(|s| s.bg(rgb(HIGHLIGHT)))
@@ -434,6 +434,11 @@ impl Mixer {
                 let device = matches!(bus.goes, Goes::Device(_));
                 device.then(|| (&self.status.buses[b], bus.channels, bus.outputs.as_slice()))
             }
+            Fader::Send(strip) | Fader::Return(strip) => {
+                let (place, slot) = (self.layout.detour(strip)?, self.end_status(fader)?);
+                let channels = if matches!(fader, Fader::Send(_)) { &place.outputs } else { &place.inputs };
+                (!place.daw).then_some((slot, 2, channels.as_slice()))
+            }
             Fader::Input(_) => None,
         }
     }
@@ -457,6 +462,11 @@ impl Mixer {
         let press = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
             this.open_menu(List::Channels(fader), window, cx)
         };
+        // on a panel it's lighter, as on a strip
+        let (back, over) = match fader {
+            Fader::Send(_) | Fader::Return(_) => (HIGHLIGHT, POPUP_BORDER),
+            _ => (BUTTON, HIGHLIGHT),
+        };
         let chip = self
             .pressable(format!("channels-{}", fader.key()), Role::Button, label, press, cx)
             .flex_none()
@@ -466,9 +476,9 @@ impl Mixer {
             .flex()
             .items_center()
             .rounded(px(4.))
-            .bg(rgb(BUTTON))
-            .hover(|s| s.bg(rgb(HIGHLIGHT)))
-            .focus_visible(|s| s.bg(rgb(HIGHLIGHT)))
+            .bg(rgb(back))
+            .hover(|s| s.bg(rgb(over)))
+            .focus_visible(|s| s.bg(rgb(over)))
             .text_size(px(11.))
             .text_color(rgb(TEXT))
             .child(div().min_w_0().truncate().child(text));
@@ -482,7 +492,7 @@ impl Mixer {
         {
             return self.output_panel(bus, focus, cx);
         }
-        let what = if matches!(fader, Fader::Bus(_)) { "Outputs" } else { "Inputs" };
+        let what = if matches!(fader, Fader::Bus(_) | Fader::Send(_)) { "Outputs" } else { "Inputs" };
         let using = if chosen.is_empty() { slot.using.clone() } else { chosen.to_vec() };
         let mut content = vec![];
         let offers = offers(slot.channels, width);
@@ -499,6 +509,7 @@ impl Mixer {
                     this.problem = match fader {
                         Fader::Source(s) => this.session.set_source_channels(s, &channels),
                         Fader::Bus(b) => this.session.set_bus_outputs(b, &channels),
+                        Fader::Send(_) | Fader::Return(_) => this.set_end_channels(fader, &channels),
                         Fader::Input(_) => Ok(()),
                     }
                     .err();

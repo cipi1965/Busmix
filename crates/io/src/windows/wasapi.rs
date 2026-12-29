@@ -31,7 +31,7 @@ pub(super) fn enumerator() -> Result<IMMDeviceEnumerator> {
     unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.map_err(at("MMDeviceEnumerator"))
 }
 
-fn id(device: &IMMDevice) -> Option<String> {
+pub(super) fn id(device: &IMMDevice) -> Option<String> {
     unsafe {
         let raw = device.GetId().ok()?;
         let id = raw.to_string().ok();
@@ -170,8 +170,21 @@ unsafe trait IPolicyConfig: IUnknown {
     fn set_share_mode(&self) -> HRESULT;
     fn get_property_value(&self) -> HRESULT;
     fn set_property_value(&self, id: PCWSTR, fx: i32, key: *const PROPERTYKEY, value: *const PROPVARIANT) -> HRESULT;
+    fn set_default_endpoint(&self, id: PCWSTR, role: ERole) -> HRESULT;
 }
 const POLICY_CONFIG: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
+
+pub fn default_output(role: ERole) -> Option<String> {
+    id(&unsafe { enumerator().ok()?.GetDefaultAudioEndpoint(eRender, role) }.ok()?)
+}
+pub fn set_default_output(id: &str, role: ERole) -> Result<()> {
+    com();
+    unsafe {
+        let config: IPolicyConfig = CoCreateInstance(&POLICY_CONFIG, None, CLSCTX_ALL).map_err(at("PolicyConfig"))?;
+        let id = HSTRING::from(id);
+        config.set_default_endpoint(PCWSTR(id.as_ptr()), role).ok().map_err(at("choosing the default output"))
+    }
+}
 
 /// Changes a device's name for all applications, while it's in use.
 pub fn rename(id: &str, name: &str) -> Result<()> {
@@ -315,8 +328,8 @@ pub fn open_input(id: &str, sound: Sound, make: impl FnOnce(Shape) -> InputFn) -
 pub fn open_output(id: &str, sound: Sound, make: impl FnOnce(Shape) -> OutputFn) -> Result<Stream> {
     open(id, What::Output, sound, |shape| Callback::Output(make(shape)))
 }
-/// Records what an application plays. Windows can't mute the original, so `mute` changes nothing: to hear an
-/// application only through the mixer, let it play to one of the virtual outputs.
+/// Records what an application plays. It can't be muted, as there would be nothing to record: applications that are only
+/// for the mixer play to a virtual output instead, if they can.
 pub fn open_app(app: &str, _mute: bool, sound: Sound, make: impl FnOnce(Shape) -> InputFn) -> Result<Stream> {
     let process = super::apps::find(app).ok_or("not running")?;
     open("", What::App(process), sound, |shape| Callback::Input(make(shape)))

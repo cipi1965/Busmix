@@ -7,7 +7,7 @@ use busmix_io::{
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct State {
@@ -33,6 +33,9 @@ pub struct Strip {
     pub sources: Option<Vec<Source>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effects: Option<Effects>,
+    /// Those of a bus. They have another name because controllers know inputs by theirs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bus_effects: Option<Effects>,
     /// Whether a bus plays to a device
     #[serde(skip_serializing_if = "Option::is_none")]
     pub physical: Option<bool>,
@@ -63,9 +66,26 @@ pub struct Source {
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Effects {
-    pub gate: bool,
+    /// Only inputs have one
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gate: Option<bool>,
     pub equalizer: bool,
     pub compressor: bool,
+    /// Only buses have one
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limiter: Option<bool>,
+}
+
+impl Effects {
+    fn of(effects: &busmix_io::engine::Effects, input: bool) -> Self {
+        let on = |switch: &AtomicBool| switch.load(Relaxed);
+        Self {
+            gate: input.then(|| on(&effects.gate.on)),
+            equalizer: on(&effects.equalizer.on),
+            compressor: on(&effects.compressor.on),
+            limiter: (!input).then(|| on(&effects.limiter.on)),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -146,15 +166,10 @@ impl State {
         };
         let inputs = layout.inputs.iter().map(|i| {
             let strip = &controls.inputs[i.index];
-            let on = &strip.effects;
             Strip {
                 solo: Some(strip.solo.load(Relaxed)),
+                effects: Some(Effects::of(&strip.effects, true)),
                 sources: Some(i.sources.iter().map(source).collect()),
-                effects: Some(Effects {
-                    gate: on.gate.on.load(Relaxed),
-                    equalizer: on.equalizer.on.load(Relaxed),
-                    compressor: on.compressor.on.load(Relaxed),
-                }),
                 plugins: plugins(&i.plugins),
                 ..Strip::new(
                     input_id(i),
@@ -169,6 +184,7 @@ impl State {
             let bus = &controls.buses[b.index];
             Strip {
                 physical: Some(b.goes.is_physical()),
+                bus_effects: Some(Effects::of(&bus.effects, false)),
                 plugins: plugins(&b.plugins),
                 problem: problem(status.buses.get(b.index)),
                 ..Strip::new(bus_id(b), &b.name, &bus.level, b.channels, sends(&layout, controls, Of::Bus(b.index)))
@@ -225,6 +241,7 @@ impl Strip {
             solo: None,
             sources: None,
             effects: None,
+            bus_effects: None,
             physical: None,
             sends,
             plugins: vec![],

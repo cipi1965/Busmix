@@ -5,7 +5,10 @@ A virtual audio mixer for macOS and Windows. Inputs and buses are added, renamed
 - **Inputs** each mix any number of sources: devices, single applications, and what applications play to the input
   itself, which can show as an output in their lists.
 - **Physical buses** play to a device. **Virtual buses** can show as a microphone in other applications.
-- Each input can have a **gate**, an **equalizer** (low cut and three bands) and a **compressor**, before its fader.
+- Each input can have a **gate**, an **equalizer** (four bands, low cut and high cut) and a **compressor**, before its
+  fader. Buses have the last two, and a **limiter** after their fader. None of them adds a delay.
+- Inputs and buses can have an **insert**: the sound goes out to a device or a DAW, and what comes back goes on in the same
+  strip. It comes after the compressor and before the plugins.
 - Inputs and buses can have effect **plugins**: VST3, and Audio Units on the Mac. They come after the compressor and
   before the fader. One that crashes only leaves the sound without plugins for a moment.
 - Inputs go to any bus, and buses to any other bus, as long as nothing comes back to itself.
@@ -24,11 +27,19 @@ A virtual audio mixer for macOS and Windows. Inputs and buses are added, renamed
 | `crates/daw-link` | What the mixer and that driver share: every channel in shared memory, at the engine's pace. |
 | `crates/remote` | Remote control over WebSocket, for Bitfocus Companion and others. `PROTOCOL.md` describes it. |
 | `crates/cli` | `busmix`, which runs a mixer from a file. See `examples/`. |
-| `crates/ui` | `busmix-ui`, the window, with GPUI. The design is `Busmix.figcraft`, pages "Version 2 - dynamic", "Mac app", "Effects", "Sound settings", "Plugins", "Route volumes", "Remote control", "Channels and ASIO" and "Output matrix". `app` has what makes it a Mac app. |
+| `crates/ui` | `busmix-ui`, the window, with GPUI. The design is `Busmix.figcraft`, pages "Version 2 - dynamic", "Mac app", "Effects", "Sound settings", "Plugins", "Route volumes", "Remote control", "Channels and ASIO", "Output matrix" and "Insert". `app` has what makes it a Mac app. |
 
-The first physical bus with a connected device is the clock: its audio callback runs the engine. Every other device is joined by a `link`,
+The main output is the clock: its audio callback runs the engine. It's the chosen physical bus or, without a choice or
+while that one isn't connected, the first with a connected device. Every other device is joined by a `link`,
 which resamples very slightly faster or slower to keep a constant delay. Nothing on an audio thread locks, allocates or
 waits.
+
+An insert (`insert` of an input or a bus in the file) goes through devices (`output` and `input`, with `outputs` and
+`inputs` for the channels) or a DAW (`daw = true`). For a DAW on the Mac there are two virtual devices with the strip's
+name, "... send" to record from and "... return" to play to; on Windows they are channels of Busmix's ASIO device. A DAW
+that takes only one device needs both joined in Audio MIDI Setup. While the return's device is gone, or no program plays
+to it, the strip plays its own sound, or nothing with `silent = true`. The strip is later by the way out and back, which
+the panel can measure; others don't wait for it. It works on strips with 2 channels.
 
 A strip with plugins hands each block to `busmix-plugins` and takes the result with the next one, so its sound comes one
 block later, plus what the plugins add. What isn't ready in time is heard without plugins. If the program ends or a
@@ -48,6 +59,14 @@ time. `busmix run` also reads files from before buses had names.
 The button at the bottom of the window sets the buffer and the sample rate (`[sound]` in the file: `rate = 48000`,
 `buffer = 480`). The buffer is in samples of that rate; a device that can't have it takes the nearest size it can. The
 virtual devices change their rate too, and real devices keep theirs and are converted.
+
+A device can have a buffer of its own, chosen in the same place (`[sound.devices]` in the file, with the devices' IDs:
+`"BuiltInSpeakerDevice" = 64`). An ASIO device has one for its inputs and outputs. The mixer works in the blocks of the
+main output, so that one's size counts for the delay of everything. Versions up to 0.10.1 can't read such a file.
+
+The other button there chooses the main output (`main = "<ID of a physical bus>"` in `[sound]`). It has the least delay,
+and so have the inputs of the same device if that runs at the mixer's rate. A chosen one that returns becomes the main
+output again, which stops the sound for a moment.
 
 A strip's bus buttons are also small faders: drag one sideways to make that route quieter (`levels` in the file, in dB
 by bus ID). They go up to 0 dB; the strip's fader is for all its routes together.
@@ -75,8 +94,15 @@ renames devices by itself, and they stay when it ends:
     sudo crates/mac-driver/install.sh remove
 
 **Windows** (10 2004 or later, x64) needs [usbip-win2](https://github.com/vadimgrn/usbip-win2) for virtual devices.
-Windows can't mute an application that is being recorded: to hear it only through the mixer, let it play to an input that shows as
-an output. Windows adds "(Busmix)" to the devices' names, and they go when the mixer ends.
+Windows adds "(Busmix)" to the devices' names, and they go when the mixer ends.
+
+Windows can't mute an application that is being recorded. So one that's a source plays to the virtual output of its input
+instead: the mixer chooses that for it, as Windows' volume mixer would. An input that doesn't show as an output gets one
+for its applications, which Windows lists too. As Windows mixes what they play, it also sets how loud each one is, and
+can't make it louder than it is: their faders end at 0 dB. An application returns to its earlier output when it's removed
+or the mixer ends. One that looks for its output only when it starts has to be started again, and one with an output
+chosen in its own settings stays there. Microsoft doesn't document how to do this: where it doesn't work, with "Also play
+directly", and in a second input, the application is recorded, and heard wherever it plays too.
 
 Windows makes a new output the default one. `default` in a configuration still means the last real one.
 

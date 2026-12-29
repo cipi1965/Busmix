@@ -20,10 +20,10 @@ pub mod platform;
 pub use busmix_engine as engine;
 pub use busmix_plugin_link::{Kind, Plugin as FoundPlugin};
 pub use catalog::{Found, Unusable};
-pub use config::{Bus, Config, Crossing, From, Input, Plugin, Sound, Source, crossings, new_id};
-pub use effects::{Compressor, Equalizer, Gate};
+pub use config::{Bus, Config, Crossing, Detour, From, Input, Plugin, Sound, Source, crossings, new_id};
+pub use effects::{Compressor, Equalizer, Gate, Limiter};
 pub use plugins::{Condition, PluginPlace, PluginStatus, Strip};
-pub use session::{BusPlace, Goes, InputPlace, Layout, Session, SlotStatus, SourcePlace, Status};
+pub use session::{BusPlace, DetourPlace, Goes, InputPlace, Layout, Session, SlotStatus, SourcePlace, Status};
 pub use stream::{Activity, InputFn, OutputFn, Shape, Stream};
 
 pub type Result<T> = std::result::Result<T, String>;
@@ -74,6 +74,16 @@ pub struct App {
     pub playing: bool,
     /// Something a person would call an application, not a part of the system
     pub regular: bool,
+}
+
+/// An application that plays to the virtual output of its input.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Routed {
+    pub app: String,
+    /// The virtual output's ID
+    pub cable: String,
+    /// Whose level is the application's
+    pub source: usize,
 }
 
 /// A virtual device, as applications see it.

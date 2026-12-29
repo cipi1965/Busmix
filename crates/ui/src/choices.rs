@@ -1,7 +1,7 @@
 //! What the lists offer.
 
 use crate::mixer::Fader;
-use busmix_io::{App, BusPlace, Device, From, Goes, Layout, SlotStatus, Sound, SourcePlace, Status};
+use busmix_io::{App, BusPlace, Device, From, Goes, Layout, SlotStatus, Sound, SourcePlace, Status, Strip};
 
 /// Only Windows has the mixer's own ASIO device. A setup from there can still be changed elsewhere.
 const DAWS: bool = cfg!(windows);
@@ -13,6 +13,8 @@ pub enum Act {
     Source(From),
     /// Sets a bus's device; without a bus, adds one
     Device(Option<usize>, String),
+    /// Connects an end of an insert to a device, or to nothing
+    End(Option<String>),
     Rename,
     Microphone(bool),
     /// Whether music programs can record a bus
@@ -24,6 +26,12 @@ pub enum Act {
     Duplicate,
     Remove,
     Sound(Sound),
+    /// Shows the buffer sizes of a device, or those of all
+    Buffers(Option<String>),
+    /// Gives a device its own buffer, or that of all
+    Buffer(String, Option<u32>),
+    /// Chooses the bus that's the main output, or lets the mixer choose
+    Main(Option<usize>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -52,6 +60,15 @@ pub enum Row {
         chosen: bool,
         act: Act,
     },
+    /// Leads to another list. One with something of its own stands out.
+    Open {
+        text: String,
+        detail: String,
+        own: bool,
+        act: Act,
+    },
+    /// The title of such a list, which leads back
+    Back(String, Act),
 }
 
 fn item(text: impl Into<String>, detail: impl Into<String>, chosen: bool, act: Act) -> Row {
@@ -83,17 +100,23 @@ fn is(device: &Device, named: &str) -> bool {
     device.id == named || device.name == named
 }
 
-/// The ASIO device that's in use, not counting what a bus plays to.
-fn asio_in_use<'a>(layout: &Layout, but: Option<usize>, devices: &'a [Device]) -> Option<&'a Device> {
+/// The ASIO device that's in use, not counting what a bus plays to or an end of an insert is.
+fn asio_in_use<'a>(layout: &Layout, but: Option<Fader>, devices: &'a [Device]) -> Option<&'a Device> {
     let sources = layout.inputs.iter().flat_map(|i| &i.sources).filter_map(|s| match &s.from {
         From::Device(d) => Some(d),
         _ => None,
     });
-    let buses = layout.buses.iter().filter(|b| Some(b.index) != but).filter_map(|b| match &b.goes {
+    let buses = layout.buses.iter().filter(|b| Some(Fader::Bus(b.index)) != but).filter_map(|b| match &b.goes {
         Goes::Device(d) => Some(d),
         Goes::Virtual { .. } => None,
     });
-    let mut used = sources.chain(buses);
+    let detours = layout.inputs.iter().map(|i| (Strip::Input(i.index), &i.detour));
+    let detours = detours.chain(layout.buses.iter().map(|b| (Strip::Bus(b.index), &b.detour)));
+    let detours = detours.filter(|(_, d)| !d.daw).flat_map(|(s, d)| {
+        let ends = [(Fader::Send(s), &d.output), (Fader::Return(s), &d.input)];
+        ends.into_iter().filter(|(end, _)| Some(*end) != but).filter_map(|(_, device)| device.as_ref())
+    });
+    let mut used = sources.chain(buses).chain(detours);
     used.find_map(|d| devices.iter().find(|x| is(x, d)).filter(|x| x.is_asio()))
 }
 
@@ -216,12 +239,39 @@ pub fn outputs(
         found |= chosen;
         rows.push((device, item(name, "", chosen, Act::Device(index, reference))));
     }
-    let mut rows = grouped(rows, false, asio_in_use(layout, index, devices), "Plays to");
+    let mut rows = grouped(rows, false, asio_in_use(layout, index.map(Fader::Bus), devices), "Plays to");
     let first = rows.iter().rposition(|r| matches!(r, Row::Title(_))).map_or(0, |title| title + 1);
     rows.insert(first, default);
     if let (Some(now), false) = (now, found) {
         rows.push(item(label(), "Not there now", true, Act::Device(index, now.into())));
     }
+    rows
+}
+
+/// The devices an end of an insert can be connected to.
+pub fn end(layout: &Layout, end: Fader, devices: &[Device], label: impl FnOnce() -> String) -> Vec<Row> {
+    let (Fader::Send(strip) | Fader::Return(strip)) = end else { return vec![] };
+    let back = matches!(end, Fader::Return(_));
+    let place = layout.detour(strip);
+    let now = place.and_then(|p| if back { p.input.as_deref() } else { p.output.as_deref() });
+    let mut found = now.is_none_or(|n| n == "default");
+    let mut rows = vec![];
+    for (name, reference, device) in real(devices, back) {
+        let chosen = now.is_some_and(|n| n == device.id || n == reference);
+        found |= chosen;
+        rows.push((device, item(name, "", chosen, Act::End(Some(reference)))));
+    }
+    let title = if back { "Comes back from" } else { "Goes out to" };
+    let mut rows = grouped(rows, back, asio_in_use(layout, Some(end), devices), title);
+    let first = rows.iter().rposition(|r| matches!(r, Row::Title(_))).map_or(0, |title| title + 1);
+    let default = if back { "Default input" } else { "Default output" };
+    rows.insert(first, item(default, "Follows the system", now == Some("default"), Act::End(Some("default".into()))));
+    if let (Some(now), false) = (now, found) {
+        let name = Some(label()).filter(|n| !n.is_empty()).unwrap_or_else(|| now.into());
+        rows.push(item(name, "Not there now", true, Act::End(Some(now.into()))));
+    }
+    rows.push(Row::Line);
+    rows.push(item("Nothing", "", now.is_none(), Act::End(None)));
     rows
 }
 
@@ -241,34 +291,80 @@ pub fn sound_in_use(sound: Sound, status: &Status) -> String {
     format!("{}, {} samples", kilohertz(sound.rate), block(sound, main))
 }
 
-/// The buffer sizes and sample rates. `main` is the main output's name.
-pub fn sound(sound: Sound, status: &Status, main: &str) -> Vec<Row> {
-    let mut rows = vec![Row::Title("Buffer")];
-    let slot = status.master.map(|m| &status.buses[m]);
-    let usual = Sound::default();
+/// The sizes a buffer can have, with what one does. `slot` is the device that has to allow them, with its name.
+fn sizes(
+    sound: Sound,
+    slot: Option<(&SlotStatus, &str)>,
+    chosen: Option<u32>,
+    detail: impl Fn(u32, String) -> String,
+    act: impl Fn(u32) -> Act,
+) -> (Vec<Row>, bool) {
     let mut limited = false;
-    for buffer in Sound::BUFFERS {
-        let new = Sound { buffer, ..sound };
+    let row = |buffer: u32| {
         let text = format!("{buffer} samples");
         // a device may allow only some sizes, or steps between them: a fifth more or less is near enough
-        let allowed = slot.filter(|s| s.blocks[1] > 0).is_none_or(|s| {
-            let wanted = new.frames_at(s.rate);
-            wanted.abs_diff(wanted.clamp(s.blocks[0], s.blocks[1])) * 5 <= wanted
+        let unable = slot.filter(|(s, _)| {
+            let wanted = Sound { buffer, ..sound }.frames_at(s.rate);
+            s.blocks[1] > 0 && wanted.abs_diff(wanted.clamp(s.blocks[0], s.blocks[1])) * 5 > wanted
         });
-        if !allowed {
+        if let Some((_, name)) = unable {
             limited = true;
-            rows.push(Row::Off { text, detail: format!("Not with {main}") });
-            continue;
+            return Row::Off { text, detail: format!("Not with {name}") };
         }
         let ms = buffer as f32 / sound.rate as f32 * 1000.0;
         let ms = if ms < 9.95 { format!("{ms:.1} ms") } else { format!("{ms:.0} ms") };
-        let detail = if buffer == usual.buffer { format!("Usual, {ms}") } else { ms };
-        rows.push(item(text, detail, buffer == sound.buffer, Act::Sound(new)));
+        item(text, detail(buffer, ms), chosen == Some(buffer), act(buffer))
+    };
+    (Sound::BUFFERS.map(row).into(), limited)
+}
+
+/// The devices that run, the main output first, then other outputs. Each is there once, whatever uses it.
+fn running(status: &Status) -> Vec<(&str, &SlotStatus)> {
+    let main = status.master.map(|m| &status.buses[m]);
+    let mut all: Vec<(&str, &SlotStatus)> = vec![];
+    for slot in main
+        .into_iter()
+        .chain(&status.buses)
+        .chain(&status.sources)
+        .chain(&status.sends)
+        .chain(&status.returns)
+        .filter(|s| s.rate > 0)
+    {
+        if let Some(id) = slot.device.as_deref().filter(|id| all.iter().all(|(i, _)| i != id)) {
+            all.push((id, slot));
+        }
     }
-    rows.push(Row::Note(if limited {
-        format!("{main} can't use the other sizes. It takes the nearest one it can.")
-    } else {
-        "Smaller means less delay, but sound may crackle if the computer is busy.".into()
+    all
+}
+
+const SMALLER: &str = "Smaller means less delay, but sound may crackle if the computer is busy.";
+
+fn limits(name: &str) -> String {
+    format!("{name} can't use the other sizes. It takes the nearest one it can.")
+}
+
+/// The buffer sizes, the devices and the sample rates. `main` is the main output's name.
+pub fn sound(layout: &Layout, status: &Status, main: &str) -> Vec<Row> {
+    let sound = layout.sound;
+    let usual = Sound::default();
+    let devices = running(status);
+    let own = |s: &SlotStatus| s.device.as_ref().and_then(|id| layout.buffers.get(id)).copied();
+    // one with its own size doesn't limit that of the others
+    let slot = status.master.map(|m| &status.buses[m]).filter(|s| own(s).is_none());
+    let detail = |buffer, ms| if buffer == usual.buffer { format!("Usual, {ms}") } else { ms };
+    let act = |buffer| Act::Sound(Sound { buffer, ..sound });
+    let (sizes, limited) = sizes(sound, slot.map(|s| (s, main)), Some(sound.buffer), detail, act);
+    let mut rows = vec![Row::Title("Buffer of all devices")];
+    rows.extend(sizes);
+    rows.push(Row::Note(if limited { limits(main) } else { SMALLER.into() }));
+    if !devices.is_empty() {
+        rows.extend([Row::Break, Row::Title("Devices in use")]);
+    }
+    rows.extend(devices.into_iter().map(|(id, slot)| Row::Open {
+        text: slot.name.clone(),
+        detail: own(slot).map_or("As above".into(), |b| format!("Own, {b} samples")),
+        own: own(slot).is_some(),
+        act: Act::Buffers(Some(id.into())),
     }));
     rows.push(Row::Line);
     rows.push(Row::Title("Sample rate"));
@@ -287,6 +383,47 @@ pub fn sound(sound: Sound, status: &Status, main: &str) -> Vec<Row> {
     rows
 }
 
+/// Said of a chosen output that isn't there
+pub const GONE: &str = "Not connected";
+
+/// The buses that can be the main output.
+pub fn main_output(layout: &Layout, status: &Status) -> Vec<Row> {
+    let gone = |b: usize| status.buses[b].problem.is_some() && status.buses[b].rate == 0;
+    let mut rows = vec![
+        Row::Title("Main output"),
+        item("Automatic", "First one connected", layout.main.is_none(), Act::Main(None)),
+    ];
+    rows.extend(layout.buses.iter().filter(|b| b.goes.is_physical()).map(|b| {
+        let detail = if gone(b.index) { GONE } else { &status.buses[b.index].name };
+        item(&b.name, detail, layout.main == Some(b.index), Act::Main(Some(b.index)))
+    }));
+    let name = |b: usize| layout.bus(b).map(|b| b.name.as_str());
+    let instead = layout.main.filter(|m| gone(*m) && status.master != Some(*m));
+    rows.push(Row::Note(match (instead.and_then(name), status.master.and_then(name)) {
+        (Some(chosen), Some(other)) => format!("{other} is used until {chosen} is back."),
+        _ => "It has the least delay, as the mixer follows it. Changing it stops all sound for a moment.".into(),
+    }));
+    rows
+}
+
+/// The buffer sizes of one device, or None if it doesn't run any more.
+pub fn buffers(layout: &Layout, status: &Status, device: &str) -> Option<Vec<Row>> {
+    let (_, slot) = running(status).into_iter().find(|(id, _)| *id == device)?;
+    let own = layout.buffers.get(device).copied();
+    let act = |buffer| Act::Buffer(device.into(), buffer);
+    let (sizes, limited) = sizes(layout.sound, Some((slot, &slot.name)), own, |_, ms| ms, |buffer| act(Some(buffer)));
+    let mut rows = vec![Row::Back(format!("Buffer of {}", slot.name), Act::Buffers(None)), Row::Break];
+    rows.push(item("As all devices", format!("{} samples", layout.sound.buffer), own.is_none(), act(None)));
+    rows.extend(sizes);
+    let main = status.master.is_some_and(|m| status.buses[m].device.as_deref() == Some(device));
+    rows.push(Row::Note(match (limited, main) {
+        (true, _) => limits(&slot.name),
+        (_, true) => "The mixer follows this device, so its size counts for the delay of everything.".into(),
+        _ => SMALLER.into(),
+    }));
+    Some(rows)
+}
+
 /// What can be done with an input or a bus.
 pub fn strip(layout: &Layout, fader: Fader, label: impl Fn(&SourcePlace) -> String) -> Vec<Row> {
     let mut rows = vec![item("Rename", "", false, Act::Rename)];
@@ -302,8 +439,7 @@ pub fn strip(layout: &Layout, fader: Fader, label: impl Fn(&SourcePlace) -> Stri
                 }
             }
         }
-        // Windows always plays an application directly
-        Fader::Input(i) if cfg!(target_os = "macos") => {
+        Fader::Input(i) => {
             let sources = layout.input(i).into_iter().flat_map(|i| &i.sources);
             rows.extend(sources.filter(|s| matches!(s.from, From::App(_))).map(|s| {
                 item(format!("Also play {} directly", label(s)), "", s.direct, Act::Direct(s.index, !s.direct))
@@ -356,6 +492,7 @@ mod tests {
                 name: format!("Input {index}"),
                 channels: 2,
                 sources,
+                detour: Default::default(),
                 plugins: vec![],
             }
         };
@@ -411,6 +548,7 @@ mod tests {
             channels: 2,
             goes: Goes::Device(d.into()),
             outputs: vec![],
+            detour: Default::default(),
             plugins: vec![],
         };
         let devices = [device("4", "Speakers", 0, false), device("1", "Mic", 1, false)];
@@ -466,6 +604,7 @@ mod tests {
             channels: 2,
             goes: Goes::Device("asio:1".into()),
             outputs: vec![],
+            detour: Default::default(),
             plugins: vec![],
         };
         let place = Layout { buses: vec![bus.clone()], ..Default::default() };
@@ -481,6 +620,9 @@ mod tests {
     fn sound_settings_say_what_the_main_output_can_do() {
         let mut status = Status { buses: vec![SlotStatus::default(); 2], ..Default::default() };
         let usual = Sound::default();
+        let sound = |sound: Sound, status: &Status, main: &str| {
+            super::sound(&Layout { sound, ..Default::default() }, status, main)
+        };
         assert_eq!(sound_in_use(usual, &status), "48 kHz, 480 samples");
         let chosen = |rows: &[Row]| -> Vec<String> {
             let on = |r: &Row| matches!(r, Row::Item { chosen: true, .. });
@@ -491,6 +633,8 @@ mod tests {
         };
         let rows = sound(usual, &status, "Speakers");
         assert_eq!(chosen(&rows), ["480 samples", "48 kHz"]);
+        assert!(rows.contains(&item("32 samples", "0.7 ms", false, Act::Sound(Sound { buffer: 32, ..usual }))));
+        assert!(rows.contains(&item("64 samples", "1.3 ms", false, Act::Sound(Sound { buffer: 64, ..usual }))));
         assert!(rows.contains(&item("128 samples", "2.7 ms", false, Act::Sound(Sound { buffer: 128, ..usual }))));
         assert!(rows.contains(&item("480 samples", "Usual, 10 ms", true, Act::Sound(usual))));
         let off = |rows: &[Row]| rows.iter().filter(|r| matches!(r, Row::Off { .. })).count();
@@ -500,20 +644,125 @@ mod tests {
         status.master = Some(1);
         (status.buses[1].rate, status.buses[1].block, status.buses[1].blocks) = (48_000, 480, [480, 480]);
         let rows = sound(usual, &status, "Speakers");
-        assert_eq!((off(&rows), chosen(&rows)), (3, vec!["480 samples".into(), "48 kHz".into()]));
+        assert_eq!((off(&rows), chosen(&rows)), (6, vec!["480 samples".into(), "48 kHz".into()]));
         assert!(rows.contains(&Row::Off { text: "128 samples".into(), detail: "Not with Speakers".into() }));
         // the usual size is a little longer at 44.1 kHz, which mustn't take it away
         let slow = Sound { rate: 44_100, buffer: 480 };
-        assert_eq!(off(&sound(slow, &status, "Speakers")), 3);
+        assert_eq!(off(&sound(slow, &status, "Speakers")), 6);
         assert_eq!(sound_in_use(slow, &status), "44.1 kHz, 441 samples");
         // steps of 48 from 144 on
         (status.buses[1].block, status.buses[1].blocks) = (144, [144, 480]);
         let small = Sound { buffer: 128, ..usual };
-        assert_eq!(off(&sound(small, &status, "Speakers")), 1);
+        assert_eq!(off(&sound(small, &status, "Speakers")), 4);
         assert_eq!(sound_in_use(small, &status), "48 kHz, 144 samples");
 
         status.cables = Some("old driver".into());
         assert!(!sound(usual, &status, "x").contains(&Row::Problem("old driver".into())));
         assert!(sound(slow, &status, "x").contains(&Row::Problem("old driver".into())));
+    }
+    #[test]
+    fn devices_have_their_own_sizes() {
+        let slot = |id: &str, name: &str, blocks| SlotStatus {
+            device: Some(id.into()),
+            name: name.into(),
+            rate: 48_000,
+            blocks,
+            ..Default::default()
+        };
+        let status = Status {
+            // twice the same, and one that isn't there
+            sources: vec![slot("mic", "Mic", [15, 4096]), slot("mic", "Mic", [15, 4096]), SlotStatus::default()],
+            buses: vec![slot("tv", "TV", [480, 480]), slot("out", "Speakers", [15, 4096])],
+            master: Some(1),
+            ..Default::default()
+        };
+        let mut layout = Layout { buffers: [("out".to_owned(), 64)].into(), ..Default::default() };
+        let rows = sound(&layout, &status, "Speakers");
+        let open: Vec<_> = rows
+            .iter()
+            .filter_map(|r| if let Row::Open { text, detail, .. } = r { Some((&**text, &**detail)) } else { None })
+            .collect();
+        assert_eq!(open, [("Speakers", "Own, 64 samples"), ("TV", "As above"), ("Mic", "As above")]);
+
+        let chosen = |rows: &[Row]| -> Vec<Act> {
+            let on = |r: &Row| if let Row::Item { chosen: true, act, .. } = r { Some(act.clone()) } else { None };
+            rows.iter().filter_map(on).collect()
+        };
+        let note = |rows: &[Row]| if let Some(Row::Note(text)) = rows.last() { text.clone() } else { "".into() };
+        let rows = buffers(&layout, &status, "out").unwrap();
+        assert_eq!(chosen(&rows), [Act::Buffer("out".into(), Some(64))]);
+        assert!(note(&rows).contains("follows this device"));
+        let rows = buffers(&layout, &status, "tv").unwrap();
+        assert_eq!(chosen(&rows), [Act::Buffer("tv".into(), None)]);
+        assert_eq!(rows.iter().filter(|r| matches!(r, Row::Off { .. })).count(), 6);
+        assert!(note(&rows).starts_with("TV can't"));
+        assert_eq!(note(&buffers(&layout, &status, "mic").unwrap()), SMALLER);
+        assert_eq!(buffers(&layout, &status, "gone"), None);
+
+        // a main output with one size limits the others only while it has no own
+        let status = Status { master: Some(0), ..status };
+        let off =
+            |layout: &Layout| sound(layout, &status, "TV").iter().filter(|r| matches!(r, Row::Off { .. })).count();
+        assert_eq!(off(&layout), 6);
+        layout.buffers.insert("tv".into(), 480);
+        assert_eq!(off(&layout), 0);
+    }
+    #[test]
+    fn the_main_output_can_be_chosen() {
+        let bus = |index, name: &str, goes| BusPlace {
+            index,
+            id: name.into(),
+            number: 1,
+            name: name.into(),
+            channels: 2,
+            goes,
+            outputs: vec![],
+            detour: Default::default(),
+            plugins: vec![],
+        };
+        let device = || Goes::Device("x".into());
+        let slot = |name: &str| SlotStatus { name: name.into(), rate: 48_000, ..Default::default() };
+        let mut layout = Layout {
+            buses: vec![
+                bus(0, "Speakers", device()),
+                bus(1, "Call", Goes::Virtual { microphone: true, daw: false }),
+                bus(2, "Studio", device()),
+            ],
+            ..Default::default()
+        };
+        let mut status =
+            Status { buses: vec![slot("Built-in"), slot(""), slot("Card")], master: Some(0), ..Default::default() };
+        let act = |b| Act::Main(Some(b));
+        let rows = main_output(&layout, &status);
+        assert_eq!(rows[1], item("Automatic", "First one connected", true, Act::Main(None)));
+        assert_eq!(rows[2..4], [item("Speakers", "Built-in", false, act(0)), item("Studio", "Card", false, act(2))]);
+        assert!(matches!(&rows[4..], [Row::Note(text)] if text.contains("least delay")));
+
+        layout.main = Some(2);
+        (status.buses[2].rate, status.buses[2].problem) = (0, Some("not connected".into()));
+        let rows = main_output(&layout, &status);
+        assert_eq!(
+            rows[3..],
+            [item("Studio", GONE, true, act(2)), Row::Note("Speakers is used until Studio is back.".into())]
+        );
+    }
+
+    #[test]
+    fn an_end_of_an_insert_goes_to_a_device_or_nothing() {
+        let devices = [device("m", "Mic", 2, false), device("s", "Speakers", 0, false), device("o", "Ours", 2, true)];
+        let mut layout = layout(&[&[From::Tone(1.0)]]);
+        let texts = |layout: &Layout, end: Fader| -> Vec<(String, bool)> {
+            let rows = super::end(layout, end, &devices, String::new).into_iter();
+            rows.filter_map(|r| if let Row::Item { text, chosen, .. } = r { Some((text, chosen)) } else { None })
+                .collect()
+        };
+        let row = |text: &str, chosen| (text.to_owned(), chosen);
+        let (send, back) = (Fader::Send(Strip::Input(0)), Fader::Return(Strip::Input(0)));
+        assert_eq!(texts(&layout, send), [row("Default output", false), row("Speakers", false), row("Nothing", true)]);
+        assert_eq!(texts(&layout, back), [row("Default input", false), row("Mic", false), row("Nothing", true)]);
+        layout.inputs[0].detour.output = Some("Speakers".into());
+        layout.inputs[0].detour.input = Some("Gone".into());
+        assert_eq!(texts(&layout, send)[1..], [row("Speakers", true), row("Nothing", false)]);
+        assert_eq!(texts(&layout, back)[2..], [row("Gone", true), row("Nothing", false)]);
     }
 }

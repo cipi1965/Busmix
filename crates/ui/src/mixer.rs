@@ -30,6 +30,9 @@ pub enum Fader {
     Input(usize),
     Bus(usize),
     Source(usize),
+    /// The ends of a strip's insert
+    Send(Strip),
+    Return(Strip),
 }
 
 impl Drag {
@@ -44,21 +47,23 @@ impl Fader {
             Fader::Input(i) => &controls.inputs[i].level,
             Fader::Bus(b) => &controls.buses[b].level,
             Fader::Source(s) => &controls.sources[s],
+            Fader::Send(s) => &s.detour(controls).send,
+            Fader::Return(s) => &s.detour(controls).back,
         }
     }
-    /// Where it goes. Sources only go to their input.
+    /// Where it goes. Sources only go to their input, and the ends of an insert to what they're connected to.
     pub fn routes(self, controls: &Controls) -> Option<&Routes> {
         match self {
             Fader::Input(i) => Some(&controls.inputs[i].routes),
             Fader::Bus(b) => Some(&controls.buses[b].routes),
-            Fader::Source(_) => None,
+            Fader::Source(_) | Fader::Send(_) | Fader::Return(_) => None,
         }
     }
     pub fn routed(self, controls: &Controls, to: usize) -> bool {
         match self {
             Fader::Input(i) => controls.inputs[i].routed(to),
             Fader::Bus(b) => controls.buses[b].routed(to),
-            Fader::Source(_) => false,
+            Fader::Source(_) | Fader::Send(_) | Fader::Return(_) => false,
         }
     }
     /// Sends it to a bus, or stops that. A bus isn't sent where it would come back from.
@@ -68,14 +73,14 @@ impl Fader {
             Fader::Bus(b) => {
                 controls.send_bus(b, to, on);
             }
-            Fader::Source(_) => {}
+            Fader::Source(_) | Fader::Send(_) | Fader::Return(_) => {}
         }
     }
     pub fn strip(self) -> Option<Strip> {
         match self {
             Fader::Input(i) => Some(Strip::Input(i)),
             Fader::Bus(b) => Some(Strip::Bus(b)),
-            Fader::Source(_) => None,
+            Fader::Source(_) | Fader::Send(_) | Fader::Return(_) => None,
         }
     }
     /// For element IDs
@@ -84,6 +89,10 @@ impl Fader {
             Fader::Input(i) => format!("input-{i}"),
             Fader::Bus(b) => format!("bus-{b}"),
             Fader::Source(s) => format!("source-{s}"),
+            Fader::Send(Strip::Input(i)) => format!("send-input-{i}"),
+            Fader::Send(Strip::Bus(b)) => format!("send-bus-{b}"),
+            Fader::Return(Strip::Input(i)) => format!("return-input-{i}"),
+            Fader::Return(Strip::Bus(b)) => format!("return-bus-{b}"),
         }
     }
 }
@@ -104,10 +113,10 @@ pub enum Held {
     Route(Fader, usize, f32),
     /// The level of a crossing on the way to a bus or a device, by its channels, and what it was
     Cell(Fader, End, (usize, usize), f32),
-    /// A setting of an input's effects
-    Dial(usize, Dial),
-    /// A point of an input's equalizer
-    Point(usize, Band),
+    /// A setting of a strip's effects
+    Dial(Strip, Dial),
+    /// A point of a strip's equalizer
+    Point(Strip, Band),
     /// A plugin in its list, by key
     Plugin(u64),
 }
@@ -130,17 +139,23 @@ pub enum List {
     Outputs(Option<usize>),
     /// Buffer and sample rate
     Sound,
+    /// The buses that can be the main output
+    Main,
     /// Who may set the mixer from elsewhere
     Remote,
     /// Not a list, but it opens and closes like one
-    Effects(usize),
+    Effects(Strip),
     /// The plugins of an input or a bus
     Plugins(Fader),
     /// Those that can be added there
     Picker(Fader),
     /// Which channels of an input or a bus go where
     Matrix(Fader),
-    /// Which channels of its device a source or a bus has
+    /// Where a strip's sound goes out and comes back
+    Insert(Strip),
+    /// The devices for an end of that
+    End(Fader),
+    /// Which channels of its device a source or a bus has, or an end of an insert
     Channels(Fader),
 }
 
@@ -148,6 +163,8 @@ pub struct Menu {
     pub list: List,
     /// None until they're known
     pub found: Option<(Vec<Device>, Vec<App>)>,
+    /// The device whose buffer sizes are shown instead of those of all
+    pub device: Option<String>,
     pub focus: FocusHandle,
     /// What had the keyboard before
     before: Option<FocusHandle>,
@@ -183,7 +200,9 @@ pub struct Mixer {
     pub dragged: bool,
     /// The levels in the open effects panel
     pub shown: Shown,
-    /// The band whose numbers are marked there
+    /// The levels in the open panel of an insert: out and back, in dB
+    pub ends: [f32; 2],
+    /// The band whose settings are shown there
     pub band: Band,
     /// Scrolled so far, less than a step
     pub scrolled: f32,
@@ -213,9 +232,9 @@ fn route_decibels(position: f32) -> f32 {
     Level::MIN_DB * (1.0 - position.clamp(0.0, 1.0).powf(1.0 / 1.6))
 }
 
-/// An app that isn't open is nothing to worry about.
+/// An app that isn't open is nothing to worry about, nor is a DAW.
 pub fn is_waiting(slot: &SlotStatus) -> bool {
-    slot.problem.as_ref().is_some_and(|p| p.starts_with("not running"))
+    slot.problem.as_ref().is_some_and(|p| p.starts_with("not running") || p.starts_with("no program"))
 }
 
 /// What isn't working, such as "Headphones: not connected".
@@ -224,7 +243,13 @@ pub fn problems(session: &Session) -> Vec<String> {
     let (layout, status) = (session.layout(), session.status());
     let inputs = layout.inputs.iter().flat_map(|i| i.sources.iter().map(|s| (&i.name, &status.sources[s.index])));
     let buses = layout.buses.iter().map(|b| (&b.name, &status.buses[b.index]));
-    let wrong = inputs.chain(buses).filter(|(_, slot)| !is_waiting(slot));
+    let detours = layout.inputs.iter().map(|i| (&i.name, Strip::Input(i.index)));
+    let detours = detours.chain(layout.buses.iter().map(|b| (&b.name, Strip::Bus(b.index))));
+    let on = |s: &Strip| s.detour(session.controls()).on.load(Relaxed);
+    let detours = detours
+        .filter(|(_, s)| on(s))
+        .flat_map(|(name, s)| [&status.sends[s.place()], &status.returns[s.place()]].map(|slot| (name, slot)));
+    let wrong = inputs.chain(buses).chain(detours).filter(|(_, slot)| !is_waiting(slot));
     wrong.filter_map(|(name, slot)| slot.problem.as_ref().map(|p| format!("{name}: {p}"))).collect()
 }
 
@@ -271,7 +296,8 @@ impl Mixer {
             drag: None,
             dragged: false,
             shown: Shown::default(),
-            band: Band::Mid,
+            ends: [Level::MIN_DB; 2],
+            band: Band::HighMid,
             scrolled: 0.0,
             #[cfg(any(test, feature = "pictures"))]
             pretend: None,
@@ -323,22 +349,32 @@ impl Mixer {
             self.remote.look();
         }
         self.outputs_scroll = ScrollHandle::new();
-        self.menu = Some(Menu { list, found: None, focus, before });
+        self.menu = Some(Menu { list, found: None, device: None, focus, before });
         self.problem = None;
         if let List::Picker(_) = list {
             self.picker = Some(Picker::new(window, cx));
             self.session.look_for_plugins(false);
         }
+        if let List::Insert(_) = list {
+            self.ends = [Level::MIN_DB; 2];
+        }
         if matches!(
             list,
-            List::Sound | List::Remote | List::Plugins(_) | List::Picker(_) | List::Matrix(_) | List::Channels(_)
+            List::Sound
+                | List::Main
+                | List::Remote
+                | List::Plugins(_)
+                | List::Picker(_)
+                | List::Matrix(_)
+                | List::Insert(_)
+                | List::Channels(_)
         ) {
             cx.notify();
             return;
         }
-        if let List::Effects(input) = list {
+        if let List::Effects(strip) = list {
             self.shown = Shown::default();
-            self.shown.update(&self.session.controls().inputs[input].effects, 0.0);
+            self.shown.update(strip.effects(self.session.controls()), 0.0);
             cx.notify();
             return;
         }
@@ -374,6 +410,13 @@ impl Mixer {
         }
     }
 
+    /// One step back: to the panel a list belongs to, if it does.
+    pub fn leave_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.leave_end(window, cx) {
+            self.close_menu(window, cx);
+        }
+    }
+
     pub fn key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let menu = self.menu.is_some();
         if self.pick_with(e.keystroke.key.as_str(), window, cx) {
@@ -385,7 +428,7 @@ impl Mixer {
             "tab" => window.focus_next(cx),
             "down" if menu => window.focus_next(cx),
             "up" if menu => window.focus_prev(cx),
-            "escape" if menu => self.close_menu(window, cx),
+            "escape" if menu => self.leave_menu(window, cx),
             _ => return,
         }
         cx.stop_propagation();
@@ -396,7 +439,7 @@ impl Mixer {
         let name = match fader {
             Fader::Input(i) => layout.input(i).map(|i| i.name.clone()),
             Fader::Bus(b) => layout.bus(b).map(|b| b.name.clone()),
-            Fader::Source(_) => None,
+            _ => None,
         };
         let Some(name) = name else { return };
         let field = cx.new(|cx| Field::new(&name, "Name", window, cx));
@@ -408,7 +451,7 @@ impl Mixer {
                 this.problem = match fader {
                     Fader::Input(i) => this.session.rename_input(i, new),
                     Fader::Bus(b) => this.session.rename_bus(b, new),
-                    Fader::Source(_) => Ok(()),
+                    _ => Ok(()),
                 }
                 .err();
             }
@@ -503,9 +546,34 @@ impl Mixer {
             cx.notify();
             return;
         }
+        if let (Act::End(device), List::End(end)) = (&act, list) {
+            let connected = self.connect_end(end, device.clone());
+            self.leave_end(window, cx);
+            self.problem = connected.err();
+            return;
+        }
         if let Act::Sound(sound) = act {
             // to try several while listening
             self.problem = self.session.set_sound(sound).err();
+            cx.notify();
+            return;
+        }
+        if let Act::Buffer(device, buffer) = act {
+            self.problem = self.session.set_buffer(&device, buffer).err();
+            cx.notify();
+            return;
+        }
+        if let Act::Main(bus) = act {
+            self.problem = self.session.set_main(bus).err();
+            cx.notify();
+            return;
+        }
+        if let Act::Buffers(device) = act {
+            if let Some(menu) = &mut self.menu {
+                menu.device = device;
+                // what was pressed is gone
+                window.focus(&menu.focus, cx);
+            }
             cx.notify();
             return;
         }
@@ -573,14 +641,27 @@ impl Mixer {
             let slot = &mut self.status.buses[0];
             (slot.name, slot.channels, slot.problem) = ("DeckLink Duo 2".into(), outputs, None);
             slot.using = if using.is_empty() { vec![1, 2] } else { using };
+            (slot.device, slot.rate) = (Some("decklink".into()), 48_000);
+            let ends = [&mut self.status.sends, &mut self.status.returns];
+            for slot in ends.into_iter().flatten().filter(|s| !s.unused) {
+                (slot.name, slot.channels, slot.problem) = ("UMC404 HD".into(), 4, None);
+                slot.using = vec![3, 4];
+            }
         }
         self.layout = self.session.layout();
         self.plugins = self.session.plugin_status();
         self.remote.update();
-        if let Some(List::Effects(input)) = self.menu.as_ref().map(|m| m.list) {
-            self.shown.update(&self.session.controls().inputs[input].effects, fall);
+        if let Some(List::Effects(strip)) = self.menu.as_ref().map(|m| m.list) {
+            self.shown.update(strip.effects(self.session.controls()), fall);
         }
         let controls = self.session.controls();
+        if let Some(List::Insert(strip)) = self.menu.as_ref().map(|m| m.list) {
+            let detour = strip.detour(controls);
+            for (shown, level) in self.ends.iter_mut().zip([&detour.send, &detour.back]) {
+                let peak = level.take_peaks().into_iter().fold(0.0, f32::max);
+                *shown = (20.0 * peak.log10()).max(*shown - fall).clamp(Level::MIN_DB, Level::MAX_DB);
+            }
+        }
         let levels = controls.inputs.iter().map(|s| &s.level).chain(controls.buses.iter().map(|b| &b.level));
         for (shown, level) in self.meters.iter_mut().zip(levels) {
             for (shown, peak) in shown.iter_mut().zip(level.take_peaks()) {
@@ -592,12 +673,15 @@ impl Mixer {
         match fader {
             Fader::Input(i) => self.meters[i],
             Fader::Bus(b) => self.meters[INPUTS + b],
-            Fader::Source(_) => [Level::MIN_DB; CHANNELS],
+            _ => [Level::MIN_DB; CHANNELS],
         }
     }
 
     pub fn report(&self) {
-        let slots = || self.status.sources.iter().chain(&self.status.buses);
+        let slots = || {
+            let Status { sources, buses, sends, returns, .. } = &self.status;
+            sources.iter().chain(buses).chain(sends).chain(returns)
+        };
         println!("{}", self.timing.report());
         println!("audio glitches: {}", slots().map(|s| s.glitches).sum::<u64>());
     }
@@ -691,10 +775,10 @@ impl Mixer {
                 self.set_cell(from, to, at, Cell { on, db: if on { db } else { before } });
                 self.dragged = true;
             }
-            Held::Dial(input, dial) => dial.set_position(&self.controls().inputs[input].effects, across),
+            Held::Dial(strip, dial) => dial.set_position(strip.effects(self.controls()), across),
             // counted from the top
             Held::Plugin(key) => self.session.move_plugin(key, (-up).round().max(0.0) as usize),
-            Held::Point(input, band) => band.move_to(&self.controls().inputs[input].effects, across, up),
+            Held::Point(strip, band) => band.move_to(strip.effects(self.controls()), across, up),
         }
         cx.notify();
     }
@@ -874,6 +958,66 @@ mod tests {
             cx.simulate_keystrokes("left");
         }
         assert!(route(cx, tone, 1).0 && (route(cx, tone, 1).1 + 59.0).abs() < 0.01);
+    }
+
+    #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "GPUI knows where things are only in debug builds")]
+    fn an_insert_is_set_in_its_panel(cx: &mut TestAppContext) {
+        let (view, cx) = open(None, cx);
+        let detour = |cx: &mut VisualTestContext| config(&view, cx).inputs[0].detour.clone();
+        let list = |cx: &mut VisualTestContext| read(&view, cx, |m| m.menu.as_ref().map(|m| m.list));
+        let strip = Strip::Input(0);
+        assert!(cx.debug_bounds("insert-bus-1").is_some(), "buses have one too");
+        click(cx, "insert-input-0");
+        assert_eq!(list(cx), Some(List::Insert(strip)));
+        click(cx, "insert-daw");
+        click(cx, "insert-silent");
+        assert!(detour(cx).daw && detour(cx).silent && detour(cx).on);
+        assert!(cx.debug_bounds("device-send-input-0").is_none(), "there's no device to choose");
+        click(cx, "insert-on");
+        assert!(!detour(cx).on);
+        click(cx, "insert-on");
+        click(cx, "insert-dry");
+        click(cx, "insert-device");
+        assert_eq!(detour(cx), Default::default());
+
+        // its list leads back to it, whatever is chosen
+        for (end, device) in [(Fader::Send(strip), "a"), (Fader::Return(strip), "b")] {
+            click(cx, if device == "a" { "device-send-input-0" } else { "device-return-input-0" });
+            assert_eq!(list(cx), Some(List::End(end)));
+            view.update_in(cx, |m, window, cx| m.act(Act::End(Some(device.into())), "", window, cx));
+            assert_eq!(list(cx), Some(List::Insert(strip)));
+        }
+        read(&view, cx, |m| m.set_end_channels(Fader::Return(strip), &[3, 4]).unwrap());
+        let now = detour(cx);
+        assert_eq!((now.output.as_deref(), now.input.as_deref()), (Some("a"), Some("b")));
+        assert_eq!((now.outputs.len(), now.inputs), (0, vec![3, 4]));
+        click(cx, "device-return-input-0");
+        cx.simulate_keystrokes("escape");
+        assert_eq!(list(cx), Some(List::Insert(strip)));
+        view.update_in(cx, |m, window, cx| {
+            m.open_menu(List::End(Fader::Return(strip)), window, cx);
+            m.act(Act::End(None), "", window, cx)
+        });
+        assert_eq!((detour(cx).input, detour(cx).inputs.len()), (None, 0));
+
+        // the levels follow the mouse and the keys
+        cx.run_until_parked();
+        let slider = cx.debug_bounds("fader-send-input-0").expect("no level").center();
+        cx.simulate_mouse_down(slider, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(point(slider.x - px(500.), slider.y), MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(slider, MouseButton::Left, Modifiers::none());
+        assert_eq!(detour(cx).send, Level::MIN_DB);
+        assert_eq!(detour(cx).back, 0.0);
+
+        cx.simulate_keystrokes("escape");
+        assert_eq!(list(cx), None);
+        // with more channels it only says why it rests
+        view.update(cx, |m, _| m.session.set_channels(strip, 4)).unwrap();
+        cx.run_until_parked();
+        click(cx, "insert-input-0");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("insert-daw").is_none());
     }
 
     #[gpui::test]
@@ -1074,8 +1218,30 @@ mod tests {
         drag(cx, "point-Cut", 340. / 6., -50.);
         let now = input(cx).equalizer;
         assert!(now.cutting && (245.0..262.0).contains(&now.cut), "{now:?}");
-        click(cx, "band-Cut");
-        assert!(!input(cx).equalizer.cutting);
+        // moving it chose it, so its settings are below
+        click(cx, "switch-band");
+        click(cx, "kind-24 dB");
+        let now = input(cx).equalizer;
+        assert!(!now.cutting && now.cut_steep, "{now:?}");
+        assert!(cx.debug_bounds("dial-Gain(Cut)").is_none());
+        for (band, dial) in [
+            ("band-Low", "dial-Width(Low)"),
+            ("band-LowMid", "dial-Gain(LowMid)"),
+            ("band-HighCut", "dial-Frequency(HighCut)"),
+        ] {
+            click(cx, band);
+            drag(cx, dial, -400., 0.);
+        }
+        click(cx, "switch-band");
+        click(cx, "band-Low");
+        click(cx, "kind-Bell");
+        click(cx, "switch-band");
+        let now = input(cx).equalizer;
+        assert_eq!((now.low_q, now.low_mid_gain, now.high_cut), (0.3, -18.0, 1000.0));
+        assert!(now.high_cutting && !now.high_cut_steep && now.low_bell && !now.low_on && now.low_mid_on, "{now:?}");
+        // dragging its point switches it on again
+        drag(cx, "point-Low", 0., 20.);
+        assert!(input(cx).equalizer.low_on);
 
         click(cx, "effects-reset");
         assert_eq!(input(cx), Config::parse(SETUP).unwrap().inputs[0]);
@@ -1085,6 +1251,23 @@ mod tests {
         click(cx, "effects-equalizer-0");
         click(cx, "effects-close");
         assert!(read(&view, cx, |m| m.menu.is_none()));
+
+        // a bus has a limiter instead of the gate
+        let bus = |cx: &mut VisualTestContext| config(&view, cx).buses.swap_remove(0);
+        assert!(cx.debug_bounds("effects-gate-bus-0").is_none());
+        click(cx, "effects-limiter-bus-0");
+        assert!(cx.debug_bounds("switch-gate").is_none());
+        ["switch-equalizer", "switch-compressor", "switch-limiter"].into_iter().for_each(|s| click(cx, s));
+        drag(cx, "dial-Ceiling", -900., 0.);
+        drag(cx, "point-Low", 0., -140. / 6.);
+        let now = bus(cx);
+        assert!(now.equalizer.on && now.compressor.on && now.limiter.on);
+        assert_eq!(now.limiter.ceiling, -24.0);
+        assert!((now.equalizer.low_gain - 6.0).abs() < 0.3);
+        assert_eq!(input(cx), Config::parse(SETUP).unwrap().inputs[0], "the input is as it was");
+        click(cx, "effects-reset");
+        assert_eq!(bus(cx), Config::parse(SETUP).unwrap().buses[0]);
+        click(cx, "effects-close");
     }
 
     #[gpui::test]
@@ -1095,6 +1278,9 @@ mod tests {
         for (choice, rate, buffer) in [
             ("choice-128 samples", 48_000, 128),
             ("choice-96 kHz", 96_000, 128),
+            ("choice-32 samples", 96_000, 32),
+            ("choice-64 samples", 96_000, 64),
+            ("choice-128 samples", 96_000, 128),
             ("choice-44.1 kHz", 44_100, 128),
             ("choice-1024 samples", 44_100, 1024),
         ] {
@@ -1104,6 +1290,55 @@ mod tests {
         }
         cx.simulate_keystrokes("escape");
         assert!(read(&view, cx, |m| m.menu.is_none()));
+    }
+
+    #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "GPUI knows where things are only in debug builds")]
+    fn the_main_output_is_chosen_at_the_bottom(cx: &mut TestAppContext) {
+        let (view, cx) = open(None, cx);
+        click(cx, "main");
+        assert!(cx.debug_bounds("choice-First").is_none(), "virtual buses can't be it");
+        click(cx, "choice-Out");
+        assert_eq!(config(&view, cx).main.as_deref(), Some("out"));
+        assert!(read(&view, cx, |m| m.menu.is_some()), "it stays open");
+        click(cx, "choice-Automatic");
+        assert_eq!(config(&view, cx).main, None);
+        cx.simulate_keystrokes("escape");
+        assert!(read(&view, cx, |m| m.menu.is_none()));
+    }
+
+    #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "GPUI knows where things are only in debug builds")]
+    fn a_device_gets_its_own_buffer(cx: &mut TestAppContext) {
+        let (view, cx) = open(None, cx);
+        view.update(cx, |m, _| m.pretend = Some(2));
+        let own = |cx: &mut VisualTestContext| config(&view, cx).buffers.get("decklink").copied();
+        click(cx, "sound");
+        click(cx, "open-DeckLink Duo 2");
+        click(cx, "choice-64 samples");
+        assert_eq!(own(cx), Some(64));
+        assert_eq!(config(&view, cx).sound, busmix_io::Sound::default(), "that of all stays");
+        click(cx, "back");
+        assert!(cx.debug_bounds("back").is_none());
+        click(cx, "choice-96 samples");
+        assert_eq!((own(cx), config(&view, cx).sound.buffer), (Some(64), 96));
+        // with the keyboard, and back to that of all
+        click(cx, "open-DeckLink Duo 2");
+        cx.simulate_keystrokes("down down enter");
+        cx.simulate_event(gpui::KeyUpEvent { keystroke: gpui::Keystroke::parse("enter").unwrap() });
+        assert_eq!(own(cx), None);
+        // when it's gone, there's the list of all
+        view.update(cx, |m, cx| {
+            m.pretend = None;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("back").is_none());
+        click(cx, "choice-128 samples");
+        assert_eq!(config(&view, cx).sound.buffer, 128);
+        cx.simulate_keystrokes("escape");
+        click(cx, "sound");
+        assert!(cx.debug_bounds("back").is_none());
     }
 
     #[gpui::test]

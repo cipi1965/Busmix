@@ -29,6 +29,8 @@ struct Running {
     chains: rtrb::Consumer<Chain>,
     returned: rtrb::Producer<Chain>,
     seam: Seam,
+    /// The smallest block so far, or what the setup says
+    block: usize,
 }
 
 impl Lane {
@@ -38,11 +40,18 @@ impl Lane {
         let (chains, new) = rtrb::RingBuffer::new(1);
         let (old, returned) = rtrb::RingBuffer::new(2);
         let mut worker = Worker::new(memory, index, signal.clone());
-        let mut running = Running { rate, chain: vec![], chains: new, returned: old, seam: Seam::default() };
+        let mut running =
+            Running { rate, chain: vec![], chains: new, returned: old, seam: Seam::default(), block: buffer as usize };
         let run = move || {
             guard::real_time(buffer as f64 / rate as f64);
+            let mut told = running.block;
             loop {
                 worker.step(&mut running);
+                // the main output can have a buffer of its own; a few samples less make no difference
+                if running.block * 5 < told * 4 {
+                    told = running.block;
+                    guard::hurry(told as f64 / rate as f64);
+                }
                 running.take_chain();
             }
         };
@@ -81,6 +90,7 @@ impl Running {
 impl Work for Running {
     fn run(&mut self, audio: &mut [Frame], current: &AtomicU64) {
         let changed = self.take_chain();
+        self.block = self.block.min(audio.len());
         for stage in &self.chain {
             current.store(stage.key, Release);
             // no other lane has it

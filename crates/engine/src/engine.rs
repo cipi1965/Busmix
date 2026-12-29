@@ -1,10 +1,13 @@
-use crate::effects::Chain;
+use crate::detour::Detoured;
+use crate::effects::{Chain, Limiting};
 use crate::grid::{Gains, Grid};
 use crate::insert::{Insert, Inserted};
 use crate::matrix::Crossed;
 use crate::shared::{Drain, Feed, Output, Supply};
 use crate::tap::{Tap, add_part};
-use crate::{BUSES, CHANNELS, Controls, DEVICE_PAIRS, FEEDS, Frame, INPUTS, OUTPUTS, PAIRS, Receiver, SOURCES, Sender};
+use crate::{
+    BUSES, CHANNELS, Controls, DEVICE_PAIRS, FEEDS, Frame, INPUTS, OUTPUTS, PAIRS, Receiver, SOURCES, STRIPS, Sender,
+};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -24,6 +27,9 @@ enum Change {
     Bus(usize, Option<(usize, Tap)>),
     /// Inputs, then buses
     Insert(usize, Option<Box<dyn Insert>>),
+    /// Where the sound of those goes out, and where it comes back
+    Out(usize, Option<(usize, Tap)>),
+    Back(usize, Option<(usize, Tap)>),
 }
 
 /// A device's end of a link that the engine no longer uses. Drop it anywhere but on an audio thread.
@@ -78,6 +84,17 @@ impl Patch {
     pub fn bus_insert(&mut self, index: usize, insert: Option<Box<dyn Insert>>) -> Result<(), PatchError> {
         self.send(index < BUSES, Change::Insert(INPUTS + index, insert))
     }
+    /// Sets the output that a strip's sound goes out to before its plugins, and which of its channels: inputs come first,
+    /// then buses. Not while it has more than 2 channels.
+    pub fn detour_out(&mut self, strip: usize, to: Option<(usize, Tap)>) -> Result<(), PatchError> {
+        let valid = strip < STRIPS && to.is_none_or(|(output, _)| output < OUTPUTS);
+        self.send(valid, Change::Out(strip, to))
+    }
+    /// Sets the feed it comes back from. Without one, or while that has nothing, nothing can come back.
+    pub fn detour_back(&mut self, strip: usize, from: Option<(usize, Tap)>) -> Result<(), PatchError> {
+        let valid = strip < STRIPS && from.is_none_or(|(feed, _)| feed < FEEDS);
+        self.send(valid, Change::Back(strip, from))
+    }
     fn send(&mut self, valid: bool, change: Change) -> Result<(), PatchError> {
         while self.returned.pop().is_ok() {}
         if !valid {
@@ -105,7 +122,15 @@ pub struct Engine {
     /// The sources of each feed, a bit each
     members: Box<[u128]>,
     source_gains: [f32; SOURCES],
+    /// Of the inputs, then of the buses: their ways out and back, with the output and the feed
+    detours: Box<[Detoured]>,
+    outs: Box<[Option<(usize, Tap)>]>,
+    backs: Box<[Option<(usize, Tap)>]>,
+    /// The strips that each feed comes back to, a bit each
+    returns: Box<[u128]>,
+    /// Of the inputs, then of the buses
     effects: Box<[Chain]>,
+    limiters: Box<[Limiting]>,
     outputs: Box<[Option<Output>]>,
     /// The first output of each bus, then the second
     taps: Box<[Option<(usize, Tap)>]>,
@@ -145,7 +170,7 @@ impl Strip {
 }
 
 pub fn engine(rate: u32, controls: Arc<Controls>) -> (Engine, Patch) {
-    const CHANGES: usize = 2 * (FEEDS + SOURCES + INPUTS + OUTPUTS + TAPS + BUSES);
+    const CHANGES: usize = 2 * (FEEDS + SOURCES + INPUTS + OUTPUTS + TAPS + BUSES + 2 * STRIPS);
     let (change, changes) = rtrb::RingBuffer::new(CHANGES);
     // room for everything that can be on its way back
     let (returned, collect) = rtrb::RingBuffer::new(2 * CHANGES);
@@ -160,7 +185,12 @@ pub fn engine(rate: u32, controls: Arc<Controls>) -> (Engine, Patch) {
         sources: vec![None; SOURCES].into(),
         members: vec![0; FEEDS].into(),
         source_gains: [0.0; SOURCES],
-        effects: (0..INPUTS).map(|_| Chain::new(rate)).collect(),
+        detours: (0..STRIPS).map(|_| Detoured::new()).collect(),
+        outs: vec![None; STRIPS].into(),
+        backs: vec![None; STRIPS].into(),
+        returns: vec![0; FEEDS].into(),
+        effects: (0..INPUTS + BUSES).map(|_| Chain::new(rate)).collect(),
+        limiters: (0..BUSES).map(|_| Limiting::new(rate)).collect(),
         outputs: (0..OUTPUTS).map(|_| None).collect(),
         taps: vec![None; TAPS].into(),
         crossed: (0..BUSES).map(|_| Crossed::new()).collect(),
@@ -191,7 +221,7 @@ fn bits(mut set: u64) -> impl Iterator<Item = usize> {
     })
 }
 
-fn peaks(frames: &[Frame]) -> Frame {
+pub(crate) fn peaks(frames: &[Frame]) -> Frame {
     frames.iter().fold([0.0; 2], |p, f| [p[0].max(f[0].abs()), p[1].max(f[1].abs())])
 }
 
@@ -244,6 +274,19 @@ impl Engine {
                     Change::Bus(i, std::mem::replace(&mut self.taps[i], new))
                 }
                 Change::Insert(i, new) => Change::Insert(i, self.strips[i].insert.replace(new)),
+                Change::Out(i, new) => Change::Out(i, std::mem::replace(&mut self.outs[i], new)),
+                Change::Back(i, new) => {
+                    let old = std::mem::replace(&mut self.backs[i], new);
+                    if let Some((feed, _)) = old {
+                        self.returns[feed] &= !(1 << i);
+                        self.use_pairs(feed);
+                    }
+                    if let Some((feed, _)) = new {
+                        self.returns[feed] |= 1 << i;
+                        self.use_pairs(feed);
+                    }
+                    Change::Back(i, old)
+                }
             };
             let _ = self.returned.push(old);
         }
@@ -253,19 +296,29 @@ impl Engine {
     fn use_pairs(&mut self, feed: usize) {
         if let Some(from) = &mut self.feeds[feed] {
             let taps = self.sources.iter().flatten().filter(|s| s.1 == feed);
-            *from.used() = taps.fold(0, |used, s| used | s.2.used);
+            let backs = self.backs.iter().flatten().filter(|b| b.0 == feed);
+            *from.used() = taps.map(|s| s.2.used).chain(backs.map(|b| b.1.used)).fold(0, |used, u| used | u);
         }
     }
 
-    /// Mixes the sources of all feeds into their inputs. Returns the inputs that have any, a bit each.
+    /// Mixes the sources of all feeds into their inputs, and takes what comes back to strips. Returns the inputs that have any, a bit each.
     fn take_feeds(&mut self, frames: usize, now_ns: u64) -> u64 {
         let controls = &*self.controls;
         let mut live = 0u64;
-        for (from, members) in self.feeds.iter_mut().zip(&self.members) {
-            let Some(from) = from.as_mut().filter(|_| *members != 0) else { continue };
+        self.detours.iter_mut().for_each(Detoured::begin);
+        for ((from, members), returns) in self.feeds.iter_mut().zip(&self.members).zip(&self.returns) {
+            let Some(from) = from.as_mut().filter(|_| *members != 0 || *returns != 0) else { continue };
             let (pairs, used) = (from.pairs(), *from.used());
             let feed = &mut self.feed;
             from.run(frames, now_ns, feed, MAX_BLOCK);
+            let mut left = *returns;
+            while left != 0 {
+                let n = left.trailing_zeros() as usize;
+                left &= left - 1;
+                if let Some((_, tap)) = &self.backs[n] {
+                    self.detours[n].take(tap, feed, pairs, MAX_BLOCK, frames);
+                }
+            }
             let mut left = *members;
             while left != 0 {
                 let n = left.trailing_zeros() as usize;
@@ -324,6 +377,7 @@ impl Engine {
                 // jump: there is nothing to hear change
                 self.strips[i].reset();
                 self.effects[i].reset();
+                self.detours[i].rest(&strip.detour);
                 continue;
             }
             let state = &mut self.strips[i];
@@ -331,7 +385,11 @@ impl Engine {
             input.iter().for_each(|p| strip.effects.add_peak(peaks(&p[..frames])));
             self.effects[i].run(&strip.effects, input, frames);
             if let [pair] = input {
+                let goes = self.outs[i].is_some();
+                self.detours[i].run(&strip.detour, goes, self.rate, self.smoothing, &mut pair[..frames]);
                 state.insert.run(self.rate, &mut pair[..frames]);
+            } else {
+                self.detours[i].rest(&strip.detour);
             }
             let gain = if solo && !strip.solo.load(Relaxed) { 0.0 } else { strip.level.target() };
             for (n, pair) in input.iter().enumerate() {
@@ -377,6 +435,9 @@ impl Engine {
             // jump, should it be used again
             self.bus_gains[b] = 1.0;
             self.strips[INPUTS + b].reset();
+            self.effects[INPUTS + b].reset();
+            self.detours[INPUTS + b].rest(&self.controls.buses[b].detour);
+            self.limiters[b] = Limiting::new(self.rate);
             self.forget(b);
             self.mix[b].iter_mut().for_each(|p| p.fill([0.0; 2]));
         }
@@ -413,8 +474,14 @@ impl Engine {
         // taking an empty one's place costs no memory
         let mut whole = std::mem::take(&mut self.mix[b]);
         let mix = &mut whole[..state.pairs];
+        self.effects[INPUTS + b].run(&bus.effects, mix, frames);
+        let detour = &mut self.detours[INPUTS + b];
         if let [pair] = mix {
+            let goes = self.outs[INPUTS + b].is_some();
+            detour.run(&bus.detour, goes, self.rate, self.smoothing, &mut pair[..frames]);
             state.insert.run(self.rate, &mut pair[..frames]);
+        } else {
+            detour.rest(&bus.detour);
         }
         let (target, gain) = (bus.level.target(), &mut self.bus_gains[b]);
         if *gain != 1.0 || target != 1.0 {
@@ -430,6 +497,7 @@ impl Engine {
                 }
             }
         }
+        self.limiters[b].run(&bus.effects.limiter, mix, frames);
         for (n, pair) in mix.iter().enumerate() {
             bus.level.add_peaks(n, peaks(&pair[..frames]));
         }
@@ -467,6 +535,15 @@ impl Engine {
             tap.each(|from, to, sides, gain| {
                 if to < pairs {
                     add_part(&mix[from], out[to..].iter_mut().step_by(pairs), sides, |_| gain);
+                }
+            });
+        }
+        for (out_to, detour) in self.outs.iter().zip(&self.detours).filter(|(_, d)| d.sends) {
+            let Some((_, tap)) = out_to.as_ref().filter(|o| o.0 == output) else { continue };
+            used |= tap.used;
+            tap.each(|_, to, sides, gain| {
+                if to < pairs {
+                    add_part(detour.sent(), out[to..].iter_mut().step_by(pairs), sides, |_| gain);
                 }
             });
         }

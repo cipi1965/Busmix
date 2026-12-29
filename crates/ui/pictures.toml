@@ -10,6 +10,7 @@ gate = { on = true }
 id = "i2"
 name = "Guitar"
 to = ["speakers"]
+insert = { output = "UMC404 HD", outputs = [3, 4], input = "UMC404 HD", inputs = [3, 4], return = 3.0 }
 source = [{ from = { device = "UMC202 HD" }, channels = [2] }, { from = { tone = 440.0 } }]
 [[input]]
 id = "i3"

@@ -1,8 +1,9 @@
-use crate::{Compressor, Equalizer, Gate, Result, Shape, old};
+use crate::{Compressor, Equalizer, Gate, Limiter, Result, Shape, old};
 use busmix_engine::{BUSES, CHANNELS, Cell, Grid, INPUTS, Level, Matrix, SOURCES};
 use busmix_plugin_link::Kind;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::Ordering::Relaxed;
 
 /// Where audio comes from.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -46,11 +47,76 @@ impl Source {
     }
 }
 
+/// A strip's insert: its sound goes out after its effects, and what comes back goes on to its plugins.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Detour {
+    /// Otherwise the strip plays its own sound, though that still goes out
+    #[serde(skip_serializing_if = "is_on")]
+    pub on: bool,
+    /// It goes through a music program, which sees two devices or channels with the strip's name, not through a device
+    #[serde(skip_serializing_if = "is_default")]
+    pub daw: bool,
+    /// The device it goes out to: an ID or name, or `default`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+    /// Which of its channels, counted from 1. Without any, the usual ones.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub outputs: Vec<usize>,
+    /// The same for the way back
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub inputs: Vec<usize>,
+    /// How loud it goes out and comes back, in dB
+    #[serde(skip_serializing_if = "is_default")]
+    pub send: f32,
+    #[serde(rename = "return", skip_serializing_if = "is_default")]
+    pub back: f32,
+    /// Silence while nothing can come back, not the strip's own sound
+    #[serde(skip_serializing_if = "is_default")]
+    pub silent: bool,
+}
+
+impl Detour {
+    pub(crate) fn apply(&self, to: &busmix_engine::Detour) {
+        to.reset();
+        to.on.store(self.on, Relaxed);
+        to.silent.store(self.silent, Relaxed);
+        to.send.set_db(self.send);
+        to.back.set_db(self.back);
+        to.set_returns(self.daw || self.input.is_some());
+    }
+}
+
+impl Default for Detour {
+    fn default() -> Self {
+        Self {
+            on: true,
+            daw: false,
+            output: None,
+            outputs: vec![],
+            input: None,
+            inputs: vec![],
+            send: 0.0,
+            back: 0.0,
+            silent: false,
+        }
+    }
+}
+
+/// Added to a strip's ID for the devices that music programs see
+pub(crate) const SEND: &str = "-send";
+pub(crate) const RETURN: &str = "-return";
+
 /// The most a strip can have
 pub(crate) const PLUGINS: usize = 32;
 
 fn yes() -> bool {
     true
+}
+fn is_on(on: &bool) -> bool {
+    *on
 }
 fn two() -> usize {
     2
@@ -179,6 +245,8 @@ pub struct Input {
     pub equalizer: Equalizer,
     #[serde(default, skip_serializing_if = "is_default")]
     pub compressor: Compressor,
+    #[serde(default, rename = "insert", skip_serializing_if = "is_default")]
+    pub detour: Detour,
     #[serde(default, rename = "plugin", skip_serializing_if = "Vec::is_empty")]
     pub plugins: Vec<Plugin>,
     /// All mixed together
@@ -203,6 +271,7 @@ impl Input {
             gate: Gate::default(),
             equalizer: Equalizer::default(),
             compressor: Compressor::default(),
+            detour: Detour::default(),
             plugins: vec![],
             sources: vec![],
         }
@@ -250,6 +319,15 @@ pub struct Bus {
     /// Which of its channels go to which of theirs, where that's not as usual, by their IDs. Others are off.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub grids: BTreeMap<String, Vec<Crossing>>,
+    /// Its effects, in the order the sound goes through them. The limiter comes last, after the plugins and the fader.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub equalizer: Equalizer,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub compressor: Compressor,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub limiter: Limiter,
+    #[serde(default, rename = "insert", skip_serializing_if = "is_default")]
+    pub detour: Detour,
     /// What its sound goes through, before the fader
     #[serde(default, rename = "plugin", skip_serializing_if = "Vec::is_empty")]
     pub plugins: Vec<Plugin>,
@@ -273,6 +351,10 @@ impl Bus {
             to: vec![],
             levels: BTreeMap::new(),
             grids: BTreeMap::new(),
+            equalizer: Equalizer::default(),
+            compressor: Compressor::default(),
+            limiter: Limiter::default(),
+            detour: Detour::default(),
             plugins: vec![],
         }
     }
@@ -296,14 +378,17 @@ impl Default for Sound {
 
 impl Sound {
     pub const RATES: [u32; 3] = [44_100, 48_000, 96_000];
-    pub const BUFFERS: [u32; 4] = [128, 256, 480, 1024];
+    pub const BUFFERS: [u32; 7] = [32, 64, 96, 128, 256, 480, 1024];
 
     pub fn check(self) -> Result<()> {
         if !Self::RATES.contains(&self.rate) {
             return Err(format!("the sample rate can be {:?}, not {}", Self::RATES, self.rate));
         }
+        Self::check_buffer(self.buffer)
+    }
+    pub(crate) fn check_buffer(buffer: u32) -> Result<()> {
         let buffers = 32..=2048;
-        if buffers.contains(&self.buffer) { Ok(()) } else { Err(format!("the buffer can have {buffers:?} samples")) }
+        if buffers.contains(&buffer) { Ok(()) } else { Err(format!("the buffer can have {buffers:?} samples")) }
     }
     /// The size of a block that's as long at another rate
     pub fn frames_at(self, rate: u32) -> u32 {
@@ -313,15 +398,56 @@ impl Sound {
 
 /// A mixer setup, as in the configuration file.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "File", into = "File")]
 pub struct Config {
-    #[serde(default, skip_serializing_if = "is_default")]
     pub sound: Sound,
-    #[serde(default, rename = "input", skip_serializing_if = "Vec::is_empty")]
+    /// The buffers of devices that have their own, by the devices' IDs
+    pub buffers: BTreeMap<String, u32>,
+    /// The ID of the bus whose device is the clock for all others while it's connected
+    pub main: Option<String>,
     pub inputs: Vec<Input>,
-    /// The first one with a connected device is the clock for all others
-    #[serde(default, rename = "bus", skip_serializing_if = "Vec::is_empty")]
+    /// Without that one, the first with a connected device is the clock
     pub buses: Vec<Bus>,
+}
+
+/// How a [`Config`] is written.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct File {
+    #[serde(default, skip_serializing_if = "is_default")]
+    sound: FileSound,
+    #[serde(default, rename = "input", skip_serializing_if = "Vec::is_empty")]
+    inputs: Vec<Input>,
+    #[serde(default, rename = "bus", skip_serializing_if = "Vec::is_empty")]
+    buses: Vec<Bus>,
+}
+
+#[derive(PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct FileSound {
+    rate: u32,
+    buffer: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    main: Option<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    devices: BTreeMap<String, u32>,
+}
+impl Default for FileSound {
+    fn default() -> Self {
+        let Sound { rate, buffer } = Sound::default();
+        Self { rate, buffer, main: None, devices: BTreeMap::new() }
+    }
+}
+
+impl std::convert::From<File> for Config {
+    fn from(File { sound: FileSound { rate, buffer, main, devices }, inputs, buses }: File) -> Self {
+        Self { sound: Sound { rate, buffer }, buffers: devices, main, inputs, buses }
+    }
+}
+impl std::convert::From<Config> for File {
+    fn from(Config { sound: Sound { rate, buffer }, buffers, main, inputs, buses }: Config) -> Self {
+        Self { sound: FileSound { rate, buffer, main, devices: buffers }, inputs, buses }
+    }
 }
 
 /// An ID nothing had before: an application set to a removed device mustn't end up with another one.
@@ -373,6 +499,7 @@ impl Config {
 
     pub fn check(&self) -> Result<()> {
         self.sound.check()?;
+        self.buffers.values().try_for_each(|b| Sound::check_buffer(*b))?;
         let sources: usize = self.inputs.iter().map(|i| i.sources.len()).sum();
         for (n, most, what) in
             [(self.inputs.len(), INPUTS, "inputs"), (self.buses.len(), BUSES, "buses"), (sources, SOURCES, "sources")]
@@ -393,11 +520,24 @@ impl Config {
                 return Err(format!("the ID {id} is there twice"));
             }
         }
+        if let Some(main) = &self.main
+            && !self.buses.iter().any(|b| b.id == *main && b.device.is_some())
+        {
+            return Err(format!("the main output can't be {main}: there is no bus with that ID and a device"));
+        }
         for plugins in self.inputs.iter().map(|i| &i.plugins).chain(self.buses.iter().map(|b| &b.plugins)) {
             if plugins.len() > PLUGINS {
                 return Err(format!("{} plugins: there can be {PLUGINS} on a strip", plugins.len()));
             }
             plugins.iter().try_for_each(Plugin::check)?;
+        }
+        for (id, detour) in self.detours() {
+            check_chosen(&detour.outputs, 2).and_then(|()| check_chosen(&detour.inputs, 2))?;
+            for end in [SEND, RETURN].map(|end| format!("{id}{end}")) {
+                if detour.daw && (end.len() > 64 || ids.contains(&end)) {
+                    return Err(format!("{id} needs another ID, so that its insert can have {end}"));
+                }
+            }
         }
         let widths = self.inputs.iter().map(|i| i.channels).chain(self.buses.iter().map(|b| b.channels));
         widths.into_iter().try_for_each(check_channels)?;
@@ -451,13 +591,19 @@ impl Config {
         if let Some(b) = left.iter().min() {
             return Err(format!("{} comes back to itself through other buses", self.buses[*b].name));
         }
-        if self.cables().count() > BUSES {
+        let own = if cfg!(windows) { 0 } else { 2 * self.detours().filter(|(_, d)| d.daw).count() };
+        if self.cables().count() + own > BUSES {
             return Err(format!("there can be {BUSES} virtual devices"));
         }
         Ok(())
     }
 
-    /// The IDs of the devices applications see.
+    fn detours(&self) -> impl Iterator<Item = (&String, &Detour)> {
+        let inputs = self.inputs.iter().map(|i| (&i.id, &i.detour));
+        inputs.chain(self.buses.iter().map(|b| (&b.id, &b.detour)))
+    }
+
+    /// The IDs of the devices applications see, but for those of inserts.
     fn cables(&self) -> impl Iterator<Item = &str> {
         let outputs = self.inputs.iter().filter(|i| i.sources.iter().any(|s| s.from == From::Output));
         let microphones = self.buses.iter().filter(|b| b.microphone);

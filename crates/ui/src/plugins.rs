@@ -93,7 +93,7 @@ fn trouble(condition: &Condition) -> Option<String> {
     }
 }
 
-fn milliseconds(ms: f64) -> String {
+pub fn milliseconds(ms: f64) -> String {
     if ms < 9.95 { format!("{ms:.1}") } else { format!("{ms:.0}") }
 }
 
@@ -121,7 +121,7 @@ fn magnifier() -> impl IntoElement {
     canvas(|_, _, _| (), draw).size(px(12.)).flex_none()
 }
 
-fn small(button: Stateful<Div>, text: &'static str) -> Stateful<Div> {
+pub fn small(button: Stateful<Div>, text: &'static str) -> Stateful<Div> {
     button
         .flex_none()
         .h(px(22.))
@@ -156,7 +156,7 @@ impl Mixer {
         self.plugins.plugins.get(&key).cloned().unwrap_or_default()
     }
 
-    /// The button on a strip: how many it has, and how they are.
+    /// The button on a strip: whether it has any, and how they are.
     pub fn plugin_button(&self, fader: Fader, name: &str, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let all = self.plugins_of(fader);
         let wrong = all.iter().any(|p| self.condition(p.key).is_problem());
@@ -168,17 +168,17 @@ impl Mixer {
             _ if all.iter().any(|p| p.on) => LIT,
             _ => (BUTTON, SECONDARY),
         };
-        let text = if all.is_empty() { "Plugins".into() } else { count(all.len()) };
+        let many = if all.is_empty() { "Plugins".into() } else { count(all.len()) };
         let more = match () {
             _ if rests => ", only with 2 channels",
             _ if wrong => ", one needs a look",
             _ => "",
         };
-        let label = format!("{name}: {text}{more}");
+        let label = format!("{name}: {many}{more}");
         let press = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
             this.open_menu(List::Plugins(fader), window, cx)
         };
-        self.panel_button(format!("plugins-{}", fader.key()), text, label, colours, press, cx)
+        self.panel_button(format!("plugins-{}", fader.key()), "Plugins", label, colours, press, cx)
     }
 
     fn is_wide(&self, fader: Fader) -> bool {

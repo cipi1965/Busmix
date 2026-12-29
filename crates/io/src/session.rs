@@ -5,11 +5,11 @@ use crate::config::{self, Bus, Config, Crossing, From, Input, Sound, Source, che
 use crate::files::{self, Only};
 use crate::plugins::{Event, Manager, PluginPlace, PluginStatus, Strip};
 use crate::stream::{InputFn, OutputFn, Shape, Stream};
-use crate::{ASIO, Cable, Compressor, Device, Equalizer, Gate, Result, clock, platform};
+use crate::{Cable, Compressor, Detour, Device, Equalizer, Gate, Limiter, Result, Routed, clock, platform};
 use busmix_daw_link::{Name, Server};
 use busmix_engine::{
-    BUSES, Cell, Controls, Engine, Grid, INPUTS, LinkStats, Master, Matrix, Patch, Routes, SOURCES, Tap, direct,
-    engine, link_wide,
+    BUSES, Cell, Controls, Effects, Engine, Grid, INPUTS, LinkStats, Master, Matrix, Patch, Routes, SOURCES, STRIPS,
+    Tap, direct, engine, link_wide,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
@@ -21,10 +21,22 @@ use std::time::{Duration, Instant};
 const CHECK: Duration = Duration::from_millis(500);
 const RETRY: Duration = Duration::from_secs(1);
 
-/// Feeds for devices and the like: there are as many as sources. The engine's last one, and its last output, are for DAWs.
-const FEEDS: usize = SOURCES;
-/// Sources, buses, and what buses are in DAWs
-const SLOTS: usize = SOURCES + 2 * BUSES;
+/// Feeds for devices and the like: there are as many as sources and inserts. The engine's last one, and its last output,
+/// are for DAWs.
+const FEEDS: usize = SOURCES + STRIPS;
+const OUTPUTS: usize = BUSES + STRIPS;
+/// Sources, buses, what buses are in DAWs, and both ends of the inserts of all strips
+const SENDS: usize = SOURCES + 2 * BUSES;
+const RETURNS: usize = SENDS + STRIPS;
+const SLOTS: usize = RETURNS + STRIPS;
+
+/// Whether a slot brings sound in.
+fn brings(slot: usize) -> bool {
+    slot < SOURCES || slot >= RETURNS
+}
+
+/// Music programs reach inserts through the mixer's own ASIO device, and elsewhere through two virtual ones.
+const ASIO: bool = cfg!(windows);
 
 /// An input. `index` is its place in [`Controls`], which stays the same until it's removed.
 #[derive(Clone, Debug, PartialEq)]
@@ -37,6 +49,7 @@ pub struct InputPlace {
     /// 2, 4, 6 or 8
     pub channels: usize,
     pub sources: Vec<SourcePlace>,
+    pub detour: DetourPlace,
     /// In the order the sound goes through them
     pub plugins: Vec<PluginPlace>,
 }
@@ -49,6 +62,32 @@ pub struct SourcePlace {
     pub channels: Vec<usize>,
     /// An application is also heard directly
     pub direct: bool,
+}
+
+/// What a strip's insert is connected to. The rest of it is in [`Controls`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DetourPlace {
+    /// Both ends are in music programs
+    pub daw: bool,
+    /// The device it goes out to, and which of its channels, counted from 1
+    pub output: Option<String>,
+    pub outputs: Vec<usize>,
+    pub input: Option<String>,
+    pub inputs: Vec<usize>,
+}
+
+impl DetourPlace {
+    fn of(detour: &Detour) -> Self {
+        let Detour { daw, output, outputs, input, inputs, .. } = detour.clone();
+        Self { daw, output, outputs, input, inputs }
+    }
+    /// Something should come back
+    pub fn returns(&self) -> bool {
+        self.daw || self.input.is_some()
+    }
+    pub fn is_empty(&self) -> bool {
+        !self.returns() && self.output.is_none()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -71,6 +110,7 @@ pub struct BusPlace {
     pub goes: Goes,
     /// Which channels of its device, counted from 1. Without any, the usual ones.
     pub outputs: Vec<usize>,
+    pub detour: DetourPlace,
     pub plugins: Vec<PluginPlace>,
 }
 
@@ -78,6 +118,10 @@ pub struct BusPlace {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Layout {
     pub sound: Sound,
+    /// The buffers of devices that have their own, by the devices' IDs
+    pub buffers: BTreeMap<String, u32>,
+    /// The bus that was chosen as the main output, or none for the first one that's connected
+    pub main: Option<usize>,
     pub inputs: Vec<InputPlace>,
     pub buses: Vec<BusPlace>,
     /// Goes up with each change
@@ -85,6 +129,25 @@ pub struct Layout {
 }
 
 impl Strip {
+    pub fn effects(self, controls: &Controls) -> &Effects {
+        match self {
+            Strip::Input(index) => &controls.inputs[index].effects,
+            Strip::Bus(index) => &controls.buses[index].effects,
+        }
+    }
+    pub fn detour(self, controls: &Controls) -> &busmix_engine::Detour {
+        match self {
+            Strip::Input(index) => &controls.inputs[index].detour,
+            Strip::Bus(index) => &controls.buses[index].detour,
+        }
+    }
+    /// Its place among all, as in [`Status::sends`]
+    pub fn place(self) -> usize {
+        match self {
+            Strip::Input(index) => index,
+            Strip::Bus(index) => INPUTS + index,
+        }
+    }
     pub fn routes(self, controls: &Controls) -> &Routes {
         match self {
             Strip::Input(index) => &controls.inputs[index].routes,
@@ -130,6 +193,19 @@ impl Layout {
             Strip::Input(index) => self.input(index).map_or(&[], |i| &i.plugins),
             Strip::Bus(index) => self.bus(index).map_or(&[], |b| &b.plugins),
         }
+    }
+    pub fn detour(&self, strip: Strip) -> Option<&DetourPlace> {
+        match strip {
+            Strip::Input(index) => self.input(index).map(|i| &i.detour),
+            Strip::Bus(index) => self.bus(index).map(|b| &b.detour),
+        }
+    }
+    /// The strips with an insert that can work, with their IDs and names.
+    fn detours(&self) -> impl Iterator<Item = (Strip, &str, &str, &DetourPlace)> {
+        let inputs = self.inputs.iter().filter(|i| i.channels == 2);
+        let buses = self.buses.iter().filter(|b| b.channels == 2);
+        let inputs = inputs.map(|i| (Strip::Input(i.index), i.id.as_str(), i.name.as_str(), &i.detour));
+        inputs.chain(buses.map(|b| (Strip::Bus(b.index), b.id.as_str(), b.name.as_str(), &b.detour)))
     }
     fn plugins_mut(&mut self, strip: Strip) -> Option<&mut Vec<PluginPlace>> {
         match strip {
@@ -180,8 +256,31 @@ impl Layout {
         std::iter::once(name.to_owned()).chain(numbered).find(|n| !taken(n)).unwrap_or_default()
     }
 
-    fn cables(&self) -> Vec<Cable> {
+    /// The applications that play to the virtual output of their input, which then needs one. An application has only
+    /// one output, so what other inputs want of it is recorded.
+    fn shared(&self, can: impl Fn(&str) -> bool) -> Vec<Routed> {
+        let mut shared: Vec<Routed> = vec![];
+        for input in &self.inputs {
+            for s in input.sources.iter().filter(|s| !s.direct) {
+                if let From::App(app) = &s.from
+                    && !shared.iter().any(|x| x.app.eq_ignore_ascii_case(app))
+                    && can(app)
+                {
+                    shared.push(Routed { app: app.clone(), cable: input.id.clone(), source: s.index });
+                }
+            }
+        }
+        shared
+    }
+    /// The inputs with a virtual output that's only for those
+    fn hidden<'a>(&'a self, shared: &'a [Routed]) -> impl Iterator<Item = &'a InputPlace> {
+        let shown = |i: &InputPlace| i.sources.iter().any(|s| s.from == From::Output);
+        self.inputs.iter().filter(move |i| !shown(i) && shared.iter().any(|s| s.cable == i.id))
+    }
+
+    fn cables(&self, shared: &[Routed]) -> Vec<Cable> {
         let outputs = self.inputs.iter().filter(|i| i.sources.iter().any(|s| s.from == From::Output));
+        let outputs = outputs.chain(self.hidden(shared));
         let outputs =
             outputs.map(|i| Cable { id: i.id.clone(), name: i.name.clone(), microphone: false, channels: i.channels });
         let microphones = self.buses.iter().filter(|b| matches!(b.goes, Goes::Virtual { microphone: true, .. }));
@@ -191,11 +290,19 @@ impl Layout {
             microphone: true,
             channels: b.channels,
         });
-        microphones.chain(outputs).collect()
+        let detours = self.detours().filter(|(.., d)| d.daw && !ASIO).flat_map(|(_, id, name, _)| {
+            [(config::SEND, "send", true), (config::RETURN, "return", false)].map(|(end, what, microphone)| Cable {
+                id: format!("{id}{end}"),
+                name: end_name(name, what),
+                microphone,
+                channels: 2,
+            })
+        });
+        microphones.chain(outputs).chain(detours).collect()
     }
 
     /// What has to be connected to which slot, most important first.
-    fn wants(&self) -> Vec<(usize, Want)> {
+    fn wants(&self, shared: &[Routed]) -> Vec<(usize, Want)> {
         let buses = self.buses.iter().filter_map(|b| {
             let what = match &b.goes {
                 Goes::Device(device) => What::Output(device.clone()),
@@ -206,14 +313,35 @@ impl Layout {
             Some((SOURCES + b.index, want))
         });
         let [outputs, inputs] = self.daw_places();
-        let places = move |all: &[(usize, usize)], strip: usize, width: usize| -> Vec<usize> {
-            let first = all.iter().find(|(s, _)| *s == strip).map_or(0, |(_, first)| *first);
+        let sends = inputs.clone();
+        let places = move |all: &[(usize, usize)], slot: usize, width: usize| -> Vec<usize> {
+            let first = all.iter().find(|(s, _)| *s == slot).map_or(0, |(_, first)| *first);
             (first + 1..=first + width).collect()
         };
         let daws = self.buses.iter().filter(|b| matches!(b.goes, Goes::Virtual { daw: true, .. })).map(move |b| {
-            let channels = places(&inputs, b.index, b.channels);
-            (SOURCES + BUSES + b.index, Want { what: What::Daw, strip: b.index, width: b.channels, channels })
+            let slot = SOURCES + BUSES + b.index;
+            let channels = places(&inputs, slot, b.channels);
+            (slot, Want { what: What::Daw, strip: b.index, width: b.channels, channels })
         });
+        let detours = self.detours().flat_map(|(strip, id, _, d)| {
+            let slots = [SENDS, RETURNS].map(|first| first + strip.place());
+            let [out, back] = match d.daw {
+                true if ASIO => [(&sends, slots[0]), (&outputs, slots[1])]
+                    .map(|(all, slot)| Some((What::Daw, places(all, slot, 2)))),
+                true => [
+                    Some((What::Microphone(format!("{id}{}", config::SEND)), vec![])),
+                    Some((What::Apps(format!("{id}{}", config::RETURN)), vec![])),
+                ],
+                false => [
+                    d.output.as_ref().map(|o| (What::Output(o.clone()), d.outputs.clone())),
+                    d.input.as_ref().map(|i| (What::Source(From::Device(i.clone()), false), d.inputs.clone())),
+                ],
+            };
+            let want = move |(what, channels)| Want { what, strip: strip.place(), width: 2, channels };
+            let ends = slots.into_iter().zip([out, back]);
+            ends.filter_map(move |(slot, end)| Some((slot, want(end?)))).collect::<Vec<_>>()
+        });
+        let detours: Vec<_> = detours.collect();
         let sources = self.inputs.iter().flat_map(|i| {
             let outputs = &outputs;
             i.sources.iter().map(move |s| {
@@ -223,29 +351,45 @@ impl Layout {
                         let channels = places(outputs, i.index, i.channels);
                         return (s.index, Want { what: What::Daw, strip: i.index, width: i.channels, channels });
                     }
+                    From::App(app) if shared.iter().any(|x| x.source == s.index) => {
+                        What::Shared(app.clone(), i.id.clone())
+                    }
                     from => What::Source(from.clone(), s.direct),
                 };
                 (s.index, Want { what, strip: i.index, width: i.channels, channels: s.channels.clone() })
             })
         });
         let sources: Vec<_> = sources.collect();
-        buses.chain(daws).chain(sources).collect()
+        // what the applications of an input play together is no source of the layout, so it gets a free place
+        let used = |n: &usize| sources.iter().any(|(s, _)| s == n);
+        let free = (0..SOURCES).rev().filter(|n| !used(n));
+        let hidden = self.hidden(shared).zip(free).map(|(i, place)| {
+            (place, Want { what: What::Apps(i.id.clone()), strip: i.index, width: i.channels, channels: vec![] })
+        });
+        let hidden: Vec<_> = hidden.collect();
+        buses.chain(daws).chain(sources).chain(hidden).chain(detours).collect()
     }
 
-    /// The strips that music programs play to, and those they record from, with the names of all their channels.
-    fn daws(&self) -> [Vec<(usize, &str, usize)>; 2] {
+    /// The slots that music programs play to, and those they record from, with their names and how many channels they have.
+    fn daws(&self) -> [Vec<(usize, String, usize)>; 2] {
         let inputs = self.inputs.iter().filter(|i| i.sources.iter().any(|s| s.from == From::Daw));
         let buses = self.buses.iter().filter(|b| matches!(b.goes, Goes::Virtual { daw: true, .. }));
-        [
-            inputs.map(|i| (i.index, i.name.as_str(), i.channels)).collect(),
-            buses.map(|b| (b.index, b.name.as_str(), b.channels)).collect(),
-        ]
+        // an input is known by its own place, as it can have only one such source
+        let mut all = [
+            inputs.map(|i| (i.index, i.name.clone(), i.channels)).collect::<Vec<_>>(),
+            buses.map(|b| (SOURCES + BUSES + b.index, b.name.clone(), b.channels)).collect(),
+        ];
+        for (strip, _, name, _) in self.detours().filter(|(.., d)| d.daw && ASIO) {
+            all[0].push((RETURNS + strip.place(), end_name(name, "return"), 2));
+            all[1].push((SENDS + strip.place(), end_name(name, "send"), 2));
+        }
+        all
     }
     /// Where the channels of each of those begin, counted from 0
     fn daw_places(&self) -> [Vec<(usize, usize)>; 2] {
         self.daws().map(|strips| {
             let mut next = 0;
-            let place = |(index, _, channels): (usize, &str, usize)| {
+            let place = |(index, _, channels): (usize, String, usize)| {
                 next += channels;
                 (index, next - channels)
             };
@@ -254,13 +398,18 @@ impl Layout {
     }
     fn daw_names(&self) -> [Vec<Name>; 2] {
         self.daws().map(|strips| {
-            let names = |(_, name, channels): (usize, &str, usize)| {
-                let strip = name.to_owned();
+            let names = |(_, strip, channels): (usize, String, usize)| {
                 (1..=channels as u32).map(move |number| Name { strip: strip.clone(), number })
             };
             strips.into_iter().flat_map(names).collect()
         })
     }
+}
+
+/// What music programs call an end of a strip's insert.
+fn end_name(strip: &str, what: &str) -> String {
+    // there's room for 64 characters
+    format!("{} {what}", strip.chars().take(56).collect::<String>())
 }
 
 /// What a source or a bus is to be connected to.
@@ -270,6 +419,8 @@ enum What {
     Source(From, bool),
     /// What applications play to the virtual output with this ID
     Apps(String),
+    /// An application that plays to that one, too: it's in what comes from there
+    Shared(String, String),
     Output(String),
     /// With its ID
     Microphone(String),
@@ -293,6 +444,8 @@ struct Want {
 pub struct SlotStatus {
     /// There is nothing to connect it to
     pub unused: bool,
+    /// The ID of the device, also if that doesn't run now
+    pub device: Option<String>,
     /// The device's or application's name
     pub name: String,
     /// Why it isn't running
@@ -323,6 +476,9 @@ pub struct SlotStatus {
 pub struct Status {
     pub sources: Vec<SlotStatus>,
     pub buses: Vec<SlotStatus>,
+    /// Both ends of the inserts of inputs, then of buses
+    pub sends: Vec<SlotStatus>,
+    pub returns: Vec<SlotStatus>,
     /// The bus whose device is the clock. Without one, the computer's own clock is used.
     pub master: Option<usize>,
     /// Why the virtual devices aren't as they should be
@@ -387,11 +543,13 @@ impl Session {
         let controls = Arc::new(Controls::default());
         let (engine, patch) = engine(config.sound.rate, controls.clone());
         let shared = Arc::new(Shared {
-            layout: Mutex::new(Layout { sound: config.sound, ..Default::default() }),
+            layout: Mutex::new(Layout { sound: config.sound, buffers: config.buffers.clone(), ..Default::default() }),
             changed: Condvar::new(),
             status: Mutex::new(Status {
                 sources: vec![SlotStatus::default(); SOURCES],
                 buses: vec![SlotStatus::default(); BUSES],
+                sends: vec![SlotStatus::default(); STRIPS],
+                returns: vec![SlotStatus::default(); STRIPS],
                 master: None,
                 cables: None,
                 daws: (0, 0),
@@ -415,6 +573,9 @@ impl Session {
         let buses = config.buses.iter().map(|b| session.add_bus(&Bus { to: vec![], ..b.clone() }));
         let buses = buses.collect::<Result<Vec<_>>>()?;
         for (bus, from) in config.buses.iter().zip(buses) {
+            if config.main.as_ref() == Some(&bus.id) {
+                session.set_main(Some(from))?;
+            }
             session.send(from, bus);
         }
         config.inputs.iter().try_for_each(|i| session.add_input(i).map(drop))?;
@@ -462,6 +623,32 @@ impl Session {
         Ok(())
     }
 
+    /// Gives a device its own buffer, or the one of all others again. Only that device stops for a moment, unless it's
+    /// the main output.
+    pub fn set_buffer(&self, device: &str, buffer: Option<u32>) -> Result<()> {
+        buffer.map_or(Ok(()), Sound::check_buffer)?;
+        if self.layout().buffers.get(device).copied() != buffer {
+            self.edit(|l| match buffer {
+                Some(buffer) => drop(l.buffers.insert(device.to_owned(), buffer)),
+                None => drop(l.buffers.remove(device)),
+            });
+        }
+        Ok(())
+    }
+
+    /// Chooses the bus whose device everything follows, or none for the first one that's connected. The sound stops for a
+    /// moment. While the chosen one isn't connected, it's the first that is.
+    pub fn set_main(&self, bus: Option<usize>) -> Result<()> {
+        let layout = self.layout();
+        if bus.is_some_and(|b| !layout.bus(b).is_some_and(|b| b.goes.is_physical())) {
+            return Err("only a physical bus can be the main output".into());
+        }
+        if bus != layout.main {
+            self.edit(|l| l.main = bus);
+        }
+        Ok(())
+    }
+
     /// Adds an input with its sources at the end. Buses that aren't there are left out.
     pub fn add_input(&self, input: &Input) -> Result<usize> {
         check_name(&input.name)?;
@@ -477,13 +664,15 @@ impl Session {
         input.gate.apply(&strip.effects.gate);
         input.equalizer.apply(&strip.effects.equalizer);
         input.compressor.apply(&strip.effects.compressor);
+        input.detour.apply(&strip.detour);
         set_routes(&strip.routes, &input.levels, &input.grids, &layout);
         layout.buses.iter().filter(|b| input.to.contains(&b.id)).for_each(|b| strip.route(b.index, true));
         let plugins = self.places(&input.plugins);
         let (id, name, channels) = (input.id.clone(), input.name.clone(), input.channels);
+        let detour = DetourPlace::of(&input.detour);
         self.edit(|l| {
             let number = number(input.number, l.input_numbers());
-            l.inputs.push(InputPlace { index, id, number, name, channels, sources: vec![], plugins });
+            l.inputs.push(InputPlace { index, id, number, name, channels, sources: vec![], detour, plugins });
         });
         let added = input.sources.iter().try_for_each(|s| self.add_source(index, s).map(drop));
         added.inspect_err(|_| self.remove_input(index))?;
@@ -608,6 +797,12 @@ impl Session {
         self.controls().open_bus(index);
         self.controls().buses[index].width.set(bus.channels);
         self.controls().buses[index].outputs.set(bus.matrix.as_deref().map(config::matrix));
+        let effects = &self.controls().buses[index].effects;
+        effects.reset();
+        bus.equalizer.apply(&effects.equalizer);
+        bus.compressor.apply(&effects.compressor);
+        bus.limiter.apply(&effects.limiter);
+        bus.detour.apply(&self.controls().buses[index].detour);
         let level = &self.controls().buses[index].level;
         level.set_db(bus.gain);
         level.mute.store(bus.mute, Relaxed);
@@ -616,10 +811,10 @@ impl Session {
             None => Goes::Virtual { microphone: bus.microphone, daw: bus.daw },
         };
         let (id, name, plugins) = (bus.id.clone(), bus.name.clone(), self.places(&bus.plugins));
-        let (channels, outputs) = (bus.channels, bus.outputs.clone());
+        let (channels, outputs, detour) = (bus.channels, bus.outputs.clone(), DetourPlace::of(&bus.detour));
         self.edit(|l| {
             let number = number(bus.number, l.bus_numbers(goes.is_physical()));
-            l.buses.push(BusPlace { index, id, number, name, channels, goes, outputs, plugins });
+            l.buses.push(BusPlace { index, id, number, name, channels, goes, outputs, detour, plugins });
         });
         self.send(index, bus);
         Ok(index)
@@ -657,8 +852,29 @@ impl Session {
         });
     }
     pub fn remove_bus(&self, index: usize) {
-        self.edit(|l| l.buses.retain(|b| b.index != index));
+        self.edit(|l| {
+            l.buses.retain(|b| b.index != index);
+            l.main = l.main.filter(|m| *m != index);
+        });
         self.controls().close_bus(index);
+    }
+
+    /// Connects a strip's insert to something else.
+    pub fn set_detour(&self, strip: Strip, detour: DetourPlace) -> Result<()> {
+        config::check_chosen(&detour.outputs, 2).and_then(|()| config::check_chosen(&detour.inputs, 2))?;
+        self.edit(|l| {
+            if l.channels(strip) > 2 && !detour.is_empty() {
+                return Err("an insert needs a strip with 2 channels".into());
+            }
+            let place = match strip {
+                Strip::Input(index) => l.inputs.iter_mut().find(|i| i.index == index).map(|i| &mut i.detour),
+                Strip::Bus(index) => l.buses.iter_mut().find(|b| b.index == index).map(|b| &mut b.detour),
+            };
+            let place = place.ok_or("the strip is gone")?;
+            strip.detour(self.controls()).set_returns(detour.returns());
+            *place = detour;
+            Ok(())
+        })
     }
 
     fn places(&self, plugins: &[config::Plugin]) -> Vec<PluginPlace> {
@@ -740,6 +956,8 @@ impl Session {
         let mut bus = self.config().buses.swap_remove(at);
         bus.id = new_id();
         bus.name = layout.free_name(&bus.name);
+        // the same way out and back would mix both
+        bus.detour = Detour::default();
         let copy = self.add_bus(&bus)?;
         let controls = self.controls();
         let inputs = layout.inputs.iter().map(|i| &controls.inputs[i.index].routes);
@@ -763,6 +981,7 @@ impl Session {
         let mut input = self.config().inputs.swap_remove(at);
         input.id = new_id();
         input.name = layout.free_name(&input.name);
+        input.detour = Detour::default();
         input.sources.retain(|s| !matches!(s.from, From::Output | From::Daw));
         self.add_input(&input)
     }
@@ -793,6 +1012,12 @@ impl Session {
             on: p.on,
             state: states.get(&p.key).cloned().unwrap_or_default(),
         };
+        let detour = |controls: &busmix_engine::Detour, place: &DetourPlace| {
+            let DetourPlace { daw, output, outputs, input, inputs } = place.clone();
+            let (on, silent) = (controls.on.load(Relaxed), controls.silent.load(Relaxed));
+            let (send, back) = (round(controls.send.db()), round(controls.back.db()));
+            Detour { on, daw, output, outputs, input, inputs, send, back, silent }
+        };
         let source = |s: &SourcePlace| {
             let level = &controls.sources[s.index];
             let (gain, mute) = (round(level.db()), level.mute.load(Relaxed));
@@ -814,6 +1039,7 @@ impl Session {
                 gate: Gate::of(&strip.effects.gate),
                 equalizer: Equalizer::of(&strip.effects.equalizer),
                 compressor: Compressor::of(&strip.effects.compressor),
+                detour: detour(&strip.detour, &i.detour),
                 plugins: i.plugins.iter().map(plugin).collect(),
                 sources: i.sources.iter().map(source).collect(),
             }
@@ -840,11 +1066,17 @@ impl Session {
                 to: to(&|t| bus.routed(t)),
                 levels: levels(&bus.routes),
                 grids: grids(&bus.routes),
+                equalizer: Equalizer::of(&bus.effects.equalizer),
+                compressor: Compressor::of(&bus.effects.compressor),
+                limiter: Limiter::of(&bus.effects.limiter),
+                detour: detour(&bus.detour, &b.detour),
                 plugins: b.plugins.iter().map(plugin).collect(),
             }
         };
         Config {
             sound: layout.sound,
+            buffers: layout.buffers.clone(),
+            main: layout.main.and_then(|b| layout.bus(b)).map(|b| b.id.clone()),
             inputs: layout.inputs.iter().map(input).collect(),
             buses: layout.buses.iter().map(bus).collect(),
         }
@@ -916,6 +1148,10 @@ impl Plug {
     fn is_ours(&self) -> bool {
         matches!(self, Plug::Apps(..) | Plug::Microphone(..))
     }
+    /// The ID of a device that isn't the mixer's
+    fn device(&self) -> Option<&String> {
+        if let Plug::Input(id) | Plug::Output(id) = self { Some(id) } else { None }
+    }
 }
 
 struct Line {
@@ -924,6 +1160,8 @@ struct Line {
     /// The left and right side's channels, counted from 0
     stereo: [usize; 2],
     stream: Option<Stream>,
+    /// What that was opened with
+    sound: Sound,
     link: Option<LinkStats>,
     problem: Option<String>,
     retry: Option<Instant>,
@@ -962,8 +1200,11 @@ struct Slot {
 struct Supervisor {
     shared: Arc<Shared>,
     timer: Option<Timer>,
-    /// What everything open was opened with
+    /// The engine's rate, and the buffer of all that have no other
     sound: Sound,
+    buffers: BTreeMap<String, u32>,
+    /// The bus that was chosen as the main output
+    main: Option<usize>,
     /// Sources, then buses
     slots: Vec<Slot>,
     /// Feeds of the engine, then its outputs
@@ -976,6 +1217,9 @@ struct Supervisor {
     /// When to set the virtual devices again, unless that worked
     cables: Option<Instant>,
     cable_problem: Option<String>,
+    /// The applications that play to those
+    router: platform::Router,
+    shared_apps: Vec<Routed>,
     openings: u64,
     /// The default input and output last seen that weren't our own
     defaults: [Option<String>; 2],
@@ -1068,6 +1312,7 @@ fn label(what: &What, devices: &[Device]) -> String {
             From::Output | From::Daw => String::new(),
         },
         What::Apps(_) => "Output in apps".into(),
+        What::Shared(app, _) => platform::app_name(app),
         What::Output(d) if d == "default" => "Default output".into(),
         What::Output(d) => device(d, false),
         What::Microphone(_) => "Microphone in apps".into(),
@@ -1089,14 +1334,33 @@ fn plug(want: &Want, devices: &[Device]) -> Result<(Plug, String, [usize; 2])> {
         What::Source(From::App(app), direct) => Plug::App { id: app.clone(), direct: *direct },
         What::Source(From::Tone(hz), _) => Plug::Tone(*hz),
         What::Source(From::Output | From::Daw, _) | What::Daw => return Err("it has no device".into()),
-        What::Apps(id) => Plug::Apps(id.clone(), want.width),
+        What::Apps(id) | What::Shared(_, id) => Plug::Apps(id.clone(), want.width),
         What::Microphone(id) => Plug::Microphone(id.clone(), want.width),
     };
     Ok((plug, label(&want.what, devices), [0, 1]))
 }
 
+/// Why nothing comes back from a music program
+const UNPLAYED: &str = "no program plays to it";
+
+/// Tells the engine what a slot is connected to: its feed or output, the strip, and the channels.
+fn connect(
+    patch: &mut Patch,
+    slot: usize,
+    to: Option<(usize, usize, Tap)>,
+) -> std::result::Result<(), busmix_engine::PatchError> {
+    let end = to.map(|(line, _, tap)| (line, tap));
+    match slot {
+        RETURNS.. => patch.detour_back(slot - RETURNS, end),
+        SENDS.. => patch.detour_out(slot - SENDS, end),
+        SOURCES.. => patch.bus(slot - SOURCES, end),
+        _ => patch.source(slot, to.map(|(feed, input, tap)| (input, feed, tap))),
+    }
+}
+
 impl Supervisor {
     fn new(shared: Arc<Shared>, sound: Sound, only: Option<Only>) -> Self {
+        let controls = shared.controls.clone();
         let daw = match only {
             Some(_) => platform::daw_memory().map(|memory| Server::new(Arc::new(memory))),
             None => Err("not without the virtual devices".into()),
@@ -1105,13 +1369,17 @@ impl Supervisor {
             timer: Some(Timer::start(shared.clone(), sound.rate)),
             shared,
             sound,
+            buffers: BTreeMap::new(),
+            main: None,
             slots: (0..SLOTS).map(|_| Slot::default()).collect(),
-            lines: (0..FEEDS + BUSES).map(|_| None).collect(),
+            lines: (0..FEEDS + OUTPUTS).map(|_| None).collect(),
             master: None,
             only,
             version: u64::MAX,
             cables: None,
             cable_problem: None,
+            router: platform::Router::new(controls),
+            shared_apps: vec![],
             openings: 0,
             defaults: load_defaults(),
             daw,
@@ -1127,6 +1395,8 @@ impl Supervisor {
             let same = |l: &mut Layout| l.version == self.version && !self.shared.stop.load(SeqCst);
             drop(self.shared.changed.wait_timeout_while(layout, CHECK, same));
         }
+        // applications leave before their devices do
+        self.router.set(vec![], &[], self.sound.rate, vec![]);
         (0..self.lines.len()).for_each(|i| self.close(i));
     }
 
@@ -1135,7 +1405,7 @@ impl Supervisor {
         if self.only.is_none() {
             return;
         }
-        let result = platform::set_cables(&layout.cables(), self.sound.rate);
+        let result = platform::set_cables(&layout.cables(&self.shared_apps), self.sound.rate);
         self.cables = (result != Ok(true)).then(|| Instant::now() + CHECK);
         self.cable_problem = result.err();
     }
@@ -1180,13 +1450,26 @@ impl Supervisor {
         }
     }
 
-    /// Ends everything that runs with the old settings. What follows opens it again.
-    fn set_sound(&mut self, sound: Sound) {
+    /// What something has to be opened with.
+    fn sound_of(&self, plug: &Plug) -> Sound {
+        let own = plug.device().and_then(|id| self.buffers.get(id));
+        Sound { buffer: own.copied().unwrap_or(self.sound.buffer), ..self.sound }
+    }
+
+    /// Ends everything that runs with other settings. What follows opens it again.
+    fn set_sound(&mut self, sound: Sound, buffers: BTreeMap<String, u32>) {
+        let rate = std::mem::replace(&mut self.sound, sound).rate;
+        self.buffers = buffers;
+        let changed = |s: &Self, i: usize| s.lines[i].as_ref().is_some_and(|l| l.sound != s.sound_of(&l.plug));
+        // the engine has the main output's blocks, and links to others never forget the largest there were
+        let all = self.master.is_some_and(|m| changed(self, m));
         for i in 0..self.lines.len() {
-            self.close(i);
-            self.lines[i].iter_mut().for_each(|l| l.retry = None);
+            if all || changed(self, i) {
+                self.close(i);
+                self.lines[i].iter_mut().for_each(|l| l.retry = None);
+            }
         }
-        if sound.rate != self.sound.rate {
+        if sound.rate != rate {
             // no audio thread is left that uses the engine
             self.timer = None;
             let (engine, patch) = engine(sound.rate, self.shared.controls.clone());
@@ -1198,17 +1481,24 @@ impl Supervisor {
             self.slots.iter_mut().for_each(|s| s.patched = None);
             self.daw_joined = false;
             self.timer = Some(Timer::start(self.shared.clone(), sound.rate));
+            self.forget_blocks();
         }
-        self.sound = sound;
-        self.forget_blocks();
     }
 
     fn step(&mut self) {
         let layout = lock(&self.shared.layout).clone();
-        if layout.sound != self.sound {
-            self.set_sound(layout.sound);
+        if layout.sound != self.sound || layout.buffers != self.buffers {
+            self.set_sound(layout.sound, layout.buffers.clone());
         }
-        let wants = layout.wants();
+        let apps = layout.shared(platform::can_share);
+        let wants = layout.wants(&apps);
+        if self.version != layout.version || self.shared_apps != apps {
+            let hidden = layout.hidden(&apps).map(|i| i.id.clone()).collect();
+            self.router.set(apps.clone(), &layout.cables(&apps), layout.sound.rate, hidden);
+            // Windows may just have refused one, without a change of the layout
+            self.version = u64::MAX;
+            self.shared_apps = apps;
+        }
         let mut devices = platform::devices().unwrap_or_default();
         let before = self.defaults.clone();
         real_defaults(&mut devices, &mut self.defaults);
@@ -1230,6 +1520,11 @@ impl Supervisor {
             if slot.want.as_ref().map(|w| &w.what) != want.map(|w| &w.what) {
                 let name = want.map_or_else(String::new, |w| label(&w.what, &devices));
                 *slot = Slot { name, patched: slot.patched, ..Default::default() };
+                if want.is_some() && !layout.inputs.iter().flat_map(|l| &l.sources).any(|s| s.index == i) && i < SOURCES
+                {
+                    // nobody sees the level of a place that isn't the layout's
+                    self.shared.controls.sources[i].reset();
+                }
             }
             slot.want = want.cloned();
         }
@@ -1251,10 +1546,10 @@ impl Supervisor {
         for (i, plug) in plugs {
             let line = match plug {
                 Ok((plug, name, stereo)) => {
-                    let range = if plug.plays() { FEEDS..FEEDS + BUSES } else { 0..FEEDS };
+                    let range = if plug.plays() { FEEDS..FEEDS + OUTPUTS } else { 0..FEEDS };
                     let same = |l: &Option<Line>| l.as_ref().is_some_and(|l| l.plug == plug);
                     let mut places = range.clone();
-                    // there are as many as sources and buses
+                    // there are as many as sources, buses and inserts
                     let place =
                         places.find(|l| same(&self.lines[*l])).or(range.clone().find(|l| self.lines[*l].is_none()));
                     let line = place.map(|l| (l, &mut self.lines[l]));
@@ -1264,6 +1559,7 @@ impl Supervisor {
                             name: String::new(),
                             stereo,
                             stream: None,
+                            sound: Sound::default(),
                             link: None,
                             problem: None,
                             retry: None,
@@ -1297,11 +1593,23 @@ impl Supervisor {
                 order.push(line);
             }
         }
+        // so that it's the first to be opened
+        let chosen = layout.main.and_then(|b| self.slots[SOURCES + b].line);
+        if let Some(at) = order.iter().position(|l| Some(*l) == chosen) {
+            order[..=at].rotate_right(1);
+        }
+        self.follow_main(&layout, chosen, &order);
+        // what only inserts go to can't be the clock: it isn't the main output of anything
+        let of_bus = |s: &Self, line: usize| s.slots[SOURCES..SOURCES + BUSES].iter().any(|b| b.line == Some(line));
+        if let Some(old) = self.master.filter(|m| !of_bus(self, *m)) {
+            self.close(old);
+            self.lines[old].iter_mut().for_each(|l| l.retry = None);
+        }
         if self.master.is_none() {
             // an output that follows the clock can't become it while it runs
             let line = |i: &usize| self.lines[*i].as_ref();
             let follows = |i: &&usize| line(i).is_some_and(|l| matches!(l.plug, Plug::Output(_)) && l.stream.is_some());
-            if let Some(i) = order.iter().find(follows).copied() {
+            if let Some(i) = order.iter().filter(|i| of_bus(self, **i)).find(follows).copied() {
                 self.close(i);
                 self.lines[i].iter_mut().for_each(|l| l.retry = None);
             }
@@ -1336,36 +1644,75 @@ impl Supervisor {
         self.report();
     }
 
+    /// Makes way for another main output if one was chosen, or if the chosen one is back. That has to run already, so
+    /// that nothing stops for a device that doesn't work.
+    fn follow_main(&mut self, layout: &Layout, chosen: Option<usize>, order: &[usize]) {
+        let runs = |l: &usize| {
+            let line = self.lines[*l].as_ref().filter(|l| matches!(l.plug, Plug::Output(_)));
+            line.and_then(|l| l.stream.as_ref()).is_some_and(|s| s.activity.frames.load(Relaxed) > 0)
+        };
+        let next = match layout.main {
+            Some(_) => chosen.filter(runs),
+            // without a choice, nothing changes by itself
+            None if self.main.is_some() => {
+                let buses = &self.slots[SOURCES..SOURCES + BUSES];
+                order.iter().copied().filter(|l| buses.iter().any(|b| b.line == Some(*l))).find(runs)
+            }
+            None => None,
+        };
+        self.main = layout.main;
+        if self.master.is_some() && next.is_some() && next != self.master {
+            // links never forget the largest block there was
+            for i in 0..self.lines.len() {
+                self.close(i);
+                self.lines[i].iter_mut().for_each(|l| l.retry = None);
+            }
+        }
+    }
+
     /// Tells the engine what a source or bus is connected to, if that has changed.
     fn patch(&mut self, i: usize) {
         let slot = &mut self.slots[i];
-        if slot.want.as_ref().is_some_and(|w| w.what == What::Daw) || i >= SOURCES + BUSES {
+        if slot.want.as_ref().is_some_and(|w| w.what == What::Daw) || (SOURCES + BUSES..SENDS).contains(&i) {
             return self.patch_daw(i);
         }
-        let line = slot.line.and_then(|l| Some((l, self.lines[l].as_ref()?)));
+        // one that shares a line is heard through the slot that has it
+        let is_bus = (SOURCES..SOURCES + BUSES).contains(&i);
+        let shares = matches!(slot.want.as_ref().map(|w| &w.what), Some(What::Shared(..)));
+        // a device that no program plays to brings nothing back, though it runs
+        let left = matches!(slot.want.as_ref().map(|w| &w.what), Some(What::Apps(id)) if i >= RETURNS && !platform::is_played(id));
+        let line = slot.line.filter(|_| !shares).and_then(|l| Some((l, self.lines[l].as_ref()?)));
         let connected = line.and_then(|(l, line)| Some((l, line, line.stream.as_ref()?.shape.channels)));
         let wanted = slot.want.as_ref().zip(connected).map(|(want, (l, line, channels))| {
             slot.name = line.name.clone();
             let using = using(want, channels, line.stereo);
-            let crossed = (i >= SOURCES).then(|| self.shared.controls.buses[i - SOURCES].outputs.get()).flatten();
+            let crossed = is_bus.then(|| self.shared.controls.buses[i - SOURCES].outputs.get()).flatten();
             let goes = crossed.map_or_else(|| using.clone(), |m| m.channels());
             let missing: Vec<_> = goes.iter().filter(|c| **c >= channels).map(|c| (c + 1).to_string()).collect();
             slot.problem = (!missing.is_empty()).then(|| {
-                let what = if i < SOURCES { "input" } else { "output" };
+                let what = if brings(i) { "input" } else { "output" };
                 format!("the device has no {what} {}", missing.join(" and "))
             });
-            let tap =
-                if i < SOURCES { Tap::from_device(&using, want.width) } else { Tap::to_device(want.width, &using) };
+            let tap = if brings(i) { Tap::from_device(&using, want.width) } else { Tap::to_device(want.width, &using) };
             slot.using = using.iter().map(|c| c + 1).collect();
             if slot.seen.is_none_or(|(opening, _)| opening != line.opening) {
                 slot.seen = Some((line.opening, line.glitches()));
                 slot.opened += 1;
+                if i >= SENDS {
+                    self.shared.controls.forget_delay((i - SENDS) % STRIPS);
+                }
             }
             (l, want.strip, tap)
         });
+        let wanted = wanted.filter(|_| !left);
+        if left {
+            slot.problem = Some(UNPLAYED.into());
+        } else if slot.problem.as_deref() == Some(UNPLAYED) {
+            slot.problem = None;
+        }
         if wanted == slot.patched {
             // a matrix that says the same isn't needed, now that this is connected
-            if let (true, Some(want), Some(_)) = (i >= SOURCES, &slot.want, &wanted) {
+            if let (true, Some(want), Some(_)) = (is_bus, &slot.want, &wanted) {
                 let outputs = &self.shared.controls.buses[i - SOURCES].outputs;
                 let using: Vec<_> = slot.using.iter().map(|c| c - 1).collect();
                 if outputs.get().is_some_and(|m| m.sounds_like(&Matrix::usual(want.width, &using))) {
@@ -1375,14 +1722,17 @@ impl Supervisor {
             return;
         }
         let mut patch = lock(&self.shared.patch);
-        let done = if i < SOURCES {
-            patch.source(i, wanted.map(|(line, input, tap)| (input, line, tap)))
-        } else {
-            patch.bus(i - SOURCES, wanted.map(|(line, _, tap)| (line - FEEDS, tap)))
-        };
+        let done = connect(
+            &mut patch,
+            i,
+            wanted.map(|(line, strip, tap)| (if brings(i) { line } else { line - FEEDS }, strip, tap)),
+        );
         // the engine takes nothing while it doesn't run: then it's told later
         if done.is_ok() {
             slot.patched = wanted;
+            if i >= SENDS {
+                self.shared.controls.forget_delay((i - SENDS) % STRIPS);
+            }
         }
     }
 
@@ -1390,24 +1740,26 @@ impl Supervisor {
     fn patch_daw(&mut self, i: usize) {
         let joined = self.daw_joined && self.daw_problem.is_none();
         let slot = &mut self.slots[i];
-        let line = if i < SOURCES { busmix_engine::FEEDS } else { busmix_engine::OUTPUTS } - 1;
-        let wanted = slot.want.as_ref().filter(|_| joined).map(|want| {
+        let line = if brings(i) { busmix_engine::FEEDS } else { busmix_engine::OUTPUTS } - 1;
+        let left = i >= RETURNS && self.daw.as_ref().is_ok_and(|d| d.programs() == 0);
+        if i >= SENDS {
+            slot.problem = self.daw_problem.clone().or(left.then(|| UNPLAYED.into()));
+        }
+        let wanted = slot.want.as_ref().filter(|_| joined && !left).map(|want| {
             let places = using(want, busmix_daw_link::CHANNELS, [0, 1]);
-            let source = i < SOURCES;
-            let tap = if source { Tap::from_device(&places, want.width) } else { Tap::to_device(want.width, &places) };
+            let tap =
+                if brings(i) { Tap::from_device(&places, want.width) } else { Tap::to_device(want.width, &places) };
             (line, want.strip, tap)
         });
         if wanted == slot.patched {
             return;
         }
         let mut patch = lock(&self.shared.patch);
-        let done = if i < SOURCES {
-            patch.source(i, wanted.map(|(line, input, tap)| (input, line, tap)))
-        } else {
-            patch.bus(i - SOURCES, wanted.map(|(line, _, tap)| (line, tap)))
-        };
-        if done.is_ok() {
+        if connect(&mut patch, i, wanted).is_ok() {
             slot.patched = wanted;
+            if i >= SENDS {
+                self.shared.controls.forget_delay((i - SENDS) % STRIPS);
+            }
         }
     }
 
@@ -1416,7 +1768,7 @@ impl Supervisor {
         let master = self.master.and_then(|m| self.lines[m].as_ref());
         match (self.lines[i].as_ref().map(|l| &l.plug), master.map(|m| (&m.plug, m.stream.as_ref()))) {
             (Some(Plug::Input(input)), Some((Plug::Output(output), Some(stream)))) => {
-                input.starts_with(ASIO) && input == output && stream.shape.rate == self.sound.rate
+                input == output && stream.shape.rate == self.sound.rate
             }
             _ => false,
         }
@@ -1444,11 +1796,14 @@ impl Supervisor {
 
     fn open(&mut self, i: usize, plug: &Plug) -> Result<()> {
         self.openings += 1;
-        let (sound, opening) = (self.sound, self.openings);
+        let (sound, opening) = (self.sound_of(plug), self.openings);
         let busy = |e| format!("the mixer isn't running: {e:?}");
         let mut link = None;
         let clock = self.has_clock(i);
-        let stream = if matches!(plug, Plug::Output(_)) && self.master.is_none() {
+        let stream = if matches!(plug, Plug::Output(_))
+            && self.master.is_none()
+            && self.slots[SOURCES..SOURCES + BUSES].iter().any(|b| b.line == Some(i))
+        {
             let (shared, output) = (self.shared.clone(), i - FEEDS);
             let make = move |shape: Shape| -> OutputFn {
                 let mut master = Master::new(sound.rate, shape.rate, shape.pairs());
@@ -1495,23 +1850,27 @@ impl Supervisor {
         };
         if let Some(line) = &mut self.lines[i] {
             (line.stream, line.link, line.opening) = (Some(stream), link, opening);
-            line.direct = clock;
+            (line.sound, line.direct) = (sound, clock);
         }
         Ok(())
     }
 
     fn report(&self) {
         // what's wrong with a bus in DAWs is wrong with the bus
-        let daw = |i: usize| if i < SOURCES { None } else { self.slots[i + BUSES].problem.clone() };
+        let daw = |i: usize| {
+            let bus = (SOURCES..SOURCES + BUSES).contains(&i);
+            bus.then(|| self.slots[i + BUSES].problem.clone()).flatten()
+        };
         let one = |i: usize| {
             let slot = &self.slots[i];
             let line = slot.line.and_then(|l| self.lines[l].as_ref());
             let (stream, link) = (line.and_then(|l| l.stream.as_ref()), line.and_then(|l| l.link.as_ref()));
             let rate = stream.map_or(0, |s| s.shape.rate);
-            let link_rate = if i < SOURCES { rate } else { self.sound.rate };
+            let link_rate = if brings(i) { rate } else { self.sound.rate };
             let since = line.zip(slot.seen).filter(|(l, _)| l.stream.is_some());
             SlotStatus {
                 unused: slot.want.is_none(),
+                device: line.and_then(|l| l.plug.device().cloned()),
                 name: slot.name.clone(),
                 problem: slot.problem.clone().or(line.and_then(|l| l.problem.clone())).or(daw(i)),
                 rate,
@@ -1521,7 +1880,7 @@ impl Supervisor {
                 block: stream.map_or(0, |s| s.block),
                 blocks: stream.map_or([0; 2], |s| s.blocks),
                 frames: stream.map_or(0, |s| s.activity.frames.load(Relaxed)),
-                silent: i < SOURCES && stream.is_some_and(|s| !s.activity.heard.load(Relaxed)),
+                silent: brings(i) && stream.is_some_and(|s| !s.activity.heard.load(Relaxed)),
                 glitches: slot.glitches + since.map_or(0, |(line, (_, before))| line.glitches() - before),
                 drift_ppm: link.map_or(0.0, |l| l.drift_ppm()),
                 delay_ms: link.map_or(0.0, |l| l.delay() / link_rate.max(1) as f64 * 1e3),
@@ -1531,7 +1890,12 @@ impl Supervisor {
         *lock(&self.shared.status) = Status {
             sources: (0..SOURCES).map(one).collect(),
             buses: (SOURCES..SOURCES + BUSES).map(one).collect(),
-            master: self.master.and_then(|m| (0..BUSES).find(|b| self.slots[SOURCES + b].line == Some(m))),
+            sends: (SENDS..RETURNS).map(one).collect(),
+            returns: (RETURNS..SLOTS).map(one).collect(),
+            // several can share it
+            master: self
+                .master
+                .and_then(|m| self.main.into_iter().chain(0..BUSES).find(|b| self.slots[SOURCES + b].line == Some(m))),
             cables: self.cable_problem.clone(),
             daws: self.daw.as_ref().map_or((0, 0), |d| (d.programs(), d.late())),
         };
@@ -1607,6 +1971,93 @@ mod tests {
         real_defaults(&mut now, &mut last);
         assert_eq!(default(&now), Ok("speakers"));
         assert_eq!(last[1].as_deref(), Some("tv"));
+    }
+
+    #[test]
+    fn applications_share_the_output_of_their_input() {
+        let app =
+            |index, name: &str, direct| SourcePlace { index, from: From::App(name.into()), channels: vec![], direct };
+        let output = SourcePlace { index: 5, from: From::Output, channels: vec![], direct: false };
+        let input = |index: usize, id: &str, sources: Vec<SourcePlace>| InputPlace {
+            index,
+            id: id.into(),
+            number: index as u32 + 1,
+            name: id.to_uppercase(),
+            channels: 2,
+            sources,
+            detour: DetourPlace::default(),
+            plugins: vec![],
+        };
+        let music = input(0, "music", vec![output, app(0, "a.exe", false), app(1, "b.exe", true)]);
+        let games = input(1, "games", vec![app(2, "c.exe", false), app(3, "d.exe", false), app(4, "A.exe", false)]);
+        let layout = Layout { inputs: vec![music, games], ..Default::default() };
+
+        let shared = layout.shared(|_| true);
+        // not the one that's heard directly, nor a second time
+        let all: Vec<_> = shared.iter().map(|s| (s.app.as_str(), s.cable.as_str(), s.source)).collect();
+        assert_eq!(all, [("a.exe", "music", 0), ("c.exe", "games", 2), ("d.exe", "games", 3)]);
+        let ids = |shared: &[Routed]| layout.cables(shared).into_iter().map(|c| c.id).collect::<Vec<_>>();
+        assert_eq!(ids(&shared), ["music", "games"]);
+        assert_eq!(layout.hidden(&shared).map(|i| i.id.as_str()).collect::<Vec<_>>(), ["games"]);
+
+        let wants = layout.wants(&shared);
+        let what = |slot: usize| wants.iter().find(|(s, _)| *s == slot).map(|(_, w)| w.what.clone());
+        assert_eq!(what(0), Some(What::Shared("a.exe".into(), "music".into())));
+        assert_eq!(what(1), Some(What::Source(From::App("b.exe".into()), true)));
+        assert_eq!(what(4), Some(What::Source(From::App("A.exe".into()), false)));
+        // each output is heard once, also the one that isn't a source
+        assert_eq!(what(5), Some(What::Apps("music".into())));
+        assert_eq!(what(SOURCES - 1), Some(What::Apps("games".into())));
+        assert_eq!(wants.len(), 7);
+
+        // where they can't, nothing is different
+        let none = layout.shared(|_| false);
+        assert!(none.is_empty());
+        assert_eq!(ids(&none), ["music"]);
+        assert_eq!(layout.wants(&none).len(), 6);
+    }
+
+    #[test]
+    fn both_ends_of_an_insert_have_places() {
+        let insert = |id: &str, detour| {
+            let config = config::Input { detour, ..config::Input::new(id.into(), id.to_uppercase()) };
+            Config { inputs: vec![config], buses: vec![Bus::new("b".into(), "B".into())], ..Default::default() }
+        };
+        let through = |detour: Detour| {
+            let session = Session::start(&insert("voice", detour), None).unwrap();
+            let layout = session.layout();
+            let wants = layout.wants(&[]);
+            (layout.cables(&[]), wants, layout, session)
+        };
+        let (cables, wants, ..) = through(Detour::default());
+        assert!(cables.is_empty() && wants.is_empty());
+
+        let device =
+            Detour { output: Some("out".into()), outputs: vec![3, 4], input: Some("in".into()), ..Default::default() };
+        let (cables, wants, ..) = through(device);
+        assert!(cables.is_empty());
+        let [(SENDS, out), (RETURNS, back)] = &wants[..] else { panic!("{wants:?}") };
+        assert_eq!((&out.what, &out.channels), (&What::Output("out".into()), &vec![3, 4]));
+        assert_eq!(back.what, What::Source(From::Device("in".into()), false));
+
+        let (cables, wants, _, session) = through(Detour { daw: true, ..Default::default() });
+        assert_eq!(wants.iter().map(|w| w.0).collect::<Vec<_>>(), [SENDS, RETURNS]);
+        if ASIO {
+            assert!(cables.is_empty());
+            assert!(wants.iter().all(|(_, w)| w.what == What::Daw && w.channels == [1, 2]));
+        } else {
+            let seen: Vec<_> = cables.iter().map(|c| (c.id.as_str(), c.name.as_str(), c.microphone)).collect();
+            assert_eq!(seen, [("voice-send", "VOICE send", true), ("voice-return", "VOICE return", false)]);
+        }
+        // a copy has none, and a wide strip can't use it
+        let copy = session.duplicate_input(0).unwrap();
+        assert!(session.layout().input(copy).unwrap().detour.is_empty());
+        session.set_channels(Strip::Input(0), 4).unwrap();
+        assert!(session.layout().wants(&[]).is_empty() && session.layout().cables(&[]).is_empty());
+        let place = DetourPlace { daw: true, ..Default::default() };
+        assert!(session.set_detour(Strip::Input(0), place.clone()).is_err());
+        session.set_detour(Strip::Bus(0), place).unwrap();
+        assert_eq!(session.layout().wants(&[])[0].0, SENDS + INPUTS);
     }
 
     /// On this computer's real devices, if the driver is installed.

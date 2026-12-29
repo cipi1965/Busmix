@@ -7,6 +7,7 @@
 //! Nothing called from an audio thread locks, allocates, frees or makes a system call.
 
 mod controls;
+mod detour;
 mod effects;
 mod engine;
 mod grid;
@@ -19,7 +20,8 @@ mod shared;
 mod tap;
 
 pub use controls::{Bus, Controls, Level, Routes, Strip};
-pub use effects::{Compressor, Effects, Equalizer, Gate, Param};
+pub use detour::{Delay, Detour};
+pub use effects::{Compressor, Effects, Equalizer, Gate, Limiter, Param};
 pub use engine::{Disconnected, Engine, MAX_BLOCK, Patch, PatchError, engine};
 pub use grid::{Cell, Grid};
 pub use insert::{Insert, Seam};
@@ -34,10 +36,12 @@ pub use tap::Tap;
 pub const INPUTS: usize = 64;
 pub const BUSES: usize = 64;
 pub const SOURCES: usize = 128;
-/// Devices, applications and others that sources take their sound from
-pub const FEEDS: usize = SOURCES + 1;
-/// Devices and others that buses go to
-pub const OUTPUTS: usize = BUSES + 1;
+/// Inputs and buses
+pub const STRIPS: usize = INPUTS + BUSES;
+/// Devices, applications and others that sources take their sound from, or that a strip's sound comes back from
+pub const FEEDS: usize = SOURCES + STRIPS + 1;
+/// Devices and others that buses go to, or that a strip's sound goes out to
+pub const OUTPUTS: usize = BUSES + STRIPS + 1;
 
 /// The most pairs of channels a strip can have, and a device.
 pub const PAIRS: usize = 4;

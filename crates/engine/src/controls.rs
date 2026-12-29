@@ -1,4 +1,4 @@
-use crate::{BUSES, CHANNELS, Effects, Frame, Grid, INPUTS, Outputs, PAIRS, SOURCES};
+use crate::{BUSES, CHANNELS, Detour, Effects, Frame, Grid, INPUTS, Outputs, PAIRS, SOURCES};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 /// Everything a user interface sets and reads, from any thread. Inputs, buses and sources that aren't in use have a
@@ -32,6 +32,8 @@ impl Controls {
     pub fn close_bus(&self, bus: usize) {
         self.open.fetch_and(!(1 << bus), Relaxed);
         self.buses[bus].routes.reset();
+        self.buses[bus].effects.reset();
+        self.buses[bus].detour.reset();
         self.buses[bus].outputs.set(None);
         let to = self.inputs.iter().map(|i| &i.routes).chain(self.buses.iter().map(|b| &b.routes));
         to.for_each(|r| {
@@ -45,6 +47,12 @@ impl Controls {
     }
     pub(crate) fn open_buses(&self) -> u64 {
         self.open.load(Relaxed)
+    }
+
+    /// A strip's way out or back is another one now: inputs come first, then buses.
+    pub fn forget_delay(&self, strip: usize) {
+        let detour = if strip < INPUTS { &self.inputs[strip].detour } else { &self.buses[strip - INPUTS].detour };
+        detour.forget_delay();
     }
 
     /// Whether sending `from` to `to` would bring a bus's sound back to itself.
@@ -161,6 +169,8 @@ pub struct Strip {
     pub solo: AtomicBool,
     /// Before the fader
     pub effects: Effects,
+    /// After the effects
+    pub detour: Detour,
     pub routes: Routes,
 }
 
@@ -168,6 +178,10 @@ pub struct Strip {
 pub struct Bus {
     pub width: Width,
     pub level: Level,
+    /// Before the fader, but for the limiter, which comes after it
+    pub effects: Effects,
+    /// After the effects, but for the limiter
+    pub detour: Detour,
     pub routes: Routes,
     /// Which of its channels go where in its device
     pub outputs: Outputs,
@@ -246,6 +260,7 @@ impl Strip {
         self.level.reset();
         self.solo.store(false, Relaxed);
         self.effects.reset();
+        self.detour.reset();
         self.routes.reset();
     }
     pub fn route(&self, bus: usize, on: bool) {

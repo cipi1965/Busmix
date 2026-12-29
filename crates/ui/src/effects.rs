@@ -1,8 +1,10 @@
-//! The panel with an input's effects, from the design (FigCraft, "Effects").
+//! The panel with the effects of an input or a bus, from the design (FigCraft, "Effects", "Effects of
+//! buses" and "Equalizer with six bands").
 
 use crate::look::*;
 use crate::mixer::{Held, List, Mixer};
 use crate::strips::icon;
+use busmix_io::Strip;
 use busmix_io::engine::{Effects, Equalizer, Param};
 use gpui::{
     AccessibleAction, AnyElement, Bounds, Context, Div, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent,
@@ -29,8 +31,14 @@ pub enum Dial {
     Attack,
     Release,
     Makeup,
-    /// The width of the equalizer's middle band
-    Width,
+    Ceiling,
+    LimiterRelease,
+    /// Of a band of the equalizer
+    Frequency(Band),
+    /// Of one that isn't a cut
+    Gain(Band),
+    /// Of one that isn't a cut
+    Width(Band),
 }
 
 /// How values are spread over a path.
@@ -86,15 +94,29 @@ impl Dial {
             Dial::Attack => &e.compressor.attack,
             Dial::Release => &e.compressor.release,
             Dial::Makeup => &e.compressor.makeup,
-            Dial::Width => &e.equalizer.mid_q,
+            Dial::Ceiling => &e.limiter.ceiling,
+            Dial::LimiterRelease => &e.limiter.release,
+            Dial::Frequency(band) => band.params(&e.equalizer).hz,
+            Dial::Gain(band) => band.params(&e.equalizer).level.expect("cuts have no gain").0,
+            Dial::Width(band) => band.params(&e.equalizer).level.expect("cuts have no width").1,
         }
     }
     fn scale(self) -> Scale {
         match self {
-            Dial::GateRelease | Dial::Ratio | Dial::Attack | Dial::Release | Dial::Width => Scale::Ratios,
+            Dial::GateRelease
+            | Dial::Ratio
+            | Dial::Attack
+            | Dial::Release
+            | Dial::LimiterRelease
+            | Dial::Frequency(_)
+            | Dial::Width(_) => Scale::Ratios,
             Dial::GateHold => Scale::Squares,
             _ => Scale::Even,
         }
+    }
+    /// What values on an even scale are whole numbers of
+    fn step(self) -> f32 {
+        if matches!(self, Dial::Gain(_)) { 0.5 } else { 1.0 }
     }
     fn name(self) -> &'static str {
         match self {
@@ -104,30 +126,39 @@ impl Dial {
             Dial::GateRelease => "Closes in",
             Dial::Ratio => "Ratio",
             Dial::Attack => "Reacts in",
-            Dial::Release => "Lets go in",
+            Dial::Release | Dial::LimiterRelease => "Lets go in",
             Dial::Makeup => "Louder by",
-            Dial::Width => "Width",
+            Dial::Ceiling => "Never above",
+            Dial::Frequency(_) => "Frequency",
+            Dial::Gain(_) => "Gain",
+            Dial::Width(_) => "Width",
         }
     }
     fn text(self, e: &Effects) -> String {
         let value = self.param(e).get();
         match self {
-            Dial::GateHold | Dial::GateRelease | Dial::Attack | Dial::Release => format!("{} ms", tidy(value)),
+            Dial::GateHold | Dial::GateRelease | Dial::Attack | Dial::Release | Dial::LimiterRelease => {
+                format!("{} ms", tidy(value))
+            }
             Dial::Ratio => format!("{} : 1", tidy(value)),
-            Dial::Width => format!("Width {:.1}", value),
+            Dial::Frequency(_) => hertz(value),
+            Dial::Gain(_) => format!("{value:+.1} dB"),
+            Dial::Width(_) => format!("{value:.1}"),
             _ => format!("{value:.0} dB"),
         }
     }
     pub fn set_position(self, e: &Effects, position: f32) {
         let param = self.param(e);
         let value = value(param, self.scale(), position);
-        param.set(if self.scale() == Scale::Even { value.round() } else { tidy(value) });
+        let step = self.step();
+        param.set(if self.scale() == Scale::Even { (value / step).round() * step } else { tidy(value) });
     }
     /// One step of the keyboard up or down.
     fn nudge(self, e: &Effects, by: f32) {
         let param = self.param(e);
         if self.scale() == Scale::Even {
-            param.set(param.get().round() + by);
+            let step = self.step();
+            param.set(((param.get() / step).round() + by) * step);
             return;
         }
         // small steps can disappear in rounding
@@ -146,8 +177,21 @@ impl Dial {
 pub enum Band {
     Cut,
     Low,
-    Mid,
+    LowMid,
+    /// In the setup, it's the one called mid
+    HighMid,
     High,
+    HighCut,
+}
+
+/// The settings of a band.
+struct Params<'a> {
+    on: &'a AtomicBool,
+    hz: &'a Param,
+    /// Its gain and width, if it isn't a cut
+    level: Option<(&'a Param, &'a Param)>,
+    /// Whether it's of the second of two kinds, what they are together, and each
+    kind: Option<(&'a AtomicBool, &'static str, [&'static str; 2])>,
 }
 
 /// Where a frequency is on the graph, 0 to 1, from 20 Hz to 20 kHz.
@@ -163,76 +207,91 @@ fn up(db: f32) -> f32 {
 }
 
 impl Band {
-    const ALL: [Band; 4] = [Band::Cut, Band::Low, Band::Mid, Band::High];
+    const ALL: [Band; 6] = [Band::Cut, Band::Low, Band::LowMid, Band::HighMid, Band::High, Band::HighCut];
 
     fn name(self) -> &'static str {
         match self {
             Band::Cut => "Low cut",
             Band::Low => "Low",
-            Band::Mid => "Mid",
+            Band::LowMid => "Low mid",
+            Band::HighMid => "High mid",
             Band::High => "High",
+            Band::HighCut => "High cut",
         }
     }
-    /// Its frequency and gain
-    fn params(self, e: &Equalizer) -> (&Param, Option<&Param>) {
-        match self {
-            Band::Cut => (&e.cut, None),
-            Band::Low => (&e.low, Some(&e.low_gain)),
-            Band::Mid => (&e.mid, Some(&e.mid_gain)),
-            Band::High => (&e.high, Some(&e.high_gain)),
-        }
+    fn params(self, e: &Equalizer) -> Params<'_> {
+        const SHAPES: [&str; 2] = ["Shelf", "Bell"];
+        const SLOPES: [&str; 2] = ["12 dB", "24 dB"];
+        let (on, hz, level, kind) = match self {
+            Band::Cut => (&e.cutting, &e.cut, None, Some((&e.cut_steep, "Per octave", SLOPES))),
+            Band::Low => (&e.low_on, &e.low, Some((&e.low_gain, &e.low_q)), Some((&e.low_bell, "", SHAPES))),
+            Band::LowMid => (&e.low_mid_on, &e.low_mid, Some((&e.low_mid_gain, &e.low_mid_q)), None),
+            Band::HighMid => (&e.mid_on, &e.mid, Some((&e.mid_gain, &e.mid_q)), None),
+            Band::High => (&e.high_on, &e.high, Some((&e.high_gain, &e.high_q)), Some((&e.high_bell, "", SHAPES))),
+            Band::HighCut => (&e.high_cutting, &e.high_cut, None, Some((&e.high_cut_steep, "Per octave", SLOPES))),
+        };
+        Params { on, hz, level, kind }
+    }
+    fn is_cut(self) -> bool {
+        matches!(self, Band::Cut | Band::HighCut)
+    }
+    fn dials(self) -> Vec<Dial> {
+        let all = [Dial::Frequency(self), Dial::Gain(self), Dial::Width(self)];
+        all[..if self.is_cut() { 1 } else { 3 }].to_vec()
     }
     fn place(self, e: &Equalizer, rate: u32) -> [f32; 2] {
-        let (hz, gain) = self.params(e);
-        let db = match gain {
-            Some(gain) => gain.get(),
-            None if e.cutting.load(Relaxed) => e.response(hz.get(), rate as f32).clamp(-18.0, 18.0),
+        let Params { on, hz, level, .. } = self.params(e);
+        let db = match level {
+            Some((gain, _)) => gain.get(),
+            None if on.load(Relaxed) => e.response(hz.get(), rate as f32).clamp(-18.0, 18.0),
             None => 0.0,
         };
         [across(hz.get()), up(db)]
     }
     pub fn move_to(self, e: &Effects, x: f32, y: f32) {
-        let (hz, gain) = self.params(&e.equalizer);
+        let Params { on, hz, level, .. } = self.params(&e.equalizer);
         hz.set(tidy(frequency(x)));
-        match gain {
-            Some(gain) => gain.set(((y * 36.0 - 18.0) * 2.0).round() / 2.0),
-            // whoever moves it wants to hear it
-            None => e.equalizer.cutting.store(true, Relaxed),
+        if let Some((gain, _)) = level {
+            gain.set(((y * 36.0 - 18.0) * 2.0).round() / 2.0);
         }
+        // whoever moves it wants to hear it
+        on.store(true, Relaxed);
     }
     fn reset(self, e: &Equalizer) {
-        let (hz, gain) = self.params(e);
+        let Params { hz, level, .. } = self.params(e);
         hz.reset();
-        gain.into_iter().for_each(Param::reset);
-        if self == Band::Mid {
-            e.mid_q.reset();
-        }
+        level.into_iter().for_each(|(gain, width)| {
+            gain.reset();
+            width.reset();
+        });
     }
-    fn text(self, e: &Equalizer) -> [String; 2] {
-        let (hz, gain) = self.params(e);
-        let what = match gain {
-            Some(gain) => format!("{:+.1} dB", gain.get()),
-            None if e.cutting.load(Relaxed) => "On".into(),
-            None => "Off".into(),
-        };
-        [hertz(hz.get()), what]
+    /// For those who can't see it
+    fn text(self, e: &Equalizer) -> String {
+        let Params { on, hz, level, .. } = self.params(e);
+        let gain = level.map(|(gain, _)| format!(", {:+.1} dB", gain.get())).unwrap_or_default();
+        let off = if on.load(Relaxed) { "" } else { ", off" };
+        format!("{}, {}{gain}{off}", self.name(), hertz(hz.get()))
     }
 }
 
 /// What the panel's meters show, in dB.
 pub struct Shown {
     level: f32,
+    /// By the compressor
     reduction: f32,
+    /// By the limiter
+    limited: f32,
 }
 impl Default for Shown {
     fn default() -> Self {
-        Self { level: -80.0, reduction: 0.0 }
+        Self { level: -80.0, reduction: 0.0, limited: 0.0 }
     }
 }
 impl Shown {
     pub fn update(&mut self, e: &Effects, fall: f32) {
         self.level = (20.0 * e.take_peak().log10()).max(self.level - fall).clamp(-80.0, 0.0);
         self.reduction = e.compressor.take_reduction().max(self.reduction - fall).clamp(0.0, MOST);
+        self.limited = e.limiter.take_reduction().max(self.limited - fall).clamp(0.0, MOST);
     }
 }
 
@@ -241,18 +300,31 @@ enum Effect {
     Gate,
     Equalizer,
     Compressor,
+    Limiter,
 }
 impl Effect {
-    const ALL: [(Effect, &'static str, &'static str, &'static str); 3] = [
-        (Effect::Gate, "gate", "Gate", "Gate"),
-        (Effect::Equalizer, "equalizer", "EQ", "Equalizer"),
-        (Effect::Compressor, "compressor", "Comp", "Compressor"),
-    ];
+    /// Those of a strip, in the order the sound goes through them
+    fn all(strip: Strip) -> [Effect; 3] {
+        match strip {
+            Strip::Input(_) => [Effect::Gate, Effect::Equalizer, Effect::Compressor],
+            Strip::Bus(_) => [Effect::Equalizer, Effect::Compressor, Effect::Limiter],
+        }
+    }
+    /// For element IDs, on a button, and in full
+    fn names(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Effect::Gate => ("gate", "Gate", "Gate"),
+            Effect::Equalizer => ("equalizer", "EQ", "Equalizer"),
+            Effect::Compressor => ("compressor", "Comp", "Compressor"),
+            Effect::Limiter => ("limiter", "Limit", "Limiter"),
+        }
+    }
     fn on(self, e: &Effects) -> &AtomicBool {
         match self {
             Effect::Gate => &e.gate.on,
             Effect::Equalizer => &e.equalizer.on,
             Effect::Compressor => &e.compressor.on,
+            Effect::Limiter => &e.limiter.on,
         }
     }
 }
@@ -278,20 +350,25 @@ pub fn drawn_switch(what: Stateful<Div>, on: bool) -> Stateful<Div> {
 }
 
 impl Mixer {
-    fn effects(&self, input: usize) -> &Effects {
-        &self.controls().inputs[input].effects
+    fn effects(&self, strip: Strip) -> &Effects {
+        strip.effects(self.controls())
     }
 
     /// The buttons on a strip. They show what's on, and open the panel.
-    pub fn effect_buttons(&self, input: usize, name: &str, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let buttons = Effect::ALL.map(|(effect, id, short, long)| {
-            let on = effect.on(self.effects(input)).load(Relaxed);
+    pub fn effect_buttons(&self, strip: Strip, name: &str, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let place = match strip {
+            Strip::Input(i) => i.to_string(),
+            Strip::Bus(b) => format!("bus-{b}"),
+        };
+        let buttons = Effect::all(strip).map(|effect| {
+            let (id, short, long) = effect.names();
+            let on = effect.on(self.effects(strip)).load(Relaxed);
             let (back, front) = if on { LIT } else { (BUTTON, SECONDARY) };
             let label = format!("{name}: {long}, {}. Opens the effects", if on { "on" } else { "off" });
             let press = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
-                this.open_menu(List::Effects(input), window, cx)
+                this.open_menu(List::Effects(strip), window, cx)
             };
-            self.pressable(format!("effects-{id}-{input}"), Role::Button, label, press, cx)
+            self.pressable(format!("effects-{id}-{place}"), Role::Button, label, press, cx)
                 .flex_1()
                 .h(px(24.))
                 .flex()
@@ -310,23 +387,23 @@ impl Mixer {
         div().flex().flex_none().gap(px(5.)).children(buttons)
     }
 
-    fn change(&mut self, input: usize, cx: &mut Context<Self>, change: impl FnOnce(&Effects)) {
-        change(self.effects(input));
+    fn change(&mut self, strip: Strip, cx: &mut Context<Self>, change: impl FnOnce(&Effects)) {
+        change(self.effects(strip));
         cx.notify();
     }
 
     /// Keys, scrolling and screen readers, for something that has a dial.
-    fn turnable(&self, what: Stateful<Div>, input: usize, dial: Dial, cx: &mut Context<Self>) -> Stateful<Div> {
-        let param = dial.param(self.effects(input));
+    fn turnable(&self, what: Stateful<Div>, strip: Strip, dial: Dial, cx: &mut Context<Self>) -> Stateful<Div> {
+        let param = dial.param(self.effects(strip));
         let (more, less) = (cx.entity().downgrade(), cx.entity().downgrade());
         what.aria_numeric_value(param.get() as f64)
             .aria_min_numeric_value(*param.range().start() as f64)
             .aria_max_numeric_value(*param.range().end() as f64)
             .on_a11y_action(AccessibleAction::Increment, move |_, _, cx| {
-                let _ = more.update(cx, |this, cx| this.change(input, cx, |e| dial.nudge(e, 1.0)));
+                let _ = more.update(cx, |this, cx| this.change(strip, cx, |e| dial.nudge(e, 1.0)));
             })
             .on_a11y_action(AccessibleAction::Decrement, move |_, _, cx| {
-                let _ = less.update(cx, |this, cx| this.change(input, cx, |e| dial.nudge(e, -1.0)));
+                let _ = less.update(cx, |this, cx| this.change(strip, cx, |e| dial.nudge(e, -1.0)));
             })
             .on_key_down(cx.listener(move |this, e: &KeyDownEvent, _, cx| {
                 let by = match e.keystroke.key.as_str() {
@@ -334,17 +411,17 @@ impl Mixer {
                     "down" | "left" => -1.0,
                     _ => return,
                 };
-                this.change(input, cx, |e| dial.nudge(e, by));
+                this.change(strip, cx, |e| dial.nudge(e, by));
                 // it would go to the next one
                 cx.stop_propagation();
             }))
-            .on_scroll(cx.listener(move |this, e, _, cx| this.scroll(input, dial, e, cx)))
+            .on_scroll(cx.listener(move |this, e, _, cx| this.scroll(strip, dial, e, cx)))
     }
 
-    fn dial(&self, input: usize, dial: Dial, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let effects = self.effects(input);
+    fn dial(&self, strip: Strip, dial: Dial, width: f32, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let effects = self.effects(strip);
         let at = position(dial.param(effects), dial.scale());
-        let path = SIDE - 12.0;
+        let path = width - 12.0;
         let id = format!("dial-{dial:?}");
         let selector = id.clone();
         let slider = div()
@@ -356,7 +433,7 @@ impl Mixer {
             .tab_stop(true)
             .relative()
             .flex_none()
-            .w(px(SIDE))
+            .w(px(width))
             .h(px(30.))
             .cursor_pointer()
             .rounded(px(3.))
@@ -366,11 +443,11 @@ impl Mixer {
                 cx.listener(move |this, e: &MouseDownEvent, _, cx| {
                     if e.click_count == 2 {
                         this.drag = None;
-                        this.change(input, cx, |e| dial.param(e).reset());
+                        this.change(strip, cx, |e| dial.param(e).reset());
                         return;
                     }
-                    let at = position(dial.param(this.effects(input)), dial.scale());
-                    this.hold(Held::Dial(input, dial), e.position, [at, 0.0], [path, f32::INFINITY]);
+                    let at = position(dial.param(this.effects(strip)), dial.scale());
+                    this.hold(Held::Dial(strip, dial), e.position, [at, 0.0], [path, f32::INFINITY]);
                     cx.notify();
                 }),
             )
@@ -383,17 +460,17 @@ impl Mixer {
                     .child(dial.name())
                     .child(div().text_color(rgb(TEXT)).child(dial.text(effects))),
             )
-            .child(bar(20., 0., SIDE, 4., TRACK))
+            .child(bar(20., 0., width, 4., TRACK))
             .child(bar(20., 0., 6. + path * at, 4., SECONDARY))
             .child(bar(16., path * at, 12., 12., KNOB));
-        self.turnable(slider, input, dial, cx)
+        self.turnable(slider, strip, dial, cx)
     }
 
-    fn switch(&self, input: usize, effect: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let (effect, id, _, name) = Effect::ALL[effect];
-        let on = effect.on(self.effects(input)).load(Relaxed);
+    fn switch(&self, strip: Strip, effect: Effect, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let (id, _, name) = effect.names();
+        let on = effect.on(self.effects(strip)).load(Relaxed);
         let press = move |this: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
-            this.change(input, cx, |e| {
+            this.change(strip, cx, |e| {
                 effect.on(e).fetch_xor(true, Relaxed);
             });
         };
@@ -411,9 +488,9 @@ impl Mixer {
             .child(switch)
     }
 
-    fn graph(&self, input: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn graph(&self, strip: Strip, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let [width, height] = GRAPH;
-        let equalizer = &self.effects(input).equalizer;
+        let equalizer = &self.effects(strip).equalizer;
         let on = equalizer.on.load(Relaxed);
         let rate = self.layout.sound.rate as f32;
         let curve: Vec<f32> = (0..=170).map(|i| up(equalizer.response(frequency(i as f32 / 170.0), rate))).collect();
@@ -447,7 +524,7 @@ impl Mixer {
                 .text_color(rgb(SECONDARY))
                 .child(text)
         });
-        let points = Band::ALL.map(|band| self.point(input, band, cx));
+        let points = Band::ALL.map(|band| self.point(strip, band, cx));
         div()
             .relative()
             .flex_none()
@@ -462,11 +539,10 @@ impl Mixer {
             .children(points)
     }
 
-    fn point(&self, input: usize, band: Band, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let equalizer = &self.effects(input).equalizer;
+    fn point(&self, strip: Strip, band: Band, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let equalizer = &self.effects(strip).equalizer;
         let [x, y] = band.place(equalizer, self.layout.sound.rate);
-        let [hz, what] = band.text(equalizer);
-        let off = band == Band::Cut && !equalizer.cutting.load(Relaxed);
+        let off = !band.params(equalizer).on.load(Relaxed);
         let colour = match band {
             _ if off => 0x5b606b,
             _ if band == self.band => PHYSICAL.0,
@@ -480,7 +556,7 @@ impl Mixer {
             .id(SharedString::from(id))
             .debug_selector(move || selector)
             .role(Role::Slider)
-            .aria_label(format!("{}, {hz}, {what}", band.name()))
+            .aria_label(band.text(equalizer))
             .focusable()
             .tab_stop(true)
             .absolute()
@@ -499,11 +575,11 @@ impl Mixer {
                     this.band = band;
                     if e.click_count == 2 {
                         this.drag = None;
-                        this.change(input, cx, |e| band.reset(&e.equalizer));
+                        this.change(strip, cx, |e| band.reset(&e.equalizer));
                         return;
                     }
-                    let place = band.place(&this.effects(input).equalizer, this.layout.sound.rate);
-                    this.hold(Held::Point(input, band), e.position, place, GRAPH);
+                    let place = band.place(&this.effects(strip).equalizer, this.layout.sound.rate);
+                    this.hold(Held::Point(strip, band), e.position, place, GRAPH);
                     cx.notify();
                 }),
             )
@@ -516,11 +592,11 @@ impl Mixer {
                     _ => return,
                 };
                 this.band = band;
-                this.change(input, cx, |e| {
-                    let (hz, gain) = band.params(&e.equalizer);
+                this.change(strip, cx, |e| {
+                    let Params { hz, level, .. } = band.params(&e.equalizer);
                     if sideways != 0.0 {
                         hz.set(tidy(hz.get() * 1.06f32.powf(sideways)));
-                    } else if let Some(gain) = gain {
+                    } else if let Some((gain, _)) = level {
                         gain.set(gain.get() + upwards);
                     }
                 });
@@ -533,73 +609,113 @@ impl Mixer {
                     .bg(rgb(colour))
                     .when(band == self.band, |d| d.border_2().border_color(rgb(TEXT))),
             );
-        if band != Band::Mid {
+        if band.is_cut() {
             return point;
         }
-        point.on_scroll(cx.listener(move |this, e, _, cx| this.scroll(input, Dial::Width, e, cx)))
+        point.on_scroll(cx.listener(move |this, e, _, cx| this.scroll(strip, Dial::Width(band), e, cx)))
     }
 
     /// Turns a dial by scrolling, in whole steps.
-    fn scroll(&mut self, input: usize, dial: Dial, e: &ScrollEvent, cx: &mut Context<Self>) {
+    fn scroll(&mut self, strip: Strip, dial: Dial, e: &ScrollEvent, cx: &mut Context<Self>) {
         self.scrolled += f32::from(e.delta.pixel_delta(px(20.)).y) / 10.0;
         let steps = self.scrolled.trunc();
         if steps != 0.0 {
             self.scrolled -= steps;
-            self.change(input, cx, |e| dial.nudge(e, steps));
+            self.change(strip, cx, |e| dial.nudge(e, steps));
         }
         cx.stop_propagation();
     }
 
-    /// The numbers of a band. Pressed, it's marked; the low cut goes on or off.
-    fn numbers(&self, input: usize, band: Band, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let effects = self.effects(input);
-        let [hz, what] = band.text(&effects.equalizer);
-        let cutting = effects.equalizer.cutting.load(Relaxed);
+    /// Chooses the band whose settings are shown.
+    fn band_button(&self, strip: Strip, band: Band, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let press = move |this: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
             this.band = band;
-            this.change(input, cx, |e| {
-                if band == Band::Cut {
-                    e.equalizer.cutting.fetch_xor(true, Relaxed);
-                }
-            });
+            cx.notify();
         };
-        let role = if band == Band::Cut { Role::Switch } else { Role::Button };
-        let label = format!("{}, {hz}, {what}", band.name());
-        let box_ = self
-            .pressable(format!("band-{band:?}"), role, label, press, cx)
-            .when(band == Band::Cut, |d| d.aria_toggled(if cutting { Toggled::True } else { Toggled::False }))
+        let label = band.text(&self.effects(strip).equalizer);
+        let (back, front) = if band == self.band { (HIGHLIGHT, TEXT) } else { (STRIP, SECONDARY) };
+        self.pressable(format!("band-{band:?}"), Role::RadioButton, label, press, cx)
+            .aria_toggled(if band == self.band { Toggled::True } else { Toggled::False })
             .flex_1()
-            .h(px(62.))
-            .px(px(8.))
-            .pt(px(6.))
+            .h(px(24.))
+            .flex()
+            .items_center()
+            .justify_center()
             .rounded(px(6.))
             .border_1()
-            .border_color(rgb(if band == self.band { HIGHLIGHT } else { STRIP }))
+            .border_color(rgb(back))
             .focus_visible(|s| s.border_color(rgb(TEXT)))
-            .bg(rgb(if band == self.band { HIGHLIGHT } else { STRIP }))
+            .bg(rgb(back))
             .text_size(px(10.))
-            .line_height(px(12.))
-            .text_color(rgb(SECONDARY))
-            .child(
-                div()
-                    .h(px(14.))
-                    .text_size(px(11.))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(rgb(TEXT))
-                    .child(band.name()),
-            )
-            .child(hz)
-            .child(div().child(what));
-        if band != Band::Mid {
-            return box_;
-        }
-        self.turnable(box_.child(div().child(Dial::Width.text(effects))), input, Dial::Width, cx)
+            .text_color(rgb(front))
+            .child(band.name())
     }
 
-    pub fn panel(&self, input: usize, name: &str, focus: &FocusHandle, cx: &mut Context<Self>) -> AnyElement {
-        let effects = self.effects(input);
-        let gate = [Dial::GateThreshold, Dial::GateRange, Dial::GateHold, Dial::GateRelease];
-        let compressor = [Dial::Threshold, Dial::Ratio, Dial::Attack, Dial::Release, Dial::Makeup];
+    /// The name of the band that's chosen, what kind it is, and its switch
+    fn band_head(&self, strip: Strip, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let band = self.band;
+        let Params { on, kind, .. } = band.params(&self.effects(strip).equalizer);
+        let press = move |this: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
+            this.change(strip, cx, |e| {
+                band.params(&e.equalizer).on.fetch_xor(true, Relaxed);
+            });
+        };
+        let on = on.load(Relaxed);
+        let switch = self.pressable("switch-band".into(), Role::Switch, band.name().into(), press, cx);
+        let kind = kind.map(|(second, what, names)| {
+            let second = second.load(Relaxed);
+            let choices = [false, true].map(|is| {
+                let name = names[is as usize];
+                let press = move |this: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
+                    this.change(strip, cx, |e| {
+                        band.params(&e.equalizer).kind.iter().for_each(|(second, ..)| second.store(is, Relaxed));
+                    });
+                };
+                let (back, front) = if second == is { LIT } else { (STRIP, SECONDARY) };
+                let label = format!("{name} {}", what.to_lowercase()).trim().to_owned();
+                self.pressable(format!("kind-{name}"), Role::RadioButton, label, press, cx)
+                    .aria_toggled(if second == is { Toggled::True } else { Toggled::False })
+                    .w(px(52.))
+                    .h(px(18.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(5.))
+                    .border_1()
+                    .border_color(rgb(back))
+                    .focus_visible(|s| s.border_color(rgb(PHYSICAL.0)))
+                    .bg(rgb(back))
+                    .text_color(rgb(front))
+                    .child(name)
+            });
+            div()
+                .flex()
+                .items_center()
+                .gap(px(14.))
+                .text_size(px(10.))
+                .text_color(rgb(SECONDARY))
+                .child(what)
+                .child(div().flex().rounded(px(5.)).bg(rgb(STRIP)).children(choices))
+        });
+        div()
+            .h(px(18.))
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .child(
+                div()
+                    .flex_1()
+                    .text_size(px(11.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(if on { TEXT } else { SECONDARY }))
+                    .child(band.name()),
+            )
+            .children(kind)
+            .child(drawn_switch(switch, on))
+    }
+
+    pub fn panel(&self, strip: Strip, name: &str, focus: &FocusHandle, cx: &mut Context<Self>) -> AnyElement {
+        let effects = self.effects(strip);
         // on the slider's scale, so that its knob is where the mark is
         let path = SIDE - 12.0;
         let level = (self.shown.level + 80.0) / 80.0;
@@ -611,15 +727,14 @@ impl Mixer {
             .child(bar(3., 0., SIDE, 6., TRACK))
             .children((level > 0.0).then(|| bar(3., 0., 6. + path * level, 6., METER[0])))
             .child(bar(0., 5. + path * mark, 2., 12., TEXT));
-        let reduction = SIDE * self.shown.reduction / MOST;
-        let reduction = div().relative().flex_none().h(px(12.)).child(bar(3., 0., SIDE, 6., TRACK)).child(bar(
-            3.,
-            SIDE - reduction,
-            reduction,
-            6.,
-            METER[1],
-        ));
-        let side = |head: AnyElement, meter: Div, dials: Vec<AnyElement>| {
+        let reduction = |db: f32| {
+            let width = SIDE * db / MOST;
+            let bars = div().relative().flex_none().h(px(12.)).child(bar(3., 0., SIDE, 6., TRACK));
+            bars.child(bar(3., SIDE - width, width, 6., METER[1]))
+        };
+        let side = |effect: Effect, meter: Div, dials: &[Dial], cx: &mut Context<Self>| {
+            let head = self.switch(strip, effect, cx).into_any_element();
+            let dials: Vec<_> = dials.iter().map(|d| self.dial(strip, *d, SIDE, cx).into_any_element()).collect();
             div()
                 .flex_none()
                 .w(px(SIDE))
@@ -631,7 +746,7 @@ impl Mixer {
                 .children(dials)
         };
         let reset = move |this: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
-            this.change(input, cx, Effects::reset);
+            this.change(strip, cx, Effects::reset);
         };
         let link = |button: Stateful<Div>| {
             button
@@ -660,30 +775,36 @@ impl Mixer {
                     .p(px(3.))
                     .child(icon(9., SECONDARY, CROSS)),
             );
-        let numbers = Band::ALL.map(|band| self.numbers(input, band, cx));
-        let columns = div()
+        let bands = Band::ALL.map(|band| self.band_button(strip, band, cx));
+        let dials = self.band.dials();
+        let gap = 17.0;
+        let width = (GRAPH[0] + gap) / dials.len() as f32 - gap;
+        let dials: Vec<_> = dials.into_iter().map(|d| self.dial(strip, d, width, cx).into_any_element()).collect();
+        let equalizer = div()
+            .flex_none()
+            .w(px(GRAPH[0]))
             .flex()
-            .gap(px(24.))
-            .child(side(
-                self.switch(input, 0, cx).into_any_element(),
-                level,
-                gate.map(|d| self.dial(input, d, cx).into_any_element()).into(),
-            ))
-            .child(
-                div()
-                    .flex_none()
-                    .w(px(GRAPH[0]))
-                    .flex()
-                    .flex_col()
-                    .child(self.switch(input, 1, cx))
-                    .child(div().mt(px(12.)).child(self.graph(input, cx)))
-                    .child(div().mt(px(10.)).flex().gap(px(8.)).children(numbers)),
-            )
-            .child(side(
-                self.switch(input, 2, cx).into_any_element(),
-                reduction,
-                compressor.map(|d| self.dial(input, d, cx).into_any_element()).into(),
-            ));
+            .flex_col()
+            .child(self.switch(strip, Effect::Equalizer, cx))
+            .child(div().mt(px(12.)).child(self.graph(strip, cx)))
+            .child(div().mt(px(10.)).flex().gap(px(4.)).children(bands))
+            .child(div().mt(px(10.)).child(self.band_head(strip, cx)))
+            .child(div().mt(px(10.)).flex().gap(px(gap)).children(dials));
+        let compressor = [Dial::Threshold, Dial::Ratio, Dial::Attack, Dial::Release, Dial::Makeup];
+        let compressor = side(Effect::Compressor, reduction(self.shown.reduction), &compressor, cx);
+        let columns = div().flex().gap(px(24.));
+        // in the order the sound goes through them
+        let columns = match strip {
+            Strip::Input(_) => {
+                let gate = [Dial::GateThreshold, Dial::GateRange, Dial::GateHold, Dial::GateRelease];
+                columns.child(side(Effect::Gate, level, &gate, cx)).child(equalizer).child(compressor)
+            }
+            Strip::Bus(_) => {
+                let limiter = [Dial::Ceiling, Dial::LimiterRelease];
+                let limiter = side(Effect::Limiter, reduction(self.shown.limited), &limiter, cx);
+                columns.child(equalizer).child(compressor).child(limiter)
+            }
+        };
         let panel = div()
             .id("effects")
             .role(Role::Dialog)
@@ -692,7 +813,7 @@ impl Mixer {
             .tab_stop(true)
             .occlude()
             .w(px(782.))
-            .h(px(300.))
+            .h(px(334.))
             .p(px(16.))
             .pt(px(12.))
             .flex()
@@ -714,7 +835,7 @@ impl Mixer {
 mod tests {
     use super::*;
 
-    const DIALS: [Dial; 10] = [
+    const DIALS: [Dial; 11] = [
         Dial::GateThreshold,
         Dial::GateRange,
         Dial::GateHold,
@@ -724,19 +845,21 @@ mod tests {
         Dial::Attack,
         Dial::Release,
         Dial::Makeup,
-        Dial::Width,
+        Dial::Ceiling,
+        Dial::LimiterRelease,
     ];
 
     #[test]
     fn dials_reach_all_values_with_the_mouse_and_the_keyboard() {
-        for dial in DIALS {
+        for dial in DIALS.into_iter().chain(Band::ALL.into_iter().flat_map(Band::dials)) {
             let effects = Effects::default();
             let param = dial.param(&effects);
             let (low, high) = (*param.range().start(), *param.range().end());
             let usual = param.get();
             let at = position(param, dial.scale());
             dial.set_position(&effects, at);
-            assert_eq!(param.get(), usual, "{dial:?} moves by itself");
+            // the usual width of a shelf has more digits than are shown
+            assert!((param.get() - usual).abs() < 0.01, "{dial:?} moves by itself");
             dial.set_position(&effects, -3.0);
             assert_eq!((param.get(), position(param, dial.scale())), (low, 0.0));
             // each key press does something, all the way

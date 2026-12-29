@@ -1,7 +1,9 @@
 //! Sessions with devices that come and go. Everything played is silent.
 
 use busmix_io::engine::{Cell, Grid, Matrix};
-use busmix_io::{Bus, Config, Crossing, From, Goes, Input, Session, SlotStatus, Sound, Source, Strip, new_id};
+use busmix_io::{
+    Bus, Config, Crossing, DetourPlace, From, Goes, Input, Session, SlotStatus, Sound, Source, Strip, new_id,
+};
 use std::time::{Duration, Instant};
 
 fn until(session: &Session, what: &str, ready: impl Fn(&Session) -> bool) {
@@ -145,7 +147,7 @@ fn rate_and_buffer_change_while_it_runs() {
     }
     // as fast as anyone can click
     for n in 0..30 {
-        let sound = Sound { rate: Sound::RATES[n % 3], buffer: Sound::BUFFERS[n % 4] };
+        let sound = Sound { rate: Sound::RATES[n % 3], buffer: Sound::BUFFERS[n % Sound::BUFFERS.len()] };
         session.set_sound(sound).unwrap();
         std::thread::sleep(Duration::from_millis(3));
     }
@@ -269,10 +271,19 @@ fn a_saved_setup_comes_back_the_same() {
     let sources = format!("{TONE}, {{ from = {{ app = \"no-such-app\" }}, gain = -8.7, direct = true }}");
     let mut config = setup(&["", &sources], &["mute = true\nto = [\"b2\"]", "device = \"nothing\"", ""]);
     config.sound = Sound { rate: 96_000, buffer: 256 };
+    config.buffers = [("nothing".to_owned(), 64)].into();
     let input = &mut config.inputs[1];
     (input.gate.on, input.gate.threshold) = (true, -52.3);
     (input.equalizer.cutting, input.equalizer.cut, input.equalizer.high_gain) = (true, 120.0, -2.5);
+    let equalizer = &mut input.equalizer;
+    (equalizer.cut_steep, equalizer.low_bell, equalizer.high_on) = (true, true, false);
+    (equalizer.low_q, equalizer.low_mid, equalizer.low_mid_gain) = (1.4, 380.0, -4.0);
+    (equalizer.high_cutting, equalizer.high_cut) = (true, 15_500.0);
     (input.compressor.on, input.compressor.ratio, input.compressor.makeup) = (true, 4.5, 3.1);
+    let bus = &mut config.buses[2];
+    (bus.equalizer.on, bus.equalizer.low_gain) = (true, 2.5);
+    (bus.compressor.on, bus.compressor.threshold) = (true, -31.2);
+    (bus.limiter.on, bus.limiter.ceiling, bus.limiter.release) = (true, -3.5, 80.0);
     let session = Session::start(&config, None).unwrap();
     assert_eq!(session.config(), config);
     let copy = session.duplicate_input(1).unwrap();
@@ -308,7 +319,17 @@ mod unplugging {
     struct Fake(AudioObjectID);
     impl Fake {
         fn plug_in(uid: &str) -> Self {
-            let real = platform::devices().unwrap().into_iter().find(|d| d.default_output).expect("no output device");
+            Self::of(uid, |d| d.default_output)
+        }
+        /// One with inputs too, like an audio interface.
+        fn interface(uid: &str) -> Self {
+            Self::of(uid, |d| d.default_output || d.default_input)
+        }
+        fn of(uid: &str, parts: impl Fn(&busmix_io::Device) -> bool) -> Self {
+            let mut real: Vec<_> = platform::devices().unwrap().into_iter().filter(|d| parts(d)).collect();
+            // the first one has the clock
+            real.sort_by_key(|d| !d.default_output);
+            assert!(real.first().is_some_and(|d| d.default_output), "no output device");
             let text = |s: &str| CFString::from_str(s);
             let dictionary = |items: &[(&std::ffi::CStr, &CFType)]| {
                 let keys: Vec<_> = items.iter().map(|(k, _)| text(k.to_str().unwrap())).collect();
@@ -316,9 +337,9 @@ mod unplugging {
                 let values: Vec<&CFType> = items.iter().map(|(_, v)| *v).collect();
                 CFDictionary::from_slices(&keys, &values)
             };
-            let (uid, real) = (text(uid), text(&real.id));
-            let part = dictionary(&[(kAudioSubDeviceUIDKey, &real)]);
-            let parts = CFArray::from_objects(&[&*part]);
+            let uid = text(uid);
+            let parts: Vec<_> = real.iter().map(|d| dictionary(&[(kAudioSubDeviceUIDKey, &text(&d.id))])).collect();
+            let parts = CFArray::from_objects(&parts.iter().map(|p| &**p).collect::<Vec<_>>());
             let all = dictionary(&[
                 (kAudioAggregateDeviceUIDKey, &uid),
                 (kAudioAggregateDeviceNameKey, &uid),
@@ -369,6 +390,50 @@ mod unplugging {
         }
     }
 
+    /// An insert's devices run beside the others, and don't set the clock.
+    #[test]
+    #[ignore = "opens the Mac's default output (silently)"]
+    fn inserts_go_to_devices() {
+        let _one = Fake::plug_in("busmix-test-5");
+        let _two = Fake::plug_in("busmix-test-6");
+        // nothing is heard: it goes out silent
+        let mut config = setup(&[TONE], &[""]);
+        config.inputs[0].detour.send = -60.0;
+        let session = Session::start(&config, None).unwrap();
+        let input = Strip::Input(0);
+        let to = |device: &str| DetourPlace { output: Some(device.into()), ..Default::default() };
+        session.set_detour(input, to("busmix-test-5")).unwrap();
+        until(&session, "it goes out", |s| running(&s.status().sends[0]));
+        assert_eq!(session.status().master, None, "it's nobody's main output");
+        let frames = session.status().sends[0].frames;
+        std::thread::sleep(Duration::from_secs(2));
+        let now = session.status().sends[0].clone();
+        assert_eq!((now.opened, now.glitches), (1, 0));
+        assert!(now.frames > frames + 48_000);
+        assert!(near(peak(&session, 0), LEVEL), "nothing should come back, so it plays its own sound");
+
+        // a bus sets the clock, on another device or the same
+        let bus = |device: &str| Bus { device: Some(device.into()), mute: true, ..Bus::new(new_id(), device.into()) };
+        for device in ["busmix-test-6", "busmix-test-5"] {
+            let bus = session.add_bus(&bus(device)).unwrap();
+            until(&session, "the bus is the clock", |s| s.status().master == Some(bus));
+            until(&session, "both run", |s| running(&s.status().sends[0]) && running(&s.status().buses[bus]));
+            session.remove_bus(bus);
+            until(&session, "there's no clock", |s| s.status().master.is_none());
+            until(&session, "it still goes out", |s| running(&s.status().sends[0]));
+        }
+
+        // what should come back, but can't
+        session.set_detour(input, DetourPlace { input: Some("nothing".into()), ..to("busmix-test-5") }).unwrap();
+        until(&session, "that's said", |s| s.status().returns[0].problem.as_deref() == Some("not connected"));
+        assert!(near(peak(&session, 0), LEVEL));
+        session.controls().inputs[0].detour.silent.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(peak(&session, 0), 0.0);
+        session.set_detour(input, DetourPlace::default()).unwrap();
+        until(&session, "it ends", |s| s.status().sends[0].unused);
+        assert!(near(peak(&session, 0), LEVEL));
+    }
+
     /// Buses on the same device, which is opened once.
     #[test]
     #[ignore = "opens the Mac's default output (silently)"]
@@ -411,6 +476,146 @@ mod unplugging {
         session.set_bus_outputs(2, &[]).unwrap();
         until(&session, "reset", |s| s.status().buses[2].using == [1, 2] && c.buses[2].outputs.get().is_none());
         assert_eq!(session.status().buses[2].opened, 1, "it ran all the time");
+    }
+
+    /// What comes in and goes out through the same device, as for playing an instrument.
+    #[test]
+    #[ignore = "opens the Mac's default input and output (silently)"]
+    fn an_interface_has_its_inputs_at_once() {
+        let _one = Fake::interface("busmix-test-7");
+        let source = "{ from = { device = \"busmix-test-7\" } }";
+        let mut config = setup(&[source], &["device = \"busmix-test-7\"\nmute = true"]);
+        config.buffers = [("busmix-test-7".to_owned(), 64)].into();
+        let session = Session::start(&config, None).unwrap();
+        let status = || (session.status().sources[0].clone(), session.status().buses[0].clone());
+        let both = |s: &Session| running(&s.status().sources[0]) && running(&s.status().buses[0]);
+        let steady = |what: &str| {
+            until(&session, what, both);
+            std::thread::sleep(Duration::from_millis(500));
+            let before = status();
+            std::thread::sleep(Duration::from_secs(2));
+            let after = status();
+            println!("{what}: {:.1} ms, in {} and out {} frames", after.0.delay_ms, after.0.frames, after.1.frames);
+            assert_eq!((after.0.glitches, after.1.glitches), (before.0.glitches, before.1.glitches));
+            // what is said about them can be half a second old
+            assert!(after.0.frames - before.0.frames > 60_000, "{before:?} {after:?}");
+            after
+        };
+        let (input, output) = steady("together");
+        assert_eq!((input.delay_ms, input.block, output.opened), (0.0, 64, 1));
+        assert!(!input.silent, "nothing arrives, not even noise");
+        // another size opens both again
+        session.set_buffer("busmix-test-7", Some(256)).unwrap();
+        until(&session, "larger", |s| both(s) && s.status().sources[0].block == 256);
+        assert_eq!(steady("256 samples").0.delay_ms, 0.0);
+        // the input leaves and returns, and the output doesn't stop for it
+        let opened = status().1.opened;
+        let source = session.config().inputs[0].sources[0].clone();
+        session.remove_source(0);
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(running(&status().1));
+        assert_eq!(session.add_source(0, &source).unwrap(), 0);
+        assert_eq!(steady("back").1.opened, opened);
+        // at another rate, it has to be resampled
+        session.set_sound(Sound { rate: 96_000, ..Sound::default() }).unwrap();
+        assert!(steady("resampled").0.delay_ms > 1.0);
+        session.set_sound(Sound::default()).unwrap();
+        assert_eq!(steady("together again").0.delay_ms, 0.0);
+    }
+
+    /// The main output that's chosen, also when it was gone.
+    #[test]
+    #[ignore = "opens the Mac's default output (silently)"]
+    fn the_main_output_can_be_chosen() {
+        let _one = Fake::plug_in("busmix-test-8");
+        let two = Fake::plug_in("busmix-test-9");
+        let bus = |n| format!("device = \"busmix-test-{n}\"\nmute = true");
+        let mut config = setup(&[TONE], &[&bus(8), &bus(9)]);
+        config.main = Some("b1".into());
+        let session = Session::start(&config, None).unwrap();
+        let main = |b: usize| {
+            move |s: &Session| {
+                let s = s.status();
+                s.master == Some(b) && s.buses[b].delay_ms == 0.0 && running(&s.buses[0]) && running(&s.buses[1])
+            }
+        };
+        until(&session, "the chosen one is it from the start", main(1));
+        assert_eq!(session.status().buses.iter().map(|b| b.opened).sum::<u64>(), 2, "each was opened once");
+        session.set_main(Some(0)).unwrap();
+        until(&session, "the other one", main(0));
+        session.set_main(Some(1)).unwrap();
+        until(&session, "and back", main(1));
+        assert_eq!(session.config().main.as_deref(), Some("b1"));
+
+        drop(two);
+        until(&session, "the first one takes over", |s| {
+            let s = s.status();
+            s.master == Some(0) && running(&s.buses[0]) && s.buses[1].problem.is_some()
+        });
+        let _two = Fake::plug_in("busmix-test-9");
+        until(&session, "the chosen one returns", main(1));
+        // then it stays that way
+        let opened = |s: &Session| [0, 1].map(|b| s.status().buses[b].opened);
+        let before = opened(&session);
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(main(1)(&session));
+        assert_eq!(opened(&session), before);
+
+        session.set_main(None).unwrap();
+        until(&session, "the first one without a choice", main(0));
+        session.set_main(Some(1)).unwrap();
+        until(&session, "chosen again", main(1));
+        session.remove_bus(1);
+        until(&session, "it's removed", |s| s.status().master == Some(0) && running(&s.status().buses[0]));
+        assert_eq!((session.layout().main, session.config().main), (None, None));
+        assert!(session.set_main(Some(1)).is_err());
+    }
+
+    /// Each device with its own size, and what it takes to change one.
+    #[test]
+    #[ignore = "opens the Mac's default output (silently)"]
+    fn devices_have_their_own_buffers() {
+        let (_one, _two) = (Fake::plug_in("busmix-test-5"), Fake::plug_in("busmix-test-6"));
+        let bus = |n| format!("device = \"busmix-test-{n}\"\nmute = true");
+        let mut config = setup(&[TONE], &[&bus(5), &bus(6)]);
+        config.buffers = [("busmix-test-5".to_owned(), 64)].into();
+        let session = Session::start(&config, None).unwrap();
+        let runs = |blocks: [u32; 2]| {
+            move |s: &Session| (0..2).all(|b| running(&s.status().buses[b]) && s.status().buses[b].block == blocks[b])
+        };
+        let opened = || [0, 1].map(|b| session.status().buses[b].opened);
+        let delay = |what| {
+            std::thread::sleep(Duration::from_secs(3));
+            let bus = &session.status().buses[1];
+            println!("{what}: {:.1} ms later, {} glitches", bus.delay_ms, bus.glitches);
+            bus.delay_ms
+        };
+        until(&session, "both have their size", runs([64, 480]));
+        assert_eq!(session.status().master, Some(0));
+        assert_eq!(session.status().buses[1].device.as_deref(), Some("busmix-test-6"));
+        let mixed = delay("64 and 480");
+        // the one that follows, alone
+        let before = opened();
+        session.set_buffer("busmix-test-6", Some(96)).unwrap();
+        until(&session, "the second is smaller", runs([64, 96]));
+        assert_eq!(opened(), [before[0], before[1] + 1]);
+        let small = delay("64 and 96");
+        assert!(small < mixed - 5.0, "{small} instead of {mixed}");
+        // that of all others is nobody's now
+        session.set_sound(Sound { buffer: 1024, ..Sound::default() }).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(runs([64, 96])(&session));
+        assert_eq!(opened(), [before[0], before[1] + 1]);
+        // the clock, and back: the other mustn't keep the delay of large blocks
+        session.set_buffer("busmix-test-5", None).unwrap();
+        until(&session, "the first is as usual", runs([1024, 96]));
+        assert!(delay("1024 and 96") > small + 10.0);
+        session.set_buffer("busmix-test-5", Some(64)).unwrap();
+        until(&session, "the first is small again", runs([64, 96]));
+        assert!((delay("64 and 96 again") - small).abs() < 1.5);
+        assert_eq!(session.status().master, Some(0));
+        assert!(session.set_buffer("busmix-test-5", Some(5)).is_err());
+        assert_eq!(session.config().buffers.len(), 2);
     }
 
     /// How each size does with the real default output, and one that follows it.

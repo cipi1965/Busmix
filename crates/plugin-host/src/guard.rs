@@ -66,7 +66,7 @@ pub fn take_output() -> File {
     system::take_output()
 }
 
-pub use system::real_time;
+pub use system::{hurry, real_time};
 
 #[cfg(target_os = "macos")]
 mod system {
@@ -106,8 +106,14 @@ mod system {
     }
 
     /// Asks the system to run this thread in time for each block, as it does for its own audio threads.
-    #[allow(deprecated)] // what's suggested is one more dependency
     pub fn real_time(seconds: f64) {
+        hurry(seconds);
+        super::flush_denormals();
+    }
+
+    /// The same, for blocks that turn out to be shorter.
+    #[allow(deprecated)] // what's suggested is one more dependency
+    pub fn hurry(seconds: f64) {
         unsafe {
             let mut base: libc::mach_timebase_info = std::mem::zeroed();
             libc::mach_timebase_info(&mut base);
@@ -125,7 +131,6 @@ mod system {
                 libc::THREAD_TIME_CONSTRAINT_POLICY_COUNT,
             );
         }
-        super::flush_denormals();
     }
 }
 
@@ -175,6 +180,9 @@ mod system {
         }
         super::flush_denormals();
     }
+
+    /// It's first whatever the size of its blocks.
+    pub fn hurry(_: f64) {}
 }
 
 /// Plugins expect this: numbers too small to hear would make them many times slower.

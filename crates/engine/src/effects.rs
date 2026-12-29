@@ -1,4 +1,5 @@
-//! What each input goes through before its fader: a gate, an equalizer and a compressor. They add no delay.
+//! What each input goes through before its fader: a gate, an equalizer and a compressor. A bus has the last two, and a
+//! limiter after its fader. They add no delay.
 //!
 //! Switching one on or off and changing its settings never clicks: everything glides to its new value.
 
@@ -98,82 +99,190 @@ effect! {
     }
 }
 
-/// Bands with a frequency in Hz and a gain in dB, and a low cut.
+effect! {
+    /// Never lets a peak through that's above the ceiling.
+    Limiter {
+        /// In dB
+        ceiling: -1.0, -24.0..=0.0;
+        /// In ms
+        release: 100.0, 5.0..=2000.0;
+    }
+}
+
+/// Bands with a frequency in Hz and a gain in dB, and a cut at each end.
 pub struct Equalizer {
     pub on: AtomicBool,
     /// Whether what's below `cut` is taken away
     pub cutting: AtomicBool,
+    /// By 24 dB per octave instead of 12
+    pub cut_steep: AtomicBool,
     pub cut: Param,
-    /// Everything below this frequency
+    /// Everything below this frequency, or with `low_bell` what's around it
     pub low: Param,
+    pub low_on: AtomicBool,
+    pub low_bell: AtomicBool,
     pub low_gain: Param,
+    /// How narrow it is; of a shelf, how steep
+    pub low_q: Param,
     /// What's around this frequency
+    pub low_mid: Param,
+    pub low_mid_on: AtomicBool,
+    pub low_mid_gain: Param,
+    pub low_mid_q: Param,
+    /// What's around this frequency, usually higher
     pub mid: Param,
+    pub mid_on: AtomicBool,
     pub mid_gain: Param,
-    /// How narrow the middle band is
     pub mid_q: Param,
-    /// Everything above this frequency
+    /// Everything above this frequency, or with `high_bell` what's around it
     pub high: Param,
+    pub high_on: AtomicBool,
+    pub high_bell: AtomicBool,
     pub high_gain: Param,
+    pub high_q: Param,
+    /// Whether what's above `high_cut` is taken away
+    pub high_cutting: AtomicBool,
+    pub high_cut_steep: AtomicBool,
+    pub high_cut: Param,
 }
 
 impl Default for Equalizer {
     fn default() -> Self {
         let gain = || Param::new(0.0, -18.0..=18.0);
+        let shelf = || Param::new(FLAT, 0.3..=4.0);
+        let bell = || Param::new(1.0, 0.3..=8.0);
+        let (on, off) = (|| AtomicBool::new(true), || AtomicBool::new(false));
         Self {
-            on: AtomicBool::new(false),
-            cutting: AtomicBool::new(false),
+            on: off(),
+            cutting: off(),
+            cut_steep: off(),
             cut: Param::new(80.0, 20.0..=500.0),
             low: Param::new(150.0, 30.0..=1000.0),
+            low_on: on(),
+            low_bell: off(),
             low_gain: gain(),
+            low_q: shelf(),
+            low_mid: Param::new(400.0, 50.0..=5000.0),
+            low_mid_on: on(),
+            low_mid_gain: gain(),
+            low_mid_q: bell(),
             mid: Param::new(2500.0, 100.0..=12_000.0),
+            mid_on: on(),
             mid_gain: gain(),
-            mid_q: Param::new(1.0, 0.3..=8.0),
+            mid_q: bell(),
             high: Param::new(8000.0, 1000.0..=16_000.0),
+            high_on: on(),
+            high_bell: off(),
             high_gain: gain(),
+            high_q: shelf(),
+            high_cutting: off(),
+            high_cut_steep: off(),
+            high_cut: Param::new(16_000.0, 1000.0..=20_000.0),
         }
     }
 }
 
 impl Equalizer {
     pub fn reset(&self) {
-        self.on.store(false, Relaxed);
-        self.cutting.store(false, Relaxed);
-        let bands = [&self.low, &self.low_gain, &self.mid, &self.mid_gain, &self.mid_q, &self.high, &self.high_gain];
-        bands.into_iter().chain([&self.cut]).for_each(Param::reset);
+        for off in [
+            &self.on,
+            &self.cutting,
+            &self.cut_steep,
+            &self.low_bell,
+            &self.high_bell,
+            &self.high_cutting,
+            &self.high_cut_steep,
+        ] {
+            off.store(false, Relaxed);
+        }
+        for on in [&self.low_on, &self.low_mid_on, &self.mid_on, &self.high_on] {
+            on.store(true, Relaxed);
+        }
+        for param in [
+            &self.cut,
+            &self.low,
+            &self.low_gain,
+            &self.low_q,
+            &self.low_mid,
+            &self.low_mid_gain,
+            &self.low_mid_q,
+            &self.mid,
+            &self.mid_gain,
+            &self.mid_q,
+            &self.high,
+            &self.high_gain,
+            &self.high_q,
+            &self.high_cut,
+        ] {
+            param.reset();
+        }
+    }
+
+    /// The filters it's made of, in the order the sound goes through them: the shape, then the gain in dB (or 1 for a
+    /// cut that's on), the frequency and Q. One with a 0 does nothing.
+    fn stages(&self) -> [(Shape, [f32; 3]); STAGES] {
+        let on = |switch: &AtomicBool| switch.load(Relaxed);
+        let band = |switch: &AtomicBool, gain: &Param, hz: &Param, q: &Param| {
+            [if on(switch) { gain.get() } else { 0.0 }, hz.get(), q.get()]
+        };
+        let shape = |bell: &AtomicBool, shelf| if on(bell) { Shape::Peak } else { shelf };
+        let cut = |shape, switch: &AtomicBool, steep: &AtomicBool, hz: &Param| {
+            let amount = |on: bool| if on { 1.0 } else { 0.0 };
+            // both together are as flat as the single one
+            let first = if on(steep) { STEEP[0] } else { FLAT };
+            [
+                (shape, [amount(on(switch)), hz.get(), first]),
+                (shape, [amount(on(switch) && on(steep)), hz.get(), STEEP[1]]),
+            ]
+        };
+        let [cut1, cut2] = cut(Shape::Cut, &self.cutting, &self.cut_steep, &self.cut);
+        let [top1, top2] = cut(Shape::Top, &self.high_cutting, &self.high_cut_steep, &self.high_cut);
+        [
+            cut1,
+            cut2,
+            (shape(&self.low_bell, Shape::Low), band(&self.low_on, &self.low_gain, &self.low, &self.low_q)),
+            (Shape::Peak, band(&self.low_mid_on, &self.low_mid_gain, &self.low_mid, &self.low_mid_q)),
+            (Shape::Peak, band(&self.mid_on, &self.mid_gain, &self.mid, &self.mid_q)),
+            (shape(&self.high_bell, Shape::High), band(&self.high_on, &self.high_gain, &self.high, &self.high_q)),
+            top1,
+            top2,
+        ]
     }
 
     /// How much louder it makes a frequency, in dB, whether it's on or not. For drawing its curve.
     pub fn response(&self, hz: f32, rate: f32) -> f32 {
         let warp = |hz: f32| (std::f64::consts::PI * hz.min(rate * 0.499) as f64 / rate as f64).tan();
-        // of (a s² + b s + c) / (d s² + e s + f), where s is 1 at the band's frequency
-        let curve = |middle: &Param, top: [f64; 3], bottom: [f64; 3]| {
-            let w = warp(hz) / warp(middle.get().min(rate * 0.45));
+        let stage = |(shape, [level, middle, q]): (Shape, [f32; 3])| {
+            if level == 0.0 {
+                return 0.0;
+            }
+            let (a, q) = (10f64.powf(level as f64 / 40.0), q as f64);
+            // (a s² + b s + c) / (d s² + e s + f), where s is 1 at the band's frequency: Robert Bristow-Johnson's analog
+            // prototypes
+            let (top, bottom) = match shape {
+                Shape::Cut => ([1.0, 0.0, 0.0], [1.0, 1.0 / q, 1.0]),
+                Shape::Low => ([a, a * a.sqrt() / q, a * a], [a, a.sqrt() / q, 1.0]),
+                Shape::Peak => ([1.0, a / q, 1.0], [1.0, 1.0 / (a * q), 1.0]),
+                Shape::High => ([a * a, a * a.sqrt() / q, a], [1.0, a.sqrt() / q, a]),
+                Shape::Top => ([0.0, 0.0, 1.0], [1.0, 1.0 / q, 1.0]),
+            };
+            let w = warp(hz) / warp(middle.min(rate * 0.45));
             let size = |[a, b, c]: [f64; 3]| (c - a * w * w).hypot(b * w);
             20.0 * (size(top) / size(bottom)).log10()
         };
-        let amount = |gain: &Param| 10f64.powf(gain.get() as f64 / 40.0);
-        // Robert Bristow-Johnson's analog prototypes, all with a Q of 0.707 but the middle one
-        let half = std::f64::consts::SQRT_2;
-        let a = amount(&self.low_gain);
-        let mut db = curve(&self.low, [a, a * a.sqrt() * half, a * a], [a, a.sqrt() * half, 1.0]);
-        let (a, q) = (amount(&self.mid_gain), self.mid_q.get() as f64);
-        db += curve(&self.mid, [1.0, a / q, 1.0], [1.0, 1.0 / (a * q), 1.0]);
-        let a = amount(&self.high_gain);
-        db += curve(&self.high, [a * a, a * a.sqrt() * half, a], [1.0, a.sqrt() * half, a]);
-        if self.cutting.load(Relaxed) {
-            db += curve(&self.cut, [1.0, 0.0, 0.0], [1.0, half, 1.0]);
-        }
-        db as f32
+        self.stages().into_iter().map(stage).sum::<f64>() as f32
     }
 }
 
-/// The settings of an input's effects.
+/// The settings of the effects of an input or a bus.
 #[derive(Default)]
 pub struct Effects {
+    /// Only inputs use it
     pub gate: Gate,
     pub equalizer: Equalizer,
     pub compressor: Compressor,
+    /// Only buses use it
+    pub limiter: Limiter,
     /// The highest peak that came in
     peak: AtomicU32,
 }
@@ -190,10 +299,17 @@ impl Effects {
         self.gate.reset();
         self.equalizer.reset();
         self.compressor.reset();
+        self.limiter.reset();
         self.take_peak();
     }
 }
 
+/// The filters of an equalizer: one for each band, and two for each cut
+const STAGES: usize = 8;
+/// The Q of a filter that's as steep as it can be without a bump
+const FLAT: f32 = std::f32::consts::FRAC_1_SQRT_2;
+/// Those of two filters that are so together (Butterworth, fourth order)
+const STEEP: [f32; 2] = [0.541_196_1, 1.306_563];
 /// Settings move in steps this long.
 const STEP: usize = 32;
 /// How fast settings glide, and effects go when they're switched off
@@ -220,10 +336,10 @@ fn keep(seconds: f32, rate: f32) -> f32 {
     (-1.0 / (seconds * rate)).exp()
 }
 
-/// The state of an input's effects, on the audio thread.
+/// The state of the effects before a fader, on the audio thread.
 pub(crate) struct Chain {
     gate: Gating,
-    bands: [Band; 4],
+    bands: [Band; STAGES],
     compressor: Compressing,
     /// Nothing is on or still going away
     resting: bool,
@@ -234,10 +350,9 @@ pub(crate) struct Chain {
 impl Chain {
     pub fn new(rate: u32) -> Self {
         let rate = rate as f32;
-        let band = |shape| Band::new(shape, rate);
         Self {
             gate: Gating { rate, gain: 1.0, envelope: 0.0, held: 0.0, open: true },
-            bands: [band(Shape::Cut), band(Shape::Low), band(Shape::Peak), band(Shape::High)],
+            bands: std::array::from_fn(|_| Band::new(rate)),
             compressor: Compressing { rate, held: 0.0, reduction: 0.0, makeup: 0.0 },
             resting: true,
             fresh: true,
@@ -265,16 +380,8 @@ impl Chain {
         }
         self.gate.run(gate, on[0], audio, frames);
 
-        let cut = if on[1] && eq.cutting.load(Relaxed) { 1.0 } else { 0.0 };
-        let level = |p: &Param| if on[1] { p.get() } else { 0.0 };
-        let wanted = [
-            [cut, eq.cut.get(), std::f32::consts::FRAC_1_SQRT_2],
-            [level(&eq.low_gain), eq.low.get(), std::f32::consts::FRAC_1_SQRT_2],
-            [level(&eq.mid_gain), eq.mid.get(), eq.mid_q.get()],
-            [level(&eq.high_gain), eq.high.get(), std::f32::consts::FRAC_1_SQRT_2],
-        ];
-        for (band, wanted) in self.bands.iter_mut().zip(wanted) {
-            band.run(wanted, fresh, audio, frames);
+        for (band, (shape, [level, hz, q])) in self.bands.iter_mut().zip(eq.stages()) {
+            band.run(shape, [if on[1] { level } else { 0.0 }, hz, q], fresh, audio, frames);
         }
 
         self.compressor.run(compressor, on[2], fresh, audio, frames);
@@ -339,12 +446,15 @@ impl Gating {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Shape {
+    /// Takes away what's below
     Cut,
     Low,
     Peak,
     High,
+    /// Takes away what's above
+    Top,
 }
 
 /// A second-order filter in the trapezoidal state-variable form, which stays stable while its settings move.
@@ -352,7 +462,7 @@ enum Shape {
 struct Band {
     shape: Shape,
     rate: f32,
-    /// Its gain in dB (or how much of the low cut there is, 0 to 1), frequency and Q
+    /// Its gain in dB (or how much of a cut there is, 0 to 1), frequency and Q
     now: [f32; 3],
     /// Of each pair
     state: [[[f32; 2]; 2]; PAIRS],
@@ -361,8 +471,8 @@ struct Band {
 }
 
 impl Band {
-    fn new(shape: Shape, rate: f32) -> Self {
-        Self { shape, rate, now: [0.0, 1000.0, 1.0], state: Default::default(), factors: [0.0; 6] }
+    fn new(rate: f32) -> Self {
+        Self { shape: Shape::Peak, rate, now: [0.0, 1000.0, 1.0], state: Default::default(), factors: [0.0; 6] }
     }
 
     fn tune(&mut self) {
@@ -375,12 +485,22 @@ impl Band {
             Shape::Low => (g / a.sqrt(), 1.0 / q, [1.0, (a - 1.0) / q, a * a - 1.0]),
             Shape::Peak => (g, 1.0 / (q * a), [1.0, (a * a - 1.0) / (q * a), 0.0]),
             Shape::High => (g * a.sqrt(), 1.0 / q, [a * a, (1.0 - a) * a / q, 1.0 - a * a]),
+            Shape::Top => (g, 1.0 / q, [1.0 - level, 0.0, level]),
         };
         let a1 = 1.0 / (1.0 + g * (g + k));
         self.factors = [a1, g * a1, g * g * a1, out[0], out[1], out[2]];
     }
 
-    fn run(&mut self, wanted: [f32; 3], jump: bool, audio: &mut [Box<[Frame]>], frames: usize) {
+    fn run(&mut self, shape: Shape, wanted: [f32; 3], jump: bool, audio: &mut [Box<[Frame]>], frames: usize) {
+        let mut wanted = wanted;
+        if self.shape != shape {
+            if self.now[0] == 0.0 || jump {
+                self.shape = shape;
+            } else {
+                // it has to do nothing before it can become another one
+                wanted[0] = 0.0;
+            }
+        }
         if self.now[0] == 0.0 {
             // it does nothing, so its frequency can jump
             (self.now[1], self.now[2]) = (wanted[1], wanted[2]);
@@ -485,6 +605,66 @@ impl Compressing {
     }
 }
 
+/// Turns peaks down at once, as looking ahead would need a delay, and lets go slowly.
+pub(crate) struct Limiting {
+    rate: f32,
+    /// How much is taken away, 0 to 1. The gain itself would stop just before 1, as so small steps get lost in it.
+    less: f32,
+    /// Where the ceiling is now, on its way to where it's wanted. None while there is none.
+    ceiling: Option<f32>,
+    /// Nothing was heard yet, so the ceiling needn't glide
+    fresh: bool,
+}
+
+impl Limiting {
+    pub fn new(rate: u32) -> Self {
+        Self { rate: rate as f32, less: 0.0, ceiling: None, fresh: true }
+    }
+
+    /// The channels are turned down together.
+    pub fn run(&mut self, settings: &Limiter, audio: &mut [Box<[Frame]>], frames: usize) {
+        let fresh = std::mem::take(&mut self.fresh);
+        let on = settings.on.load(Relaxed);
+        if !on {
+            self.ceiling = None;
+            if self.less == 0.0 {
+                return;
+            }
+        }
+        let wanted = gain(settings.ceiling.get());
+        if on && self.ceiling.is_none() {
+            // comes down from the loudest there is, which can't be heard as a jump
+            let highest = (0..frames).map(|i| peak(audio, i)).fold(wanted, f32::max);
+            self.ceiling = Some(if fresh { wanted } else { highest.min(gain(24.0)) });
+        }
+        let release = if on { settings.release.get() / 1000.0 } else { GLIDE };
+        let (release, glide) = (keep(release, self.rate), 1.0 - keep(GLIDE, self.rate));
+        let mut most = 0f32;
+        for i in 0..frames {
+            let wanted = match &mut self.ceiling {
+                Some(ceiling) => {
+                    *ceiling += (wanted - *ceiling) * glide;
+                    if (*ceiling - wanted).abs() < wanted * 1e-3 {
+                        *ceiling = wanted;
+                    }
+                    let peak = peak(audio, i);
+                    if peak > *ceiling { 1.0 - *ceiling / peak } else { 0.0 }
+                }
+                None => 0.0,
+            };
+            self.less = (self.less * release).max(wanted);
+            if self.less < 1e-5 {
+                self.less = 0.0;
+            }
+            most = most.max(self.less);
+            if self.less > 0.0 {
+                turn(audio, i, 1.0 - self.less);
+            }
+        }
+        settings.add_reduction(-decibels(1.0 - most));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -540,7 +720,7 @@ mod tests {
     #[test]
     fn the_equalizer_follows_the_textbook() {
         type Set = fn(&Equalizer, f32);
-        let bands: [(&str, Set); 5] = [
+        let bands: [(&str, Set); 11] = [
             ("low", |e, db| e.low_gain.set(db)),
             ("high", |e, db| e.high_gain.set(db)),
             ("mid", |e, db| {
@@ -548,6 +728,34 @@ mod tests {
                 e.mid_q.set(2.0);
             }),
             ("cut", |e, _| e.cutting.store(true, Relaxed)),
+            ("steep cut", |e, _| {
+                e.cutting.store(true, Relaxed);
+                e.cut_steep.store(true, Relaxed);
+                e.cut.set(300.0);
+            }),
+            ("high cut", |e, _| {
+                e.high_cutting.store(true, Relaxed);
+                e.high_cut.set(5000.0);
+            }),
+            ("steep high cut", |e, _| {
+                e.high_cutting.store(true, Relaxed);
+                e.high_cut_steep.store(true, Relaxed);
+                e.high_cut.set(5000.0);
+            }),
+            ("low mid", |e, db| e.low_mid_gain.set(db)),
+            ("bells", |e, db| {
+                e.low_bell.store(true, Relaxed);
+                e.high_bell.store(true, Relaxed);
+                e.low_gain.set(db);
+                e.high_gain.set(-db);
+                e.high_q.set(3.0);
+            }),
+            ("shelves of other widths", |e, db| {
+                e.low_gain.set(db);
+                e.low_q.set(0.4);
+                e.high_gain.set(-db);
+                e.high_q.set(1.5);
+            }),
             ("all", |e, db| {
                 e.cutting.store(true, Relaxed);
                 e.low_gain.set(db);
@@ -588,6 +796,30 @@ mod tests {
         e.cutting.store(true, Relaxed);
         near(e.response(80.0, RATE), -3.01);
         near(e.response(40.0, RATE), -12.3);
+        e.cut_steep.store(true, Relaxed);
+        near(e.response(80.0, RATE), -3.01);
+        near(e.response(40.0, RATE), -24.1);
+        e.cutting.store(false, Relaxed);
+        e.high_cutting.store(true, Relaxed);
+        e.high_cut.set(1000.0);
+        near(e.response(1000.0, RATE), -3.01);
+        near(e.response(100.0, RATE), 0.0);
+        e.high_cut_steep.store(true, Relaxed);
+        near(e.response(1000.0, RATE), -3.01);
+        // a band that's off leaves everything as it is
+        let e = Equalizer::default();
+        for (on, gain) in [
+            (&e.low_on, &e.low_gain),
+            (&e.low_mid_on, &e.low_mid_gain),
+            (&e.mid_on, &e.mid_gain),
+            (&e.high_on, &e.high_gain),
+        ] {
+            gain.set(12.0);
+            on.store(false, Relaxed);
+        }
+        [30.0, 400.0, 2500.0, 15_000.0].iter().for_each(|hz| assert_eq!(e.response(*hz, RATE), 0.0));
+        e.reset();
+        assert!(e.low_on.load(Relaxed) && e.low_gain.get() == 0.0);
     }
 
     #[test]
@@ -670,13 +902,22 @@ mod tests {
     #[test]
     fn nothing_clicks() {
         type Change = fn(&Effects, bool);
-        let changes: [(&str, Change); 8] = [
+        let changes: [(&str, Change); 14] = [
             ("gate", |e, on| e.gate.on.store(on, Relaxed)),
             ("equalizer", |e, on| e.equalizer.on.store(on, Relaxed)),
             ("cut", |e, on| e.equalizer.cutting.store(on, Relaxed)),
             ("low", |e, on| e.equalizer.low_gain.set(if on { 12.0 } else { -12.0 })),
             ("frequency", |e, on| e.equalizer.mid.set(if on { 100.0 } else { 12_000.0 })),
             ("q", |e, on| e.equalizer.mid_q.set(if on { 0.3 } else { 8.0 })),
+            ("shelf or bell", |e, on| e.equalizer.low_bell.store(on, Relaxed)),
+            ("a band's switch", |e, on| e.equalizer.low_on.store(on, Relaxed)),
+            ("low mid", |e, on| e.equalizer.low_mid_gain.set(if on { 12.0 } else { -12.0 })),
+            ("slope", |e, on| e.equalizer.cut_steep.store(on, Relaxed)),
+            ("high cut", |e, on| e.equalizer.high_cutting.store(on, Relaxed)),
+            ("high slope", |e, on| {
+                e.equalizer.high_cutting.store(true, Relaxed);
+                e.equalizer.high_cut_steep.store(on, Relaxed);
+            }),
             ("compressor", |e, on| e.compressor.on.store(on, Relaxed)),
             ("makeup", |e, on| e.compressor.makeup.set(if on { 12.0 } else { 0.0 })),
         ];
@@ -687,6 +928,9 @@ mod tests {
             effects.equalizer.cutting.store(true, Relaxed);
             effects.equalizer.low_gain.set(12.0);
             effects.equalizer.mid_gain.set(12.0);
+            // near the tone, where it does most
+            effects.equalizer.low_mid.set(100.0);
+            effects.equalizer.high_cut.set(1000.0);
             // closes on this tone, fully
             effects.gate.threshold.set(0.0);
             let mut chain = Chain::new(RATE as u32);
@@ -702,6 +946,23 @@ mod tests {
             let smooth = loudest * (100.0 / RATE * std::f32::consts::TAU).powi(2);
             let rough = roughest(&all[480..]);
             assert!(rough < smooth + 0.01 * loudest, "{what}: {rough}, a smooth tone has {smooth}, peak {loudest}");
+        }
+    }
+
+    #[test]
+    fn a_band_becomes_what_was_chosen() {
+        let effects = Effects::default();
+        let e = &effects.equalizer;
+        e.on.store(true, Relaxed);
+        e.low.set(1000.0);
+        e.low_gain.set(12.0);
+        let mut chain = Chain::new(RATE as u32);
+        for bell in [false, true, false] {
+            e.low_bell.store(bell, Relaxed);
+            let mut audio = tone(100.0, 0.05, 2.0);
+            run(&mut chain, &effects, &mut audio);
+            let got = level(&audio) - level(&tone(100.0, 0.05, 2.0));
+            assert!((got - e.response(100.0, RATE)).abs() < 0.05, "{bell}: {got}");
         }
     }
 
@@ -759,5 +1020,61 @@ mod tests {
             run(&mut chain, &effects, &mut audio);
             println!("{what}: {:.3}% of a core for one input", start.elapsed().as_secs_f64() * 10.0);
         }
+    }
+
+    fn limited(limiting: &mut Limiting, limiter: &Limiter, audio: &mut [Frame]) {
+        for block in audio.chunks_mut(480) {
+            let mut pairs = [Box::from(&*block)];
+            limiting.run(limiter, &mut pairs, block.len());
+            block.copy_from_slice(&pairs[0]);
+        }
+    }
+    fn highest(audio: &[Frame]) -> f32 {
+        audio.iter().flatten().fold(0.0, |m, s| m.max(s.abs()))
+    }
+
+    #[test]
+    fn a_limiter_lets_nothing_above_its_ceiling() {
+        let limiter = Limiter::default();
+        limiter.on.store(true, Relaxed);
+        limiter.ceiling.set(-6.0);
+        let ceiling = gain(-6.0);
+        // from the first sample, also for a single one that's far too loud
+        let mut audio = tone(440.0, 0.4, 1.5);
+        audio[10_000] = [7.0, -0.1];
+        let before = audio.clone();
+        limited(&mut Limiting::new(RATE as u32), &limiter, &mut audio);
+        assert!(highest(&audio) <= ceiling * 1.0001);
+        assert_eq!(audio[..10_000], before[..10_000], "what's below isn't touched");
+        assert!((audio[10_000][1] / audio[10_000][0] + 0.1 / 7.0).abs() < 1e-5, "the balance stays");
+        assert!((limiter.take_reduction() - 22.9).abs() < 0.1);
+        // and lets go again: 100 ms later about a third is left
+        let left = 1.0 - audio[14_830][0] / before[14_830][0];
+        assert!((0.25..0.45).contains(&left), "{left}");
+        assert_eq!(audio.last(), before.last());
+        // completely, also when that's slowest
+        limiter.release.set(2000.0);
+        let mut slow = Limiting::new(96_000);
+        limited(&mut slow, &limiter, &mut [[1.0; 2]; 480]);
+        (0..60).for_each(|_| limited(&mut slow, &limiter, &mut vec![[0.1; 2]; 48_000]));
+        assert_eq!(slow.less, 0.0);
+    }
+
+    #[test]
+    fn switching_a_limiter_doesnt_click() {
+        let limiter = Limiter::default();
+        limiter.ceiling.set(-12.0);
+        let mut limiting = Limiting::new(RATE as u32);
+        let mut audio = tone(100.0, 0.9, 1.5);
+        let third = audio.len() / 3;
+        for (i, part) in audio.chunks_mut(third).enumerate() {
+            limiter.on.store(i == 1, Relaxed);
+            limited(&mut limiting, &limiter, part);
+        }
+        // a sine of 100 Hz moves by 1.3 % of its peak at most
+        let steps = audio.windows(2).map(|w| (w[1][0] - w[0][0]).abs()).fold(0.0, f32::max);
+        assert!(steps < 0.9 * 0.02, "{steps}");
+        assert!(highest(&audio[2 * third - 4800..2 * third]) <= gain(-12.0) * 1.0001);
+        assert_eq!(*audio.last().unwrap(), *tone(100.0, 0.9, 1.5).last().unwrap(), "off, it does nothing");
     }
 }

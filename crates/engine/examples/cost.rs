@@ -10,8 +10,15 @@ use std::time::Instant;
 const BLOCK: usize = 128;
 const RATE: u32 = 48_000;
 
+/// Every band and cut there is
+fn use_all(equalizer: &Equalizer) {
+    let e = equalizer;
+    [&e.cutting, &e.cut_steep, &e.high_cutting, &e.high_cut_steep].iter().for_each(|on| on.store(true, Relaxed));
+    [&e.low_gain, &e.low_mid_gain, &e.mid_gain, &e.high_gain].iter().for_each(|gain| gain.set(3.0));
+}
+
 /// The best of a few runs, in percent of a core
-fn cost(inputs: usize, buses: usize, channels: usize, effects: bool) -> f64 {
+fn cost(inputs: usize, buses: usize, channels: usize, effects: bool, bands: bool) -> f64 {
     let controls = Arc::new(Controls::default());
     let (mut engine, mut patch) = engine(RATE, controls.clone());
     let all: Vec<_> = (0..channels).collect();
@@ -20,6 +27,12 @@ fn cost(inputs: usize, buses: usize, channels: usize, effects: bool) -> f64 {
         controls.open_bus(b);
         controls.buses[b].width.set(channels);
         patch.bus(b, Some((b, Tap::to_device(channels, &all)))).unwrap();
+        let own = &controls.buses[b].effects;
+        [&own.equalizer.on, &own.compressor.on, &own.limiter.on].iter().for_each(|on| on.store(effects, Relaxed));
+        own.equalizer.mid_gain.set(3.0);
+        if bands {
+            use_all(&own.equalizer);
+        }
     }
     let mut receivers = vec![];
     for b in 1..buses {
@@ -40,6 +53,9 @@ fn cost(inputs: usize, buses: usize, channels: usize, effects: bool) -> f64 {
             .iter()
             .for_each(|on| on.store(effects, Relaxed));
         strip.effects.equalizer.mid_gain.set(3.0);
+        if bands {
+            use_all(&strip.effects.equalizer);
+        }
     }
     let mut out = vec![[0.0; 2]; BLOCK * pairs];
     let mut now = 0;
@@ -63,13 +79,14 @@ fn cost(inputs: usize, buses: usize, channels: usize, effects: bool) -> f64 {
 }
 
 fn main() {
-    for (inputs, buses, channels, effects) in
-        [(4, 3, 2, false), (4, 3, 2, true), (16, 8, 2, false), (16, 8, 2, true), (4, 3, 8, false), (4, 3, 8, true)]
-    {
-        let with = if effects { "with all effects" } else { "without effects" };
-        println!(
-            "{inputs} inputs to {buses} buses, {channels} channels, {with}: {:.2} %",
-            cost(inputs, buses, channels, effects)
-        );
+    for (inputs, buses, channels) in [(4, 3, 2), (16, 8, 2), (4, 3, 8)] {
+        for (effects, bands, with) in [
+            (false, false, "without effects"),
+            (true, false, "with all effects"),
+            (true, true, "with all effects and all bands"),
+        ] {
+            let cost = cost(inputs, buses, channels, effects, bands);
+            println!("{inputs} inputs to {buses} buses, {channels} channels, {with}: {cost:.2} %");
+        }
     }
 }

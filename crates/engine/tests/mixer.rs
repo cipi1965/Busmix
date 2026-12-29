@@ -318,6 +318,10 @@ fn the_audio_thread_never_allocates() {
             [&gate.on, &equalizer.on, &equalizer.cutting, &compressor.on].iter().for_each(|s| s.store(on, Relaxed));
             equalizer.high_gain.set(6.0);
         }
+        for Effects { equalizer, compressor, limiter, .. } in controls.buses.iter().map(|b| &b.effects) {
+            [&equalizer.on, &compressor.on, &limiter.on].iter().for_each(|s| s.store(on, Relaxed));
+            equalizer.high_gain.set(6.0);
+        }
     };
     effects(true);
     let mut receivers = vec![];
@@ -327,6 +331,13 @@ fn the_audio_thread_never_allocates() {
         r.patch.bus(b, Some((b, Tap::to_device(2 + b / 2 % 4 * 2, &[0, 1])))).unwrap();
         receivers.push(rx);
     }
+    // everything out by the first output, and back from the first feed
+    for strip in 0..STRIPS {
+        r.patch.detour_out(strip, Some((1, Tap::to_device(2, &[0, 1])))).unwrap();
+        r.patch.detour_back(strip, Some((0, Tap::from_device(&[0, 1], 2)))).unwrap();
+    }
+    controls.inputs.iter().for_each(|s| s.detour.set_returns(true));
+    controls.buses.iter().for_each(|b| b.detour.set_returns(true));
     let mut out = vec![[0.0; 2]; BLOCK];
     let mut pulled = vec![[0.0; 2]; 441];
     let matrix = Matrix::usual(2, &[1]);
@@ -340,6 +351,8 @@ fn the_audio_thread_never_allocates() {
             }
         }
         if n == 100 {
+            r.controls.inputs[4].detour.measure();
+            r.controls.inputs[8].detour.on.store(false, Relaxed);
             r.controls.buses[3].level.mute.store(true, Relaxed);
             r.controls.close_bus(5);
             r.controls.inputs[7].width.set(2);
@@ -435,4 +448,35 @@ fn inserts_come_before_the_fader_and_change_without_a_click() {
     r.patch.input_insert(0, None).unwrap();
     near(r.settled(0), -0.02);
     assert!(r.patch.collect().is_some());
+}
+
+#[test]
+fn a_buss_limiter_comes_after_its_fader() {
+    let mut r = Rig::new(&[0.5]);
+    r.controls.inputs[0].route(0, true);
+    r.controls.inputs[0].route(1, true);
+    let bus = &r.controls.clone().buses[0];
+    bus.level.set_db(12.0);
+    bus.effects.limiter.ceiling.set(-6.0);
+    bus.effects.limiter.on.store(true, Relaxed);
+    let limit = 10f32.powf(-6.0 / 20.0);
+    assert!((r.settled(0)[0] - limit).abs() < 1e-3, "{:?}", r.settled(0));
+    assert!((bus.effects.limiter.take_reduction() - 11.98).abs() < 0.1);
+    assert!((bus.level.take_peaks()[0] - limit).abs() < 1e-3, "the meter shows what leaves");
+    // the compressor comes before the fader, so it isn't changed by it: 10 dB over, at 20 : 1, is 9.5 less
+    bus.effects.limiter.on.store(false, Relaxed);
+    let compressor = &bus.effects.compressor;
+    compressor.threshold.set(-16.02);
+    compressor.ratio.set(20.0);
+    compressor.on.store(true, Relaxed);
+    r.run(100, Some(0));
+    let wanted = 0.5 * 10f32.powf((12.0 - 9.5) / 20.0);
+    assert!((r.settled(0)[0] - wanted).abs() < 5e-3, "{:?}", r.settled(0));
+    // the other bus has its own
+    assert!((r.settled(1)[0] - 0.5).abs() < 1e-3);
+    // a new bus in its place starts without them
+    r.controls.close_bus(0);
+    r.run(2, None);
+    r.controls.open_bus(0);
+    assert!(!bus.effects.compressor.on.load(Relaxed));
 }

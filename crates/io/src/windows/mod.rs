@@ -2,11 +2,13 @@
 
 mod apps;
 mod asio;
+mod route;
 mod virtual_usb;
 mod wasapi;
 
 pub use apps::{app_name, apps};
 pub use asio::{show_panel, try_device, try_devices};
+pub use route::{Router, can_share};
 pub use virtual_usb::{open_virtual_microphone, open_virtual_output, set_cables};
 pub use wasapi::{open_app, raw, volume};
 
@@ -39,6 +41,10 @@ pub fn open_input(id: &str, sound: Sound, make: impl FnOnce(Shape) -> InputFn) -
 }
 pub fn open_output(id: &str, sound: Sound, make: impl FnOnce(Shape) -> OutputFn) -> Result<Stream> {
     if id.starts_with(ASIO) { asio::open_output(id, sound, make) } else { wasapi::open_output(id, sound, make) }
+}
+/// Whether any program plays to a virtual output now. It isn't asked here: inserts have the ASIO device.
+pub fn is_played(_id: &str) -> bool {
+    true
 }
 /// Where music programs and the mixer meet.
 pub fn daw_memory() -> Result<Memory> {

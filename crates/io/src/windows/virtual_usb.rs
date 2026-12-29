@@ -29,15 +29,23 @@ pub fn is_own(path: &str) -> bool {
     path.to_ascii_uppercase().contains(&format!("VID_{VENDOR:04X}&PID_{PRODUCT:04X}"))
 }
 
+/// Whether an endpoint is the one of a device with this ID.
+pub fn belongs(endpoint: &wasapi::Endpoint, id: &str) -> bool {
+    // Windows' own spelling of the USB device's path is in capitals
+    endpoint.usb_device.to_ascii_uppercase().ends_with(&format!("\\{}", serial(id)).to_ascii_uppercase())
+}
+
+pub fn installed() -> bool {
+    usbip_exe::find().is_some()
+}
+
 /// Gives the devices their names, and tells Windows their format, as it remembers the one a device had before. They come
 /// and go with their streams, and Windows takes a moment to set up a new one: until then the answer is false.
 pub fn set_cables(cables: &[Cable], rate: u32) -> Result<bool> {
     let endpoints = wasapi::own_endpoints()?;
     let mut all = true;
     for cable in cables {
-        // Windows' own spelling of the USB device's path is in capitals
-        let end = format!("\\{}", serial(&cable.id)).to_ascii_uppercase();
-        match endpoints.iter().find(|e| e.usb_device.to_ascii_uppercase().ends_with(&end)) {
+        match endpoints.iter().find(|e| belongs(e, &cable.id)) {
             Some(endpoint) if (endpoint.rate, endpoint.channels) != (rate, cable.channels as u32) => {
                 // or it's still the device from before the change
                 wasapi::set_format(&endpoint.id, cable.channels, rate)?;

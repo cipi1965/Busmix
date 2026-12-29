@@ -34,7 +34,8 @@ After the login, and whenever strips are added, removed or moved, or the sound s
                "effects": {"gate": false, "equalizer": true, "compressor": false},
                "sends": {"physical1": {"on": true, "level": 0.0}, "virtual1": {"on": false, "level": -18.0}},
                "plugins": [{"id": "...", "name": "LoudMax", "on": true, "problem": null}], "problem": null}
-    a bus:    the same without solo, sources and effects, but with "physical": whether it plays to a device
+    a bus:    the same without solo, sources and effects, but with "physical": whether it plays to a device, and
+              "bus_effects": {"equalizer": false, "compressor": false, "limiter": true}
 
 Inputs are `input1`, `input2` and so on, buses that play to a device `physical1`, and others `virtual1`. A strip keeps its
 ID, whatever its name or place, until it's removed; then the next new one can get it. A bus also gets another one when it
@@ -60,7 +61,7 @@ First say what, with `input` or `bus` and an ID. For something of that strip, ad
 
 - `"source"`: the ID of a source of the input
 - `"send"`: the ID of a bus it goes to. With `"crossing": [3, 1]`, it's about the strip's channel 3 in the bus's channel 1.
-- `"effect"`: `"gate"`, `"equalizer"` or `"compressor"`, only for inputs
+- `"effect"`: `"gate"` (inputs), `"equalizer"`, `"compressor"` or `"limiter"` (buses)
 - `"plugin"`: the ID of a plugin
 
 Then say one or more of:

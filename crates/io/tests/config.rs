@@ -45,6 +45,15 @@ fn effects_are_saved_if_they_were_changed() {
     assert_eq!(again(&config), config);
     let saved = toml::to_string(&config).unwrap();
     assert!(saved.contains("[input.gate]") && !saved.contains("compressor"), "{saved}");
+    // from before there were six bands, it sounds the same: the others do nothing, and the shelves are as they were
+    let equalizer = busmix_io::engine::Equalizer::default();
+    voice.equalizer.apply(&equalizer);
+    let before = busmix_io::engine::Equalizer::default();
+    before.mid_gain.set(-3.5);
+    [&equalizer, &before].iter().for_each(|e| e.low_gain.set(6.0));
+    for hz in [30.0, 150.0, 400.0, 2500.0, 16_000.0, 20_000.0] {
+        assert_eq!(equalizer.response(hz, 48_000.0), before.response(hz, 48_000.0));
+    }
     assert!(Config::parse(&text.replace("mid_gain", "loud")).unwrap_err().contains("loud"));
 }
 
@@ -106,6 +115,29 @@ fn sound_settings_are_optional_and_checked() {
     assert!(of("[sound]\nrate = 12345").unwrap_err().contains("44100"));
     assert!(of("[sound]\nbuffer = 5").is_err() && of("[sound]\nbufer = 5").is_err());
     assert_eq!(toml::to_string(&Config::default()).unwrap(), "");
+}
+
+#[test]
+fn the_main_output_is_a_physical_bus() {
+    let with = |main: &str| {
+        let buses = "[[bus]]\nid = \"a\"\nname = \"A\"\n[[bus]]\nid = \"b\"\nname = \"B\"\ndevice = \"x\"\n";
+        Config::parse(&format!("[sound]\nmain = \"{main}\"\n{buses}"))
+    };
+    let config = with("b").unwrap();
+    assert_eq!(config.main.as_deref(), Some("b"));
+    assert_eq!(again(&config), config);
+    assert!(with("a").is_err());
+    assert!(with("c").unwrap_err().contains("main output"));
+}
+
+#[test]
+fn devices_can_have_their_own_buffers() {
+    let text = "[sound.devices]\n\"AppleHDA:1,0\" = 64\n\"Head phones\" = 1024\n";
+    let config = Config::parse(text).unwrap();
+    assert_eq!(config.sound, busmix_io::Sound::default());
+    assert_eq!(config.buffers, [("AppleHDA:1,0".to_owned(), 64), ("Head phones".to_owned(), 1024)].into());
+    assert_eq!(again(&config), config);
+    assert!(Config::parse("[sound.devices]\nx = 5").unwrap_err().contains("32"));
 }
 
 #[test]
@@ -173,4 +205,37 @@ fn channels_and_grids_are_checked() {
     assert!(!saved.contains("channels") && !saved.contains("matrix"));
     let ours = text("", "matrix = []").replace("\ndevice = \"d\"\n", "\n");
     assert!(Config::parse(&ours).is_err(), "one without a device has no outputs: {ours}");
+}
+
+#[test]
+fn inserts_are_kept() {
+    let text = |id: &str, insert: &str| {
+        format!("[[input]]\nid = \"{id}\"\nname = \"A\"\n{insert}\n[[bus]]\nid = \"a-send\"\nname = \"B\"\n{insert}\n")
+    };
+    let long = "x".repeat(60);
+    for insert in [
+        "insert = { daw = true, on = false }",
+        "insert = { output = \"d\", outputs = [3, 4], input = \"default\", inputs = [1], silent = true }",
+        "insert = { input = \"d\", send = -6.0, return = 3.5 }",
+    ] {
+        let config = Config::parse(&text("i", insert)).unwrap();
+        assert_ne!(config.inputs[0].detour, Default::default());
+        assert_eq!(config.inputs[0].detour, config.buses[0].detour);
+        assert_eq!(Config::parse(&toml::to_string(&config).unwrap()).unwrap(), config);
+        // the session gives back what it got
+        assert_eq!(busmix_io::Session::start(&config, None).unwrap().config(), config);
+    }
+    let bad = [
+        ("i", "insert = { outputs = [1, 2, 3] }"),
+        ("i", "insert = { inputs = [0] }"),
+        ("i", "insert = { what = 1 }"),
+        // its devices need IDs that nothing else has
+        ("a", "insert = { daw = true }"),
+        (&long, "insert = { daw = true }"),
+    ];
+    for (id, insert) in bad {
+        assert!(Config::parse(&text(id, insert)).is_err(), "{id} {insert}");
+    }
+    let plain = toml::to_string(&Config::parse(&text("i", "")).unwrap()).unwrap();
+    assert!(!plain.contains("insert"), "{plain}");
 }

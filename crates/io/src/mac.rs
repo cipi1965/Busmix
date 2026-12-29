@@ -1,8 +1,8 @@
 //! Core Audio devices, and applications through process taps (macOS 14.2 and later).
 
 use crate::stream::{Activity, Backend, InputFn, OutputFn, Shape, Stream, scratch};
-use crate::{App, Cable, Device, Result, Sound};
-use busmix_engine::{Frame, MAX_BLOCK, now_ns};
+use crate::{App, Cable, Device, Result, Routed, Sound};
+use busmix_engine::{Controls, Frame, MAX_BLOCK, now_ns};
 use objc2::AnyThread;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2_app_kit::{NSApplicationActivationPolicy, NSRunningApplication, NSWorkspace};
@@ -12,8 +12,8 @@ use objc2_core_foundation::*;
 use objc2_foundation::{NSArray, NSNumber, NSString};
 use std::ffi::{CStr, c_void};
 use std::ptr::{NonNull, null};
-use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
 const SYSTEM: AudioObjectID = kAudioObjectSystemObject as u32;
 const GLOBAL: u32 = kAudioObjectPropertyScopeGlobal;
@@ -215,7 +215,31 @@ pub fn apps() -> Result<Vec<App>> {
 
 enum Direction {
     Input(InputFn),
-    Output(OutputFn),
+    Output(OutputFn, Arc<Joint>),
+}
+
+/// The inputs of a device whose outputs run: they come in the same callback, just before what's played is made.
+struct Side {
+    make: InputFn,
+    activity: Arc<Activity>,
+    block: Box<[Frame]>,
+    channels: usize,
+}
+
+/// Where the inputs of a device can join its outputs.
+struct Joint {
+    device: AudioObjectID,
+    rate: u32,
+    /// Known once it runs
+    proc_id: OnceLock<AudioDeviceIOProcID>,
+    side: Mutex<Option<Side>>,
+}
+
+/// The devices whose outputs run
+static JOINTS: Mutex<Vec<Weak<Joint>>> = Mutex::new(vec![]);
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// What the audio thread uses.
@@ -249,6 +273,18 @@ unsafe fn buffers<'a>(list: NonNull<AudioBufferList>) -> &'a [AudioBuffer] {
     }
 }
 
+/// Copies what was recorded into a block.
+unsafe fn record(list: &[AudioBuffer], block: &mut [Frame], channels: usize, frames: usize) {
+    let pairs = channels.div_ceil(2);
+    for c in 0..channels {
+        let to = block.iter_mut().skip(c / 2).step_by(pairs).map(|f| &mut f[c % 2]);
+        match unsafe { channel(list, c) }.filter(|from| from.2 >= frames) {
+            Some((from, step, _)) => to.enumerate().for_each(|(i, to)| *to = unsafe { *from.add(i * step) }),
+            None => to.for_each(|to| *to = 0.0),
+        }
+    }
+}
+
 unsafe extern "C-unwind" fn callback(
     _: AudioObjectID,
     _: NonNull<AudioTimeStamp>,
@@ -262,7 +298,7 @@ unsafe extern "C-unwind" fn callback(
     let client = unsafe { &mut *client.cast::<Client>() };
     let list = match client.direction {
         Direction::Input(_) => unsafe { buffers(input) },
-        Direction::Output(_) => unsafe { buffers(output) },
+        Direction::Output(..) => unsafe { buffers(output) },
     };
     let list = if client.last_only { &list[list.len().saturating_sub(1)..] } else { list };
     let Some((_, _, frames)) = (unsafe { channel(list, 0) }) else { return 0 };
@@ -272,17 +308,19 @@ unsafe extern "C-unwind" fn callback(
     unsafe {
         match &mut client.direction {
             Direction::Input(f) => {
-                for c in 0..channels {
-                    let to = block.iter_mut().skip(c / 2).step_by(pairs).map(|f| &mut f[c % 2]);
-                    match channel(list, c).filter(|from| from.2 >= frames) {
-                        Some((from, step, _)) => to.enumerate().for_each(|(i, to)| *to = *from.add(i * step)),
-                        None => to.for_each(|to| *to = 0.0),
-                    }
-                }
+                record(list, block, channels, frames);
                 client.activity.input(block, pairs);
                 f(block, now);
             }
-            Direction::Output(f) => {
+            Direction::Output(f, joint) => {
+                // it's held only while the inputs join or leave
+                if let Some(side) = joint.side.try_lock().ok().as_deref_mut().and_then(Option::as_mut) {
+                    let pairs = side.channels.div_ceil(2);
+                    let block = &mut side.block[..frames * pairs];
+                    record(buffers(input), block, side.channels, frames);
+                    side.activity.input(block, pairs);
+                    (side.make)(block, now);
+                }
                 f(block, now);
                 for c in 0..channels {
                     if let Some((to, step, _)) = channel(list, c).filter(|to| to.2 >= frames) {
@@ -356,6 +394,47 @@ impl Backend for Running {
     }
 }
 
+/// Inputs that have joined the outputs. Those may end first.
+struct Joined(Weak<Joint>);
+
+impl Backend for Joined {
+    fn failure(&mut self) -> Option<String> {
+        (self.0.strong_count() == 0).then(|| "the device's outputs were closed".into())
+    }
+}
+
+impl Drop for Joined {
+    fn drop(&mut self) {
+        let Some(joint) = self.0.upgrade() else { return };
+        let side = lock(&joint.side).take();
+        // freed without keeping the callback waiting
+        drop(side);
+        use_streams(joint.device, joint.proc_id.get().copied().flatten(), INPUT, 0);
+    }
+}
+
+/// The running outputs of a device that its inputs can join: nothing may have to be resampled.
+fn joint(device: AudioObjectID, sound: Sound) -> Option<Arc<Joint>> {
+    let mut all = lock(&JOINTS);
+    all.retain(|j| j.strong_count() > 0);
+    let mut fit = all.iter().filter_map(Weak::upgrade);
+    fit.find(|j| j.device == device && j.rate == sound.rate && lock(&j.side).is_none())
+}
+
+fn join(joint: &Arc<Joint>, make: impl FnOnce(Shape) -> InputFn) -> Result<Stream> {
+    let device = joint.device;
+    check_format(device, true)?;
+    let shape = Shape::new(joint.rate, channels(device, INPUT) as usize);
+    let activity = Arc::new(Activity::default());
+    let side =
+        Side { make: make(shape), activity: activity.clone(), block: scratch(shape.pairs()), channels: shape.channels };
+    use_streams(device, joint.proc_id.get().copied().flatten(), INPUT, 1);
+    *lock(&joint.side) = Some(side);
+    let block = get(device, kAudioDevicePropertyBufferFrameSize, GLOBAL).unwrap_or(0);
+    let [least, most] = limits(device);
+    Ok(Stream::new(shape, activity, Box::new(Joined(Arc::downgrade(joint)))).blocks(block, least, most))
+}
+
 /// Turns off the streams the callback doesn't need. Otherwise, playing to a Bluetooth headset would also open its
 /// microphone, which makes it switch to telephone quality.
 fn use_streams(device: AudioObjectID, proc_id: AudioDeviceIOProcID, scope: u32, on: u32) {
@@ -372,16 +451,9 @@ fn use_streams(device: AudioObjectID, proc_id: AudioDeviceIOProcID, scope: u32, 
     set(device, kAudioDevicePropertyIOProcStreamUsage, scope, &usage[0], 12 + 4 * count);
 }
 
-fn start(
-    device: AudioObjectID,
-    sound: Sound,
-    make: impl FnOnce(Shape) -> Direction,
-    input: bool,
-    tap: Option<Tap>,
-    app: Option<(String, Vec<AudioObjectID>, AudioObjectID)>,
-) -> Result<Stream> {
-    let scope = if input { INPUT } else { OUTPUT };
-    let streams = list::<AudioObjectID>(device, kAudioDevicePropertyStreams, scope);
+/// Whether the inputs or outputs of a device can be used.
+fn check_format(device: AudioObjectID, input: bool) -> Result<()> {
+    let streams = list::<AudioObjectID>(device, kAudioDevicePropertyStreams, if input { INPUT } else { OUTPUT });
     if streams.is_empty() {
         return Err(format!("the device has no {}", if input { "inputs" } else { "outputs" }));
     }
@@ -395,15 +467,33 @@ fn start(
             return Err("the device's format isn't supported".into());
         }
     }
+    Ok(())
+}
+
+/// The fewest and most frames there can be in a block.
+fn limits(device: AudioObjectID) -> [u32; 2] {
+    let limits: Option<AudioValueRange> = get(device, kAudioDevicePropertyBufferFrameSizeRange, GLOBAL);
+    let most = limits.map_or(MAX_BLOCK as u32, |l| (l.mMaximum as u32).min(MAX_BLOCK as u32));
+    [limits.map_or(1, |l| l.mMinimum as u32).min(most), most]
+}
+
+fn start(
+    device: AudioObjectID,
+    sound: Sound,
+    make: impl FnOnce(Shape) -> Direction,
+    input: bool,
+    tap: Option<Tap>,
+    app: Option<(String, Vec<AudioObjectID>, AudioObjectID)>,
+) -> Result<Stream> {
+    let scope = if input { INPUT } else { OUTPUT };
+    check_format(device, input)?;
     let rate: f64 =
         get(device, kAudioDevicePropertyNominalSampleRate, GLOBAL).ok_or("the device has no sample rate")?;
     if !(8000.0..=384_000.0).contains(&rate) {
         return Err(format!("a sample rate of {rate} Hz isn't supported"));
     }
     // affects only this program
-    let limits: Option<AudioValueRange> = get(device, kAudioDevicePropertyBufferFrameSizeRange, GLOBAL);
-    let most = limits.map_or(MAX_BLOCK as u32, |l| (l.mMaximum as u32).min(MAX_BLOCK as u32));
-    let least = limits.map_or(1, |l| l.mMinimum as u32).min(most);
+    let [least, most] = limits(device);
     let block = sound.frames_at(rate as u32).clamp(least, most);
     set(device, kAudioDevicePropertyBufferFrameSize, GLOBAL, &block, 4);
     let block = get(device, kAudioDevicePropertyBufferFrameSize, GLOBAL).unwrap_or(block);
@@ -412,8 +502,10 @@ fn start(
     let channels = if last_only { 2 } else { channels(device, scope) as usize };
     let shape = Shape::new(rate as u32, channels);
     let activity = Arc::new(Activity::default());
+    let direction = make(shape);
+    let joint = if let Direction::Output(_, joint) = &direction { Some(joint.clone()) } else { None };
     let client = Box::into_raw(Box::new(Client {
-        direction: make(shape),
+        direction,
         activity: activity.clone(),
         block: scratch(shape.pairs()),
         channels: shape.channels,
@@ -431,17 +523,31 @@ fn start(
         use_streams(device, proc_id, if input { OUTPUT } else { INPUT }, 0);
     }
     check(unsafe { AudioDeviceStart(device, proc_id) }, "starting the device")?;
+    if let Some(joint) = joint {
+        let _ = joint.proc_id.set(proc_id);
+        lock(&JOINTS).push(Arc::downgrade(&joint));
+    }
     Ok(Stream::new(shape, activity, Box::new(running)).blocks(block, least, most))
+}
+
+fn plays(device: AudioObjectID, make: impl FnOnce(Shape) -> OutputFn) -> impl FnOnce(Shape) -> Direction {
+    move |shape| {
+        let joint = Joint { device, rate: shape.rate, proc_id: OnceLock::new(), side: Mutex::new(None) };
+        Direction::Output(make(shape), Arc::new(joint))
+    }
 }
 
 pub fn open_input(id: &str, sound: Sound, make: impl FnOnce(Shape) -> InputFn) -> Result<Stream> {
     let device = find(id).ok_or("not connected")?;
-    start(device, sound, |shape| Direction::Input(make(shape)), true, None, None)
+    match joint(device, sound) {
+        Some(joint) => join(&joint, make),
+        None => start(device, sound, |shape| Direction::Input(make(shape)), true, None, None),
+    }
 }
 
 pub fn open_output(id: &str, sound: Sound, make: impl FnOnce(Shape) -> OutputFn) -> Result<Stream> {
     let device = find(id).ok_or("not connected")?;
-    start(device, sound, |shape| Direction::Output(make(shape)), false, None, None)
+    start(device, sound, plays(device, make), false, None, None)
 }
 
 fn app_processes(app: &str) -> Vec<AudioObjectID> {
@@ -537,6 +643,18 @@ const OLD_CHANNELS: &str = "The virtual devices keep 2 channels until the new Bu
 /// The driver's property with the list of its devices
 const LIST: u32 = u32::from_be_bytes(*b"bmxl");
 
+/// Here each application is heard by itself, so none has to share a virtual output.
+pub fn can_share(_app: &str) -> bool {
+    false
+}
+pub struct Router;
+impl Router {
+    pub fn new(_controls: Arc<Controls>) -> Self {
+        Self
+    }
+    pub fn set(&mut self, _apps: Vec<Routed>, _cables: &[Cable], _rate: u32, _hidden: Vec<String>) {}
+}
+
 /// Makes the driver have exactly these devices, all with this rate. Those that stay aren't interrupted, unless the
 /// rate changes. The answer is false if some take longer to appear or change.
 pub fn set_cables(cables: &[Cable], rate: u32) -> Result<bool> {
@@ -595,6 +713,12 @@ fn mixer_uid(id: &str) -> String {
     format!("busmix:{id}:mixer")
 }
 
+/// Whether any program plays to a virtual output now.
+pub fn is_played(id: &str) -> bool {
+    let running = |device| get::<u32>(device, kAudioDevicePropertyDeviceIsRunningSomewhere, GLOBAL);
+    find(&format!("busmix:{id}")).and_then(running) == Some(1)
+}
+
 const NO_CABLE: &str = "the virtual device isn't there";
 
 /// Sends audio to one of our virtual microphones.
@@ -605,7 +729,7 @@ pub fn open_virtual_microphone(
     make: impl FnOnce(Shape) -> OutputFn,
 ) -> Result<Stream> {
     let device = find(&mixer_uid(id)).ok_or(NO_CABLE)?;
-    start(device, sound, |shape| Direction::Output(make(shape)), false, None, None)
+    start(device, sound, plays(device, make), false, None, None)
 }
 
 /// Gets what applications play to one of our virtual outputs.

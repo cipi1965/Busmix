@@ -40,6 +40,7 @@ pub enum Effect {
     Gate,
     Equalizer,
     Compressor,
+    Limiter,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
@@ -92,7 +93,7 @@ enum Spot {
     Send(Side, usize),
     /// Both channels counted from 0
     Crossing(Side, usize, (usize, usize)),
-    Effect(usize, Effect),
+    Effect(Side, Effect),
     /// By key
     Plugin(u64, bool),
 }
@@ -185,9 +186,10 @@ fn find(set: &Set, layout: &Layout) -> Result<Spot> {
                 }
             },
         },
-        (None, None, Some(effect), None) => match side {
-            Side::Input(i) => Ok(Spot::Effect(i, effect)),
-            Side::Bus(_) => Err("only inputs have effects".into()),
+        (None, None, Some(effect), None) => match (side, effect) {
+            (Side::Bus(_), Effect::Gate) => Err("only inputs have a gate".into()),
+            (Side::Input(_), Effect::Limiter) => Err("only buses have a limiter".into()),
+            _ => Ok(Spot::Effect(side, effect)),
         },
         (None, None, None, Some(id)) => {
             let place = plugin_ids(plugins).iter().position(|p| p == id);
@@ -320,12 +322,13 @@ pub fn set(set: &Set, session: &Session, fades: &Fades) -> Result<()> {
             }
         }
         Spot::Source(s) => set.mute.iter().for_each(|m| m.set(&controls.sources[s].mute)),
-        Spot::Effect(i, effect) => {
-            let effects = &controls.inputs[i].effects;
+        Spot::Effect(side, effect) => {
+            let effects = side.effects(controls);
             let switch = match effect {
                 Effect::Gate => &effects.gate.on,
                 Effect::Equalizer => &effects.equalizer.on,
                 Effect::Compressor => &effects.compressor.on,
+                Effect::Limiter => &effects.limiter.on,
             };
             set.on.iter().for_each(|on| on.set(switch));
         }

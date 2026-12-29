@@ -182,6 +182,16 @@ fn every_command_works_and_others_hear_of_it() {
             json!(true),
         ),
         (json!({ "input": "input1", "effect": "compressor", "on": true }), "/inputs/0/effects/compressor", json!(true)),
+        (
+            json!({ "bus": "virtual1", "effect": "equalizer", "on": true }),
+            "/buses/0/bus_effects/equalizer",
+            json!(true),
+        ),
+        (
+            json!({ "bus": "virtual1", "effect": "limiter", "on": "toggle" }),
+            "/buses/0/bus_effects/limiter",
+            json!(true),
+        ),
         (json!({ "input": "input1", "plugin": "none", "on": false }), "/inputs/0/plugins/0/on", json!(false)),
         (json!({ "input": "input1", "plugin": "none#2", "on": "toggle" }), "/inputs/0/plugins/1/on", json!(true)),
         (json!({ "bus": "virtual1", "level": -20.04 }), "/buses/0/level", json!(-20.0)),
@@ -199,6 +209,11 @@ fn every_command_works_and_others_hear_of_it() {
         }
     }
     assert_eq!(session.config().inputs[0].to, ["call"]);
+
+    // controllers know inputs by these, so a bus must have neither
+    b.until("buses are told from inputs", |s| {
+        s["buses"][0].get("effects").is_none() && s["buses"][0].get("sources").is_none()
+    });
 
     // what the window does arrives too
     session.controls().inputs[1].level.set_db(-33.0);
@@ -230,6 +245,7 @@ fn mistakes_change_nothing_and_are_explained() {
         (json!({ "input": "input1", "on": true, "level": -5 }), "no on"),
         (json!({ "bus": "virtual1", "solo": true, "mute": true }), "no solo"),
         (json!({ "bus": "virtual1", "effect": "gate", "on": true }), "only inputs"),
+        (json!({ "input": "input1", "effect": "limiter", "on": true }), "only buses"),
         (json!({ "bus": "virtual1", "send": "virtual1", "on": true }), "itself"),
         (json!({ "input": "input1", "send": "virtual2", "plugin": "none", "on": true }), "only one of"),
         (json!({ "input": "input1", "plugin": "none#3", "on": true }), "no plugin"),
