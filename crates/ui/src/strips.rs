@@ -4,7 +4,7 @@ use crate::choices::{self, Act, Row};
 use crate::look::*;
 use crate::mixer::{Fader, Held, List, Menu, Mixer, is_waiting, position, route_position};
 use busmix_io::engine::Level;
-use busmix_io::{From, Goes, SourcePlace};
+use busmix_io::{From, Goes, SourcePlace, Strip};
 use gpui::{
     AccessibleAction, Anchor, AnyElement, Background, Bounds, ClickEvent, Context, DispatchPhase, Div, IntoElement,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Render, Role, ScrollEvent,
@@ -421,10 +421,13 @@ impl Mixer {
                     _ if wrong => "Not open",
                     [] => "No sources",
                     _ if sources.iter().all(|s| matches!(s.from, From::Device(_))) => "Device",
+                    _ if sources.iter().all(|s| s.from == From::Sendspin) => "Sendspin speaker",
                     _ => "Virtual input",
                 };
                 for source in sources {
-                    below = below.child(self.source(source, sources.len() == 1, cx));
+                    let sendspin = source.from == From::Sendspin;
+                    below = below.child(self.source(source, sources.len() == 1 && !sendspin, cx));
+                    below = below.children(self.sendspin_state(Strip::Input(i), name, cx).filter(|_| sendspin));
                 }
                 below = below.child(link(format!("add-source-{i}"), "+ Add source", List::Sources(i), cx));
                 under = Some(List::Sources(i));
@@ -473,6 +476,7 @@ impl Mixer {
                     below = below.child(link(format!("device-{key}"), "Change device", list, cx));
                     under = Some(list);
                 }
+                below = below.children(self.sendspin_state(Strip::Bus(b), name, cx));
             }
             _ => {}
         }
@@ -530,6 +534,9 @@ impl Mixer {
             }
             Some(Menu { list: List::Insert(s), focus, .. }) if Some(*s) == fader.strip() => {
                 Some((STRIP_WIDTH + 4., 180., self.insert_panel(*s, name, focus, cx)))
+            }
+            Some(Menu { list: List::Sendspin(s), focus, .. }) if Some(*s) == fader.strip() => {
+                Some((STRIP_WIDTH + 4., 180., self.sendspin_panel(*s, name, focus, cx)))
             }
             Some(Menu { list: List::Channels(f), focus, .. }) if self.has_end(fader, *f) => {
                 Some((STRIP_WIDTH + 4., 180., self.channel_panel(*f, focus, cx)))
@@ -664,6 +671,7 @@ impl Mixer {
             | List::Picker(_)
             | List::Matrix(_)
             | List::Insert(_)
+            | List::Sendspin(_)
             | List::Channels(_) => ("", Some(vec![]), 0.),
             List::End(end) => {
                 let rows = found.map(|(devices, _)| {

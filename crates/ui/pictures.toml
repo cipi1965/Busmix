@@ -26,9 +26,15 @@ channels = 8
 to = ["speakers", "rec"]
 source = [{ from = { tone = 60.0 } }]
 grids = { rec = [[1, 1, 0.0], [2, 2, 0.0], [3, 3, 0.0], [5, 5, 0.0], [5, 1, -6.0], [6, 2, -6.0], [8, 8, -20.5]] }
+[[input]]
+id = "i5"
+name = "Living room"
+to = ["speakers"]
+source = [{ from = "sendspin" }]
 
 [[bus]]
 id = "speakers"
+sendspin = true
 name = "Speakers"
 device = "DeckLink Duo 2"
 outputs = [3, 4]

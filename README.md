@@ -11,6 +11,8 @@ A virtual audio mixer for macOS and Windows. Inputs and buses are added, renamed
   strip. It comes after the compressor and before the plugins.
 - Inputs and buses can have effect **plugins**: VST3, and Audio Units on the Mac. They come after the compressor and
   before the fader. One that crashes only leaves the sound without plugins for a moment.
+- An input can be a **Sendspin** speaker, which Music Assistant and other servers play to in step with others, and a bus can
+  be a Sendspin source, which they play elsewhere.
 - Inputs go to any bus, and buses to any other bus, as long as nothing comes back to itself.
 
 ## Layout
@@ -26,8 +28,9 @@ A virtual audio mixer for macOS and Windows. Inputs and buses are added, renamed
 | `crates/asio-driver` | `busmix_asio.dll`: Busmix as an ASIO device in DAWs. |
 | `crates/daw-link` | What the mixer and that driver share: every channel in shared memory, at the engine's pace. |
 | `crates/remote` | Remote control over WebSocket, for Bitfocus Companion and others. `PROTOCOL.md` describes it. |
+| `crates/sendspin` | The Sendspin protocol: a device that servers find in the network, pair with, and play to or record. |
 | `crates/cli` | `busmix`, which runs a mixer from a file. See `examples/`. |
-| `crates/ui` | `busmix-ui`, the window, with GPUI. The design is `Busmix.figcraft`, pages "Version 2 - dynamic", "Mac app", "Effects", "Sound settings", "Plugins", "Route volumes", "Remote control", "Channels and ASIO", "Output matrix" and "Insert". `app` has what makes it a Mac app. |
+| `crates/ui` | `busmix-ui`, the window, with GPUI. The design is `Busmix.figcraft`, pages "Version 2 - dynamic", "Mac app", "Effects", "Sound settings", "Plugins", "Route volumes", "Remote control", "Channels and ASIO", "Output matrix", "Insert" and "Sendspin". `app` has what makes it a Mac app. |
 
 The main output is the clock: its audio callback runs the engine. It's the chosen physical bus or, without a choice or
 while that one isn't connected, the first with a connected device. Every other device is joined by a `link`,
@@ -40,6 +43,13 @@ name, "... send" to record from and "... return" to play to; on Windows they are
 that takes only one device needs both joined in Audio MIDI Setup. While the return's device is gone, or no program plays
 to it, the strip plays its own sound, or nothing with `silent = true`. The strip is later by the way out and back, which
 the panel can measure; others don't wait for it. It works on strips with 2 channels.
+
+Sendspin devices (`from = "sendspin"` as a source, `sendspin = true` on a bus) are one for each strip, with its name. They're
+found over mDNS (`_sendspin._tcp`), listen on TCP ports from 8928, and only do something for servers that were paired with
+the code in the strip's panel. The secrets are in `sendspin.toml`, next to the setup but not part of it; they go when the
+strip stops being a device. Sound is stereo at 48 kHz without compression. What a server plays is timed so that the main
+output plays it when it should: that counts the mixer's own buffers and what the device says about its delay, but not the
+delay of plugins and inserts, for which the server can set one. Buses on other devices are off by their difference.
 
 A strip with plugins hands each block to `busmix-plugins` and takes the result with the next one, so its sound comes one
 block later, plus what the plugins add. What isn't ready in time is heard without plugins. If the program ends or a

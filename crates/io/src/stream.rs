@@ -42,6 +42,8 @@ pub struct Activity {
     pub heard: AtomicBool,
     /// Times the system said that audio was lost
     pub lost: AtomicU64,
+    /// How long after its callback an output is heard, in nanoseconds
+    ahead: AtomicU64,
 }
 
 impl Activity {
@@ -54,6 +56,17 @@ impl Activity {
     }
     pub(crate) fn output(&self, frames: usize) {
         self.frames.fetch_add(frames as u64, Relaxed);
+    }
+    /// For an output: this callback's first frame is heard so many nanoseconds after it began.
+    pub(crate) fn heard_in(&self, ns: f64) {
+        let last = self.ahead();
+        // callbacks don't come exactly when they should
+        let far = (ns - last).abs() > 5e6;
+        self.ahead.store((if far { ns } else { last + (ns - last) / 64.0 }).max(0.0).to_bits(), Relaxed);
+    }
+    /// The same on the whole, as far as the device says. 0 if it doesn't.
+    pub(crate) fn ahead(&self) -> f64 {
+        f64::from_bits(self.ahead.load(Relaxed))
     }
 }
 

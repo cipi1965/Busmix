@@ -4,17 +4,18 @@ use crate::catalog::{Catalog, Found};
 use crate::config::{self, Bus, Config, Crossing, From, Input, Sound, Source, check_name, new_id};
 use crate::files::{self, Only};
 use crate::plugins::{Event, Manager, PluginPlace, PluginStatus, Strip};
-use crate::stream::{InputFn, OutputFn, Shape, Stream};
-use crate::{Cable, Compressor, Detour, Device, Equalizer, Gate, Limiter, Result, Routed, clock, platform};
+use crate::stream::{Activity, InputFn, OutputFn, Shape, Stream};
+use crate::{Cable, Compressor, Detour, Device, Equalizer, Gate, Limiter, Result, Routed, clock, platform, sendspin};
 use busmix_daw_link::{Name, Server};
 use busmix_engine::{
     BUSES, Cell, Controls, Effects, Engine, Grid, INPUTS, LinkStats, Master, Matrix, Patch, Routes, SOURCES, STRIPS,
     Tap, direct, engine, link_wide,
 };
+use busmix_sendspin::Role;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -24,9 +25,11 @@ const RETRY: Duration = Duration::from_secs(1);
 /// Feeds for devices and the like: there are as many as sources and inserts. The engine's last one, and its last output,
 /// are for DAWs.
 const FEEDS: usize = SOURCES + STRIPS;
-const OUTPUTS: usize = BUSES + STRIPS;
-/// Sources, buses, what buses are in DAWs, and both ends of the inserts of all strips
-const SENDS: usize = SOURCES + 2 * BUSES;
+const OUTPUTS: usize = 2 * BUSES + STRIPS;
+/// Sources, buses, what buses are in DAWs and for Sendspin servers, and both ends of the inserts of all strips
+const DAWS: usize = SOURCES + BUSES;
+const OFFERS: usize = DAWS + BUSES;
+const SENDS: usize = OFFERS + BUSES;
 const RETURNS: usize = SENDS + STRIPS;
 const SLOTS: usize = RETURNS + STRIPS;
 
@@ -110,6 +113,8 @@ pub struct BusPlace {
     pub goes: Goes,
     /// Which channels of its device, counted from 1. Without any, the usual ones.
     pub outputs: Vec<usize>,
+    /// Sendspin servers can also play it elsewhere
+    pub sendspin: bool,
     pub detour: DetourPlace,
     pub plugins: Vec<PluginPlace>,
 }
@@ -312,6 +317,10 @@ impl Layout {
             let want = Want { what, strip: b.index, width: b.channels, channels: b.outputs.clone() };
             Some((SOURCES + b.index, want))
         });
+        let offers = self.buses.iter().filter(|b| b.sendspin).map(|b| {
+            let what = What::Sendspin(b.id.clone(), Role::Source);
+            (OFFERS + b.index, Want { what, strip: b.index, width: b.channels, channels: vec![] })
+        });
         let [outputs, inputs] = self.daw_places();
         let sends = inputs.clone();
         let places = move |all: &[(usize, usize)], slot: usize, width: usize| -> Vec<usize> {
@@ -319,7 +328,7 @@ impl Layout {
             (first + 1..=first + width).collect()
         };
         let daws = self.buses.iter().filter(|b| matches!(b.goes, Goes::Virtual { daw: true, .. })).map(move |b| {
-            let slot = SOURCES + BUSES + b.index;
+            let slot = DAWS + b.index;
             let channels = places(&inputs, slot, b.channels);
             (slot, Want { what: What::Daw, strip: b.index, width: b.channels, channels })
         });
@@ -347,6 +356,7 @@ impl Layout {
             i.sources.iter().map(move |s| {
                 let what = match &s.from {
                     From::Output => What::Apps(i.id.clone()),
+                    From::Sendspin => What::Sendspin(i.id.clone(), Role::Player),
                     From::Daw => {
                         let channels = places(outputs, i.index, i.channels);
                         return (s.index, Want { what: What::Daw, strip: i.index, width: i.channels, channels });
@@ -367,7 +377,25 @@ impl Layout {
             (place, Want { what: What::Apps(i.id.clone()), strip: i.index, width: i.channels, channels: vec![] })
         });
         let hidden: Vec<_> = hidden.collect();
-        buses.chain(daws).chain(sources).chain(hidden).chain(detours).collect()
+        buses.chain(daws).chain(sources).chain(hidden).chain(offers).chain(detours).collect()
+    }
+
+    /// The strips that are Sendspin devices, with their IDs
+    pub fn sendspins(&self) -> impl Iterator<Item = (Strip, &str)> {
+        let players = self.inputs.iter().filter(|i| i.sources.iter().any(|s| s.from == From::Sendspin));
+        let players = players.map(|i| (Strip::Input(i.index), i.id.as_str()));
+        players.chain(self.buses.iter().filter(|b| b.sendspin).map(|b| (Strip::Bus(b.index), b.id.as_str())))
+    }
+    /// What servers see of those
+    fn offered(&self) -> Vec<sendspin::Wanted> {
+        let one =
+            |id: &str, name: &str, role, source| sendspin::Wanted { id: id.into(), name: name.into(), role, source };
+        let players = self.inputs.iter().filter_map(|i| {
+            let source = i.sources.iter().find(|s| s.from == From::Sendspin)?;
+            Some(one(&i.id, &i.name, Role::Player, source.index))
+        });
+        let sources = self.buses.iter().filter(|b| b.sendspin);
+        players.chain(sources.map(|b| one(&b.id, &b.name, Role::Source, usize::MAX))).collect()
     }
 
     /// The slots that music programs play to, and those they record from, with their names and how many channels they have.
@@ -377,7 +405,7 @@ impl Layout {
         // an input is known by its own place, as it can have only one such source
         let mut all = [
             inputs.map(|i| (i.index, i.name.clone(), i.channels)).collect::<Vec<_>>(),
-            buses.map(|b| (SOURCES + BUSES + b.index, b.name.clone(), b.channels)).collect(),
+            buses.map(|b| (DAWS + b.index, b.name.clone(), b.channels)).collect(),
         ];
         for (strip, _, name, _) in self.detours().filter(|(.., d)| d.daw && ASIO) {
             all[0].push((RETURNS + strip.place(), end_name(name, "return"), 2));
@@ -426,6 +454,8 @@ enum What {
     Microphone(String),
     /// The mixer's own ASIO device. The wanted channels are always given.
     Daw,
+    /// Servers play to a strip with this ID, or record it
+    Sendspin(String, Role),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -501,7 +531,19 @@ pub(crate) struct Shared {
     pub plugin_status: Mutex<PluginStatus>,
     /// Which stream runs the engine: 0 is the timer
     clock: AtomicU64,
+    /// What that one reports, and how long the sound takes to get to it from the engine, in nanoseconds
+    main: Mutex<Option<(Arc<Activity>, f64)>>,
+    sendspin: sendspin::Devices,
     controls: Arc<Controls>,
+}
+
+impl Shared {
+    /// How long after it's mixed the main output's sound is heard, in nanoseconds. None while that's just starting.
+    fn heard_in(&self) -> Option<f64> {
+        let main = lock(&self.main);
+        let Some((activity, before)) = main.as_ref() else { return Some(0.0) };
+        (activity.frames.load(Relaxed) > 0).then(|| activity.ahead() + before)
+    }
 }
 
 pub struct Session {
@@ -561,6 +603,9 @@ impl Session {
             plugin_states: Mutex::default(),
             plugin_status: Mutex::default(),
             clock: AtomicU64::new(0),
+            main: Mutex::default(),
+            // others may have the same strips
+            sendspin: sendspin::Devices::new(controls.clone(), only.is_none()),
             controls,
         });
         let (events, heard) = channel();
@@ -700,7 +745,7 @@ impl Session {
             let used = l.inputs.iter().flat_map(|i| i.sources.iter().map(|s| s.index));
             let index = free(used, SOURCES, "sources")?;
             let input = l.inputs.iter_mut().find(|i| i.index == input).ok_or("the input is gone")?;
-            for (from, what) in [(From::Output, "a virtual output"), (From::Daw, "an output in DAWs")] {
+            for (from, what) in From::ONCE {
                 if source.from == from && input.sources.iter().any(|s| s.from == from) {
                     return Err(format!("{} is {what} already", input.name));
                 }
@@ -814,7 +859,8 @@ impl Session {
         let (channels, outputs, detour) = (bus.channels, bus.outputs.clone(), DetourPlace::of(&bus.detour));
         self.edit(|l| {
             let number = number(bus.number, l.bus_numbers(goes.is_physical()));
-            l.buses.push(BusPlace { index, id, number, name, channels, goes, outputs, detour, plugins });
+            let sendspin = bus.sendspin;
+            l.buses.push(BusPlace { index, id, number, name, channels, goes, outputs, sendspin, detour, plugins });
         });
         self.send(index, bus);
         Ok(index)
@@ -850,6 +896,21 @@ impl Session {
                 bus.goes = goes.clone();
             }
         });
+    }
+    /// Offers a bus to Sendspin servers, or not any more: then they're forgotten.
+    pub fn set_sendspin(&self, bus: usize, on: bool) {
+        self.edit(|l| l.buses.iter_mut().filter(|b| b.index == bus).for_each(|b| b.sendspin = on));
+    }
+    /// How a strip is doing as a Sendspin device, by its ID
+    pub fn sendspin(&self, strip: &str) -> busmix_sendspin::Status {
+        self.shared.sendspin.status(strip)
+    }
+    /// Makes the last code useless for pairing.
+    pub fn new_sendspin_code(&self, strip: &str) {
+        self.shared.sendspin.new_code(strip);
+    }
+    pub fn forget_sendspin(&self, strip: &str, server: &str) {
+        self.shared.sendspin.forget(strip, server);
     }
     pub fn remove_bus(&self, index: usize) {
         self.edit(|l| {
@@ -982,7 +1043,7 @@ impl Session {
         input.id = new_id();
         input.name = layout.free_name(&input.name);
         input.detour = Detour::default();
-        input.sources.retain(|s| !matches!(s.from, From::Output | From::Daw));
+        input.sources.retain(|s| !matches!(s.from, From::Output | From::Daw | From::Sendspin));
         self.add_input(&input)
     }
 
@@ -1061,6 +1122,7 @@ impl Session {
                 matrix: device_matrix.map(|m| config::matrix_crossings(&m)),
                 microphone,
                 daw,
+                sendspin: b.sendspin,
                 gain: round(bus.level.db()),
                 mute: bus.level.mute.load(Relaxed),
                 to: to(&|t| bus.routed(t)),
@@ -1139,11 +1201,13 @@ enum Plug {
     /// The mixer's side of a virtual device, by its ID and with its channels
     Apps(String, usize),
     Microphone(String, usize),
+    /// A strip that Sendspin servers use, by its ID
+    Sendspin(String, Role),
 }
 
 impl Plug {
     fn plays(&self) -> bool {
-        matches!(self, Plug::Output(_) | Plug::Microphone(..))
+        matches!(self, Plug::Output(_) | Plug::Microphone(..) | Plug::Sendspin(_, Role::Source))
     }
     fn is_ours(&self) -> bool {
         matches!(self, Plug::Apps(..) | Plug::Microphone(..))
@@ -1309,7 +1373,7 @@ fn label(what: &What, devices: &[Device]) -> String {
             From::Device(d) => device(d, true),
             From::App(app) => platform::app_name(app),
             From::Tone(hz) => format!("{hz} Hz tone"),
-            From::Output | From::Daw => String::new(),
+            From::Output | From::Daw | From::Sendspin => String::new(),
         },
         What::Apps(_) => "Output in apps".into(),
         What::Shared(app, _) => platform::app_name(app),
@@ -1317,6 +1381,7 @@ fn label(what: &What, devices: &[Device]) -> String {
         What::Output(d) => device(d, false),
         What::Microphone(_) => "Microphone in apps".into(),
         What::Daw => "Output in DAWs".into(),
+        What::Sendspin(..) => "Sendspin".into(),
     }
 }
 
@@ -1333,9 +1398,10 @@ fn plug(want: &Want, devices: &[Device]) -> Result<(Plug, String, [usize; 2])> {
         }
         What::Source(From::App(app), direct) => Plug::App { id: app.clone(), direct: *direct },
         What::Source(From::Tone(hz), _) => Plug::Tone(*hz),
-        What::Source(From::Output | From::Daw, _) | What::Daw => return Err("it has no device".into()),
+        What::Source(From::Output | From::Daw | From::Sendspin, _) | What::Daw => return Err("it has no device".into()),
         What::Apps(id) | What::Shared(_, id) => Plug::Apps(id.clone(), want.width),
         What::Microphone(id) => Plug::Microphone(id.clone(), want.width),
+        What::Sendspin(id, role) => Plug::Sendspin(id.clone(), *role),
     };
     Ok((plug, label(&want.what, devices), [0, 1]))
 }
@@ -1395,6 +1461,7 @@ impl Supervisor {
             let same = |l: &mut Layout| l.version == self.version && !self.shared.stop.load(SeqCst);
             drop(self.shared.changed.wait_timeout_while(layout, CHECK, same));
         }
+        self.shared.sendspin.close();
         // applications leave before their devices do
         self.router.set(vec![], &[], self.sound.rate, vec![]);
         (0..self.lines.len()).for_each(|i| self.close(i));
@@ -1514,6 +1581,7 @@ impl Supervisor {
             }
         }
         self.set_daws(&layout);
+        self.shared.sendspin.set(&layout.offered());
         for i in 0..self.slots.len() {
             let want = wants.iter().find(|(slot, _)| *slot == i).map(|(_, want)| want);
             let slot = &mut self.slots[i];
@@ -1673,7 +1741,7 @@ impl Supervisor {
     /// Tells the engine what a source or bus is connected to, if that has changed.
     fn patch(&mut self, i: usize) {
         let slot = &mut self.slots[i];
-        if slot.want.as_ref().is_some_and(|w| w.what == What::Daw) || (SOURCES + BUSES..SENDS).contains(&i) {
+        if slot.want.as_ref().is_some_and(|w| w.what == What::Daw) || (DAWS..OFFERS).contains(&i) {
             return self.patch_daw(i);
         }
         // one that shares a line is heard through the slot that has it
@@ -1786,6 +1854,7 @@ impl Supervisor {
         if self.master == Some(i) {
             self.master = None;
             self.shared.clock.store(0, Release);
+            *lock(&self.shared.main) = None;
             self.forget_blocks();
         } else if was_open {
             // if the engine doesn't take it, the link just stays silent until it's replaced
@@ -1805,8 +1874,10 @@ impl Supervisor {
             && self.slots[SOURCES..SOURCES + BUSES].iter().any(|b| b.line == Some(i))
         {
             let (shared, output) = (self.shared.clone(), i - FEEDS);
-            let make = move |shape: Shape| -> OutputFn {
+            let mut before = 0.0;
+            let make = |shape: Shape| -> OutputFn {
                 let mut master = Master::new(sound.rate, shape.rate, shape.pairs());
+                before = master.delay() as f64 / sound.rate as f64 * 1e9;
                 Box::new(move |out, now| {
                     // the timer stops when the device really runs
                     shared.clock.store(opening, Release);
@@ -1819,30 +1890,48 @@ impl Supervisor {
             // it may have run before it failed
             let stream = open_output(plug, sound, make).inspect_err(|_| self.shared.clock.store(0, Release))?;
             self.master = Some(i);
+            *lock(&self.shared.main) = Some((stream.activity.clone(), before));
             self.forget_blocks();
             stream
         } else if plug.plays() {
             // it has its own clock
             let mut sender = None;
-            let stream = open_output(plug, sound, |shape| {
+            let make = |shape: Shape| -> OutputFn {
                 let (s, mut receiver) = link_wide(sound.rate, shape.rate, shape.pairs());
                 sender = Some(s);
                 Box::new(move |out, now| receiver.pull(out, now))
-            })?;
+            };
+            let stream = match plug {
+                Plug::Sendspin(id, _) => sendspin::source(self.shared.sendspin.sound(id)?, make)?,
+                _ => open_output(plug, sound, make)?,
+            };
             let sender = sender.ok_or("the device didn't start")?;
             link = Some(sender.stats());
             lock(&self.shared.patch).output(i - FEEDS, Some(sender)).map_err(busy)?;
             stream
         } else {
             let mut receiver = None;
-            let stream = open_input(plug, sound, |shape| {
+            let stats = Arc::new(OnceLock::<LinkStats>::new());
+            let make = |shape: Shape| -> InputFn {
                 let (mut sender, r) = match clock {
                     true => direct(sound.rate, shape.pairs()),
                     false => link_wide(shape.rate, sound.rate, shape.pairs()),
                 };
+                let _ = stats.set(r.stats());
                 receiver = Some(r);
                 Box::new(move |frames, now| sender.push(frames.iter().copied(), now))
-            })?;
+            };
+            let stream = match plug {
+                Plug::Sendspin(id, _) => {
+                    let (shared, stats) = (self.shared.clone(), stats.clone());
+                    let latency = move || {
+                        let link = stats.get().map(LinkStats::target).filter(|l| *l > 0.0)?;
+                        Some(link / busmix_sendspin::RATE as f64 * 1e9 + shared.heard_in()?)
+                    };
+                    sendspin::player(self.shared.sendspin.sound(id)?, latency, make)?
+                }
+                _ => open_input(plug, sound, make)?,
+            };
             let receiver = receiver.ok_or("the device didn't start")?;
             link = Some(receiver.stats());
             lock(&self.shared.patch).feed(i, Some(receiver)).map_err(busy)?;
@@ -1867,12 +1956,16 @@ impl Supervisor {
             let (stream, link) = (line.and_then(|l| l.stream.as_ref()), line.and_then(|l| l.link.as_ref()));
             let rate = stream.map_or(0, |s| s.shape.rate);
             let link_rate = if brings(i) { rate } else { self.sound.rate };
+            let network = line.and_then(|l| match &l.plug {
+                Plug::Sendspin(id, _) => self.shared.sendspin.status(id).problem,
+                _ => None,
+            });
             let since = line.zip(slot.seen).filter(|(l, _)| l.stream.is_some());
             SlotStatus {
                 unused: slot.want.is_none(),
                 device: line.and_then(|l| l.plug.device().cloned()),
                 name: slot.name.clone(),
-                problem: slot.problem.clone().or(line.and_then(|l| l.problem.clone())).or(daw(i)),
+                problem: slot.problem.clone().or(line.and_then(|l| l.problem.clone())).or(network).or(daw(i)),
                 rate,
                 channels: stream.map_or(0, |s| s.shape.channels),
                 using: slot.using.clone(),
@@ -1908,7 +2001,7 @@ fn open_input(plug: &Plug, sound: Sound, make: impl FnOnce(Shape) -> InputFn) ->
         Plug::App { id, direct } => platform::open_app(id, !direct, sound, make),
         Plug::Apps(id, channels) => platform::open_virtual_output(id, *channels, sound, make),
         Plug::Tone(hz) => Ok(clock::tone(*hz, sound.rate, make)),
-        Plug::Output(_) | Plug::Microphone(..) => Err("it can't be recorded".into()),
+        _ => Err("it can't be recorded".into()),
     }
 }
 fn open_output(plug: &Plug, sound: Sound, make: impl FnOnce(Shape) -> OutputFn) -> Result<Stream> {

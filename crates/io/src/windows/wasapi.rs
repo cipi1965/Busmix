@@ -15,6 +15,7 @@ use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::*;
 use windows::Win32::Media::Multimedia::WAVE_FORMAT_IEEE_FLOAT;
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, STGM_READ};
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
 use windows::core::{
@@ -476,6 +477,8 @@ fn run(
             Callback::Output(mut f) => {
                 let render: IAudioRenderClient = client.GetService().map_err(at("GetService"))?;
                 let size = client.GetBufferSize().map_err(at("GetBufferSize"))?;
+                let clock: IAudioClock = client.GetService().map_err(at("GetService"))?;
+                let mut written = size as u64;
                 // begin with silence, so that the callback runs only at the device's pace
                 render.GetBuffer(size).map_err(at("GetBuffer"))?;
                 render.ReleaseBuffer(size, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32).map_err(at("ReleaseBuffer"))?;
@@ -488,11 +491,29 @@ fn run(
                         // it had nothing left to play
                         activity.lost.fetch_add(1, Relaxed);
                     }
+                    if let Some(ahead) = ahead(&clock, written as f64 / layout.rate as f64) {
+                        activity.heard_in(ahead);
+                    }
                     play(&render, free as usize, (&layout, shape), &mut block, activity, &mut f)?;
+                    written += free as u64;
                 }
             }
         }
         client.Stop().map_err(at("Stop"))
+    }
+}
+
+/// When what follows so many seconds of sound is heard, in nanoseconds from now.
+unsafe fn ahead(clock: &IAudioClock, written: f64) -> Option<f64> {
+    let (mut position, mut then, mut now, mut ticks) = (0, 0, 0, 0);
+    unsafe {
+        let units = clock.GetFrequency().ok().filter(|f| *f > 0)?;
+        clock.GetPosition(&mut position, Some(&mut then)).ok()?;
+        QueryPerformanceCounter(&mut now).ok()?;
+        QueryPerformanceFrequency(&mut ticks).ok()?;
+        // it says when that was in units of 100 ns
+        let since = now as f64 / ticks as f64 * 1e9 - then as f64 * 100.0;
+        (position > 0).then(|| (written - position as f64 / units as f64) * 1e9 - since)
     }
 }
 

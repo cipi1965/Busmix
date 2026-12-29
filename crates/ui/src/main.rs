@@ -22,6 +22,7 @@ mod mixer;
 mod pictures;
 mod plugins;
 mod remote;
+mod sendspin;
 mod strips;
 mod timing;
 

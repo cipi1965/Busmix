@@ -250,6 +250,10 @@ struct Client {
     channels: usize,
     /// Read only the last buffer: in an aggregate device, that's the tap's
     last_only: bool,
+    /// From the time the system gives an output's frames until they're heard, in nanoseconds
+    latency: f64,
+    /// Nanoseconds in each tick of the system's clock
+    tick: f64,
 }
 
 /// Where a channel is: its first sample, the distance to the next one, and how many there are.
@@ -291,10 +295,11 @@ unsafe extern "C-unwind" fn callback(
     input: NonNull<AudioBufferList>,
     _: NonNull<AudioTimeStamp>,
     output: NonNull<AudioBufferList>,
-    _: NonNull<AudioTimeStamp>,
+    output_time: NonNull<AudioTimeStamp>,
     client: *mut c_void,
 ) -> i32 {
     let now = now_ns();
+    let ticks = unsafe { mach_absolute_time() };
     let client = unsafe { &mut *client.cast::<Client>() };
     let list = match client.direction {
         Direction::Input(_) => unsafe { buffers(input) },
@@ -329,6 +334,11 @@ unsafe extern "C-unwind" fn callback(
                     }
                 }
                 client.activity.output(frames);
+                let time = output_time.as_ref();
+                if time.mFlags.contains(AudioTimeStampFlags::HostTimeValid) {
+                    let ahead = time.mHostTime.wrapping_sub(ticks) as i64 as f64 * client.tick;
+                    client.activity.heard_in(ahead + client.latency);
+                }
             }
         }
     }
@@ -471,6 +481,14 @@ fn check_format(device: AudioObjectID, input: bool) -> Result<()> {
 }
 
 /// The fewest and most frames there can be in a block.
+/// What the device adds after the time it says it plays something, in frames.
+fn latency(device: AudioObjectID) -> f64 {
+    let own: u32 = get(device, kAudioDevicePropertyLatency, OUTPUT).unwrap_or(0);
+    let stream = list::<AudioObjectID>(device, kAudioDevicePropertyStreams, OUTPUT).first().copied();
+    let stream: u32 = stream.and_then(|s| get(s, kAudioStreamPropertyLatency, GLOBAL)).unwrap_or(0);
+    own as f64 + stream as f64
+}
+
 fn limits(device: AudioObjectID) -> [u32; 2] {
     let limits: Option<AudioValueRange> = get(device, kAudioDevicePropertyBufferFrameSizeRange, GLOBAL);
     let most = limits.map_or(MAX_BLOCK as u32, |l| (l.mMaximum as u32).min(MAX_BLOCK as u32));
@@ -510,6 +528,8 @@ fn start(
         block: scratch(shape.pairs()),
         channels: shape.channels,
         last_only,
+        latency: if input { 0.0 } else { latency(device) / rate * 1e9 },
+        tick: tick(),
     }));
     let mut proc_id = None;
     let status =
@@ -743,17 +763,27 @@ pub fn open_virtual_output(
     start(device, sound, |shape| Direction::Input(make(shape)), true, None, None)
 }
 
+unsafe extern "C" {
+    fn mach_absolute_time() -> u64;
+    fn mach_timebase_info(info: *mut [u32; 2]) -> i32;
+}
+
+/// How long a tick of the system's clock is, in nanoseconds
+fn tick() -> f64 {
+    let mut base = [1u32; 2];
+    unsafe { mach_timebase_info(&mut base) };
+    base[0] as f64 / base[1] as f64
+}
+
 /// Gives the calling thread the priority for work due every `period_ns`.
 pub fn audio_thread(period_ns: u64) {
     unsafe extern "C" {
-        fn mach_timebase_info(info: *mut [u32; 2]) -> i32;
         fn mach_thread_self() -> u32;
         fn thread_policy_set(thread: u32, flavor: u32, policy: *const u32, count: u32) -> i32;
     }
     const TIME_CONSTRAINT: u32 = 2;
-    let mut base = [1u32; 2];
-    unsafe { mach_timebase_info(&mut base) };
-    let ticks = |ns: u64| (ns * base[1] as u64 / base[0] as u64) as u32;
+    let tick = tick();
+    let ticks = |ns: u64| (ns as f64 / tick) as u32;
     // period, computation, constraint, preemptible
     let policy = [ticks(period_ns), ticks(period_ns / 10), ticks(period_ns / 2), 1];
     unsafe { thread_policy_set(mach_thread_self(), TIME_CONSTRAINT, policy.as_ptr(), 4) };

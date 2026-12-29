@@ -24,6 +24,11 @@ impl Master {
         }
     }
 
+    /// Frames of the engine's between a sample being mixed and leaving here.
+    pub fn delay(&self) -> usize {
+        self.resampler.as_ref().map_or(0, Resampler::delay)
+    }
+
     /// Fills `out` with what goes to an output, making the engine mix exactly as much as that takes. The pairs of each
     /// frame come one after the other.
     pub fn render(&mut self, engine: &mut Engine, output: usize, out: &mut [Frame], now_ns: u64) {

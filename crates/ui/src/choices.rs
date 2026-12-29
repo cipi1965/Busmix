@@ -19,6 +19,8 @@ pub enum Act {
     Microphone(bool),
     /// Whether music programs can record a bus
     Daw(bool),
+    /// Whether Sendspin servers can play a bus elsewhere
+    Sendspin(bool),
     /// Shows the maker's own settings for an ASIO device
     Panel(String),
     /// Whether an application is also heard directly
@@ -203,6 +205,7 @@ pub fn sources(
     device_rows.insert(first, default);
     let (output, _) = find(&|f| *f == From::Output);
     let (daw, _) = find(&|f| *f == From::Daw);
+    let (sendspin, _) = find(&|f| *f == From::Sendspin);
     // what isn't there now stays in the list, so that it can be removed
     for source in left {
         let row = item(label(source), "Not there now", true, Act::Source(source.from.clone()));
@@ -218,6 +221,8 @@ pub fn sources(
         let detail = if daw.is_some() { "On" } else { "" };
         rows.push(item("Output in DAWs", detail, daw.is_some(), Act::Source(From::Daw)));
     }
+    let detail = if sendspin.is_some() { "On" } else { "" };
+    rows.push(item("Show as a Sendspin speaker", detail, sendspin.is_some(), Act::Source(From::Sendspin)));
     rows
 }
 
@@ -438,6 +443,8 @@ pub fn strip(layout: &Layout, fader: Fader, label: impl Fn(&SourcePlace) -> Stri
                     rows.push(item("Show as a microphone in DAWs (ASIO)", "", *daw, Act::Daw(!daw)));
                 }
             }
+            let sendspin = layout.bus(b).is_some_and(|b| b.sendspin);
+            rows.push(item("Offer as a Sendspin source", "", sendspin, Act::Sendspin(!sendspin)));
         }
         Fader::Input(i) => {
             let sources = layout.input(i).into_iter().flat_map(|i| &i.sources);
@@ -548,6 +555,7 @@ mod tests {
             channels: 2,
             goes: Goes::Device(d.into()),
             outputs: vec![],
+            sendspin: false,
             detour: Default::default(),
             plugins: vec![],
         };
@@ -604,6 +612,7 @@ mod tests {
             channels: 2,
             goes: Goes::Device("asio:1".into()),
             outputs: vec![],
+            sendspin: false,
             detour: Default::default(),
             plugins: vec![],
         };
@@ -717,6 +726,7 @@ mod tests {
             channels: 2,
             goes,
             outputs: vec![],
+            sendspin: false,
             detour: Default::default(),
             plugins: vec![],
         };

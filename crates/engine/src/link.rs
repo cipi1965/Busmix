@@ -34,6 +34,7 @@ struct Shared {
     resyncs: AtomicU64,
     correction: AtomicU64,
     delay: AtomicU64,
+    target: AtomicU64,
 }
 
 impl Default for Shared {
@@ -49,6 +50,7 @@ impl Default for Shared {
             resyncs: Default::default(),
             correction: Default::default(),
             delay: Default::default(),
+            target: Default::default(),
         }
     }
 }
@@ -77,6 +79,11 @@ impl LinkStats {
     /// Frames (of the sender's) between a sample being sent and received.
     pub fn delay(&self) -> f64 {
         f64::from_bits(self.0.delay.load(Relaxed))
+    }
+    /// What that is on the whole. Unlike the delay itself, it doesn't change with when blocks happen to come. 0 before
+    /// there is any to receive.
+    pub fn target(&self) -> f64 {
+        f64::from_bits(self.0.target.load(Relaxed))
     }
 }
 
@@ -264,6 +271,9 @@ impl Receiver {
         let delay = sender - self.read as f64 - self.fraction;
         self.largest_pull = self.largest_pull.max(frames);
         let target = block + self.largest_pull as f64 * self.step + self.margin;
+        if written > 0 {
+            self.shared.target.store((target + self.resampler.delay() as f64).to_bits(), Relaxed);
+        }
 
         if self.state == State::Running && delay > target * 3.0 + self.in_rate * 0.05 {
             self.shared.resyncs.fetch_add(1, Relaxed);

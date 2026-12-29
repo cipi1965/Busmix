@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
 /// A bus can go to two outputs at once
-const TAPS: usize = 2 * BUSES;
+const TAPS: usize = 3 * BUSES;
 
 /// The largest block any device asks for at once. Links must see each block whole, or their timing is off.
 pub const MAX_BLOCK: usize = 4096;
@@ -70,8 +70,8 @@ impl Patch {
     pub fn drain(&mut self, index: usize, to: Box<dyn Drain>) -> Result<(), PatchError> {
         self.send(index < OUTPUTS, Change::Output(index, Some(Output::Shared(to))))
     }
-    /// Sets the output a bus goes to, and which of its channels. Several can go to the same. With `index` + [`BUSES`],
-    /// that's a second output of the bus.
+    /// Sets the output a bus goes to, and which of its channels. Several can go to the same. With `index` + [`BUSES`]
+    /// or twice that, it's a second or third output of the bus.
     pub fn bus(&mut self, index: usize, to: Option<(usize, Tap)>) -> Result<(), PatchError> {
         let valid = index < TAPS && to.is_none_or(|(output, _)| output < OUTPUTS);
         self.send(valid, Change::Bus(index, to))

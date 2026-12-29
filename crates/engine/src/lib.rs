@@ -41,7 +41,7 @@ pub const STRIPS: usize = INPUTS + BUSES;
 /// Devices, applications and others that sources take their sound from, or that a strip's sound comes back from
 pub const FEEDS: usize = SOURCES + STRIPS + 1;
 /// Devices and others that buses go to, or that a strip's sound goes out to
-pub const OUTPUTS: usize = BUSES + STRIPS + 1;
+pub const OUTPUTS: usize = 2 * BUSES + STRIPS + 1;
 
 /// The most pairs of channels a strip can have, and a device.
 pub const PAIRS: usize = 4;

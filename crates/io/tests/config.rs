@@ -26,6 +26,7 @@ fn mistakes_are_explained() {
     assert!(error(&bus("a", "volume = 3")).contains("volume"));
     assert!(error(&bus("a", "device = \"default\"\nmicrophone = true")).contains("microphone"));
     assert!(error(&input("a", "source = [{ from = \"output\" }, { from = \"output\" }]")).contains("twice"));
+    assert!(error(&input("a", "source = [{ from = \"sendspin\" }, { from = \"sendspin\" }]")).contains("twice"));
     assert!(error(&input("a", "source = [{ from = { tone = 0.1 } }]")).contains("0.1 Hz"));
     assert!(error(&(0..65).map(|n| bus(&n.to_string(), "")).collect::<String>()).contains("64"));
     // buses can go to buses, but not round in a circle
@@ -115,6 +116,17 @@ fn sound_settings_are_optional_and_checked() {
     assert!(of("[sound]\nrate = 12345").unwrap_err().contains("44100"));
     assert!(of("[sound]\nbuffer = 5").is_err() && of("[sound]\nbufer = 5").is_err());
     assert_eq!(toml::to_string(&Config::default()).unwrap(), "");
+}
+
+#[test]
+fn strips_can_be_sendspin_devices() {
+    let text = "[[input]]\nid = \"a\"\nname = \"A\"\nsource = [{ from = \"sendspin\", gain = -3.0 }]\n\
+                [[bus]]\nid = \"b\"\nname = \"B\"\ndevice = \"x\"\nsendspin = true";
+    let config = Config::parse(text).unwrap();
+    assert_eq!((&config.inputs[0].sources[0].from, config.buses[0].sendspin), (&From::Sendspin, true));
+    assert_eq!(again(&config), config);
+    // the secrets aren't in it
+    assert!(!toml::to_string(&config).unwrap().contains("private"));
 }
 
 #[test]

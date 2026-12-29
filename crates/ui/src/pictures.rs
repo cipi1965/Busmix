@@ -2,7 +2,7 @@
 
 use crate::mixer::{End, Fader, List, Mixer};
 use busmix_io::engine::Cell;
-use busmix_io::{Config, DetourPlace, Session, Strip};
+use busmix_io::{Config, DetourPlace, Paired, Session, Strip};
 use gpui::{AppContext, HeadlessAppContext, px, size};
 use std::path::Path;
 use std::sync::Arc;
@@ -21,6 +21,7 @@ pub fn draw(folder: &Path) -> busmix_io::Result<()> {
         })
     });
     let window = window.map_err(|e| e.to_string())?;
+    let paired = format!("server = 's'\nname = 'Music Assistant'\nkey = '{}'", "A".repeat(43));
     for (name, list) in [
         ("strips", None),
         ("matrix", Some(List::Matrix(Fader::Input(2)))),
@@ -39,6 +40,9 @@ pub fn draw(folder: &Path) -> busmix_io::Result<()> {
         ("insert", Some(List::Insert(Strip::Input(1)))),
         ("insert-daw", Some(List::Insert(Strip::Input(1)))),
         ("insert-bus", Some(List::Insert(Strip::Bus(0)))),
+        ("sendspin-code", Some(List::Sendspin(Strip::Input(4)))),
+        ("sendspin", Some(List::Sendspin(Strip::Input(4)))),
+        ("sendspin-bus", Some(List::Sendspin(Strip::Bus(0)))),
     ] {
         // a list is where it belongs by the second frame
         for _ in 0..3 {
@@ -64,8 +68,13 @@ pub fn draw(folder: &Path) -> busmix_io::Result<()> {
                     let place = DetourPlace { daw: true, ..Default::default() };
                     let _ = mixer.session.set_detour(Strip::Input(1), place);
                 }
+                mixer.pretend_paired =
+                    if name == "sendspin-code" { None } else { toml::from_str::<Paired>(&paired).ok() };
                 mixer.update();
                 mixer.ends = [-14.0, -20.0];
+                if let Some(source) = mixer.sendspin_source(4) {
+                    mixer.controls().sources[source].set_db(-3.7);
+                }
                 if name == "outputs" {
                     mixer.set_cell(Fader::Bus(0), End::Device, (0, 6), Cell { on: true, db: -6.0 });
                 }

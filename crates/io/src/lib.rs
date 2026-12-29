@@ -7,6 +7,7 @@ mod effects;
 pub mod files;
 mod old;
 mod plugins;
+pub mod sendspin;
 mod session;
 mod stream;
 
@@ -19,6 +20,7 @@ pub mod platform;
 
 pub use busmix_engine as engine;
 pub use busmix_plugin_link::{Kind, Plugin as FoundPlugin};
+pub use busmix_sendspin::{Paired, Status as Sendspin};
 pub use catalog::{Found, Unusable};
 pub use config::{Bus, Config, Crossing, Detour, From, Input, Plugin, Sound, Source, crossings, new_id};
 pub use effects::{Compressor, Equalizer, Gate, Limiter};

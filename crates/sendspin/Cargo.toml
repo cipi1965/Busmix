@@ -1,0 +1,16 @@
+[package]
+name = "busmix-sendspin"
+description = "Makes strips players and sources in Sendspin, which plays the same sound on many devices at once"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+busmix-engine = { path = "../engine" }
+mdns-sd = "0.23.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+snow = { version = "0.10.3", default-features = false, features = ["std", "default-resolver", "use-curve25519", "use-chacha20poly1305", "use-sha2", "use-getrandom"] }
+tungstenite = "0.30"

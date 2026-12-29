@@ -119,6 +119,8 @@ struct Active {
     tells: bool,
     channels: Vec<(BufferInfo, Sample)>,
     size: usize,
+    /// From a callback until its outputs are heard, in nanoseconds. 0 if the driver doesn't say.
+    ahead: f64,
     input: Option<(Shape, InputFn, Arc<Activity>)>,
     output: Option<(Shape, OutputFn, Arc<Activity>)>,
     block: Box<[Frame]>,
@@ -182,6 +184,9 @@ impl Active {
                 }
             }
             done += count;
+        }
+        if let Some((_, _, activity)) = &self.output {
+            activity.heard_in(self.ahead);
         }
         if self.tells {
             self.driver.output_ready();
@@ -362,11 +367,12 @@ fn run(
     }
     let shapes = count.map(|c| (c > 0).then(|| Shape::new(rate, c)));
     let most = shapes.iter().flatten().map(|s| s.pairs()).max().ok_or("not connected")?;
+    let ahead = driver.latencies().map_or(0.0, |[_, output]| output.max(0) as f64 / rate as f64 * 1e9);
     // it's gone before the driver is
     let alias = unsafe { driver.alias() };
     let tells = driver.output_ready();
-    let active =
-        Active { driver: alias, tells, channels, size: size as usize, input: None, output: None, block: scratch(most) };
+    let (frames, block) = (size as usize, scratch(most));
+    let active = Active { driver: alias, tells, channels, size: frames, ahead, input: None, output: None, block };
     *lock(&ACTIVE) = Some(active);
     // what it said so far was about how it was before
     RESET.store(false, Release);

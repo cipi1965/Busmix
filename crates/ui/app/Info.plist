@@ -16,5 +16,7 @@
 	<key>NSHighResolutionCapable</key><true/>
 	<key>NSMicrophoneUsageDescription</key><string>Busmix mixes the microphones and other inputs you choose.</string>
 	<key>NSAudioCaptureUsageDescription</key><string>Busmix mixes the sound of the apps you choose.</string>
+	<key>NSLocalNetworkUsageDescription</key><string>Sendspin servers like Music Assistant play to your strips, or record them, over the network.</string>
+	<key>NSBonjourServices</key><array><string>_sendspin._tcp</string></array>
 </dict>
 </plist>

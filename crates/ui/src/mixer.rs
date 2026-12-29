@@ -9,8 +9,8 @@ use crate::remote::Control;
 use crate::timing::Timing;
 use busmix_io::engine::{BUSES, CHANNELS, Cell, Controls, INPUTS, Level, Routes};
 use busmix_io::{
-    App, Bus, Config, Device, From, Goes, Input, Layout, PluginStatus, Session, SlotStatus, Source, SourcePlace,
-    Status, Strip, files, new_id, platform,
+    App, Bus, Config, Device, From, Goes, Input, Layout, PluginStatus, Sendspin, Session, SlotStatus, Source,
+    SourcePlace, Status, Strip, files, new_id, platform,
 };
 use gpui::{
     AppContext, Context, Entity, FocusHandle, KeyDownEvent, MouseButton, MouseMoveEvent, Pixels, Point, ScrollHandle,
@@ -153,6 +153,8 @@ pub enum List {
     Matrix(Fader),
     /// Where a strip's sound goes out and comes back
     Insert(Strip),
+    /// Who plays to a strip or records it over the network
+    Sendspin(Strip),
     /// The devices for an end of that
     End(Fader),
     /// Which channels of its device a source or a bus has, or an end of an insert
@@ -177,6 +179,10 @@ pub struct Mixer {
     pub layout: Layout,
     pub status: Status,
     pub plugins: PluginStatus,
+    /// The strips that are Sendspin devices
+    pub sendspins: Vec<(Strip, Sendspin)>,
+    /// How many servers a strip was paired with when another one was wanted, while its panel is open
+    pub pairing: Option<usize>,
     pub menu: Option<Menu>,
     /// While its list is open
     pub picker: Option<Picker>,
@@ -209,6 +215,9 @@ pub struct Mixer {
     /// How many outputs the first bus's device seems to have, for tests and pictures
     #[cfg(any(test, feature = "pictures"))]
     pub pretend: Option<usize>,
+    /// A server that seems to play to all strips, or listen to them
+    #[cfg(feature = "pictures")]
+    pub pretend_paired: Option<busmix_io::Paired>,
     /// How far the matrix of a bus's outputs is scrolled
     pub outputs_scroll: ScrollHandle,
     timing: Timing,
@@ -250,7 +259,10 @@ pub fn problems(session: &Session) -> Vec<String> {
         .filter(|(_, s)| on(s))
         .flat_map(|(name, s)| [&status.sends[s.place()], &status.returns[s.place()]].map(|slot| (name, slot)));
     let wrong = inputs.chain(buses).chain(detours).filter(|(_, slot)| !is_waiting(slot));
-    wrong.filter_map(|(name, slot)| slot.problem.as_ref().map(|p| format!("{name}: {p}"))).collect()
+    let wrong = wrong.filter_map(|(name, slot)| slot.problem.as_ref().map(|p| format!("{name}: {p}")));
+    // an input's is that of its source
+    let offers = layout.buses.iter().filter(|b| b.sendspin);
+    wrong.chain(offers.filter_map(|b| Some(format!("{}: {}", b.name, session.sendspin(&b.id).problem?)))).collect()
 }
 
 impl Mixer {
@@ -280,6 +292,8 @@ impl Mixer {
             layout: session.layout(),
             status: session.status(),
             plugins: session.plugin_status(),
+            sendspins: vec![],
+            pairing: None,
             // a file from an older version is saved again in today's form
             saved: Config::default(),
             session,
@@ -301,6 +315,8 @@ impl Mixer {
             scrolled: 0.0,
             #[cfg(any(test, feature = "pictures"))]
             pretend: None,
+            #[cfg(feature = "pictures")]
+            pretend_paired: None,
             outputs_scroll: ScrollHandle::new(),
             timing: Timing::new(timed),
             bounds: None,
@@ -344,7 +360,7 @@ impl Mixer {
         let before = self.menu.take().map_or_else(|| window.focused(cx), |m| m.before);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        self.picker = None;
+        (self.picker, self.pairing) = (None, None);
         if list == List::Remote {
             self.remote.look();
         }
@@ -355,7 +371,7 @@ impl Mixer {
             self.picker = Some(Picker::new(window, cx));
             self.session.look_for_plugins(false);
         }
-        if let List::Insert(_) = list {
+        if let List::Insert(_) | List::Sendspin(_) = list {
             self.ends = [Level::MIN_DB; 2];
         }
         if matches!(
@@ -367,6 +383,7 @@ impl Mixer {
                 | List::Picker(_)
                 | List::Matrix(_)
                 | List::Insert(_)
+                | List::Sendspin(_)
                 | List::Channels(_)
         ) {
             cx.notify();
@@ -476,6 +493,7 @@ impl Mixer {
             // the status is from a moment ago, when this place may have had another source
             From::Output => "Output in apps".into(),
             From::Daw => "Output in DAWs".into(),
+            From::Sendspin => "Sendspin".into(),
             _ if !name.is_empty() => name.clone(),
             From::App(name) | From::Device(name) => name.clone(),
             From::Tone(hz) => format!("{hz} Hz tone"),
@@ -521,7 +539,7 @@ impl Mixer {
             self.session.remove_source(there.index);
             return Ok(());
         }
-        let (first, output) = (place.sources.is_empty(), matches!(from, From::Output | From::Daw));
+        let (first, output) = (place.sources.is_empty(), matches!(from, From::Output | From::Daw | From::Sendspin));
         let device = matches!(from, From::Device(_));
         self.session.add_source(input, &Source::new(from))?;
         let strip = &self.controls().inputs[input];
@@ -543,6 +561,9 @@ impl Mixer {
         if let (Act::Source(from), List::Sources(input)) = (&act, list) {
             // several can be chosen, so the list stays open
             self.problem = self.toggle_source(input, from.clone(), text).err();
+            if *from == From::Sendspin && self.problem.is_none() {
+                self.show_code(Strip::Input(input), window, cx);
+            }
             cx.notify();
             return;
         }
@@ -580,6 +601,12 @@ impl Mixer {
         if let Act::Panel(device) = act {
             self.problem = platform::show_panel(&device).err();
             cx.notify();
+            return;
+        }
+        if let (Act::Sendspin(on), List::Strip(Fader::Bus(b))) = (&act, list) {
+            self.session.set_sendspin(b, *on);
+            self.close_menu(window, cx);
+            self.show_code(Strip::Bus(b), window, cx);
             return;
         }
         self.close_menu(window, cx);
@@ -650,6 +677,13 @@ impl Mixer {
         }
         self.layout = self.session.layout();
         self.plugins = self.session.plugin_status();
+        self.sendspins = self.layout.sendspins().map(|(s, id)| (s, self.session.sendspin(id))).collect();
+        #[cfg(feature = "pictures")]
+        for ((_, status), server) in self.sendspins.iter_mut().zip(std::iter::repeat(&self.pretend_paired)) {
+            let Some(server) = server else { break };
+            (status.server, status.streaming) = (Some(server.name.clone()), true);
+            (status.paired, status.format) = (vec![server.clone()], [48_000, 16, 2]);
+        }
         self.remote.update();
         if let Some(List::Effects(strip)) = self.menu.as_ref().map(|m| m.list) {
             self.shown.update(strip.effects(self.session.controls()), fall);
@@ -661,6 +695,12 @@ impl Mixer {
                 let peak = level.take_peaks().into_iter().fold(0.0, f32::max);
                 *shown = (20.0 * peak.log10()).max(*shown - fall).clamp(Level::MIN_DB, Level::MAX_DB);
             }
+        }
+        if let Some(List::Sendspin(Strip::Input(input))) = self.menu.as_ref().map(|m| m.list)
+            && let Some(source) = self.sendspin_source(input)
+        {
+            let peak = controls.sources[source].take_peaks().into_iter().fold(0.0, f32::max);
+            self.ends[0] = (20.0 * peak.log10()).max(self.ends[0] - fall).clamp(Level::MIN_DB, Level::MAX_DB);
         }
         let levels = controls.inputs.iter().map(|s| &s.level).chain(controls.buses.iter().map(|b| &b.level));
         for (shown, level) in self.meters.iter_mut().zip(levels) {
@@ -1018,6 +1058,65 @@ mod tests {
         click(cx, "insert-input-0");
         cx.run_until_parked();
         assert!(cx.debug_bounds("insert-daw").is_none());
+    }
+
+    #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "GPUI knows where things are only in debug builds")]
+    fn strips_are_sendspin_devices(cx: &mut TestAppContext) {
+        let (view, cx) = open(None, cx);
+        let list = |cx: &mut VisualTestContext| read(&view, cx, |m| m.menu.as_ref().map(|m| m.list));
+        let code = |cx: &mut VisualTestContext, id: &'static str| {
+            // it's the supervisor that makes the device
+            for _ in 0..200 {
+                let code = read(&view, cx, |m| m.session.sendspin(id).code);
+                if !code.is_empty() {
+                    view.update(cx, |m, cx| {
+                        m.update();
+                        cx.notify();
+                    });
+                    cx.run_until_parked();
+                    return code;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("no code for {id}")
+        };
+        // as the only source, it isn't what names the input
+        view.update_in(cx, |m, window, cx| m.add_input(window, cx));
+        view.update_in(cx, |m, window, cx| m.act(Act::Source(From::Sendspin), "Sendspin", window, cx));
+        assert_eq!(list(cx), Some(List::Sendspin(Strip::Input(1))));
+        let now = config(&view, cx).inputs.swap_remove(1);
+        assert_eq!((now.name.as_str(), &now.sources[0].from, now.to), ("Input", &From::Sendspin, vec!["out".into()]));
+        let id: &'static str = now.id.leak();
+        let first = code(cx, id);
+        click(cx, "sendspin-copy");
+        assert_eq!(cx.read_from_clipboard().and_then(|c| c.text()).as_deref(), Some(first.as_str()));
+        click(cx, "sendspin-new");
+        assert_ne!(code(cx, id), first);
+        click(cx, "sendspin-close");
+        assert_eq!(list(cx), None);
+        click(cx, "sendspin-input-1");
+        assert_eq!(list(cx), Some(List::Sendspin(Strip::Input(1))));
+        assert!(cx.debug_bounds("sendspin-another").is_none(), "nobody is paired");
+
+        // a bus of any kind
+        for (bus, id) in [(0, "out"), (1, "a")] {
+            view.update_in(cx, |m, window, cx| {
+                m.open_menu(List::Strip(Fader::Bus(bus)), window, cx);
+                m.act(Act::Sendspin(true), "", window, cx);
+            });
+            assert_eq!(list(cx), Some(List::Sendspin(Strip::Bus(bus))));
+            code(cx, id);
+        }
+        assert!(config(&view, cx).buses[1].sendspin);
+        view.update_in(cx, |m, window, cx| {
+            m.open_menu(List::Strip(Fader::Bus(1)), window, cx);
+            m.act(Act::Sendspin(false), "", window, cx);
+        });
+        assert_eq!(list(cx), None);
+        // a copy has its own place in the network, so it isn't one yet
+        read(&view, cx, |m| m.session.duplicate_input(1).unwrap());
+        assert!(config(&view, cx).inputs[2].sources.is_empty());
     }
 
     #[gpui::test]

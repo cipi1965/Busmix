@@ -17,8 +17,16 @@ pub enum From {
     Output,
     /// What music programs play to the channels with the input's name, on the mixer's own ASIO device (Windows)
     Daw,
+    /// What a Sendspin server like Music Assistant plays to a speaker with the input's name
+    Sendspin,
     /// A test tone of this frequency
     Tone(f32),
+}
+
+impl From {
+    /// What an input can be only once, and what that is
+    pub(crate) const ONCE: [(From, &str); 3] =
+        [(From::Output, "a virtual output"), (From::Daw, "an output in DAWs"), (From::Sendspin, "a Sendspin speaker")];
 }
 
 fn is_default<T: Default + PartialEq>(value: &T) -> bool {
@@ -306,6 +314,9 @@ pub struct Bus {
     /// Whether music programs can record a virtual bus from the mixer's own ASIO device (Windows)
     #[serde(default, skip_serializing_if = "is_default")]
     pub daw: bool,
+    /// Whether Sendspin servers like Music Assistant can play it on their speakers
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub sendspin: bool,
     #[serde(default, skip_serializing_if = "is_default")]
     pub gain: f32,
     #[serde(default, skip_serializing_if = "is_default")]
@@ -346,6 +357,7 @@ impl Bus {
             matrix: None,
             microphone: false,
             daw: false,
+            sendspin: false,
             gain: 0.0,
             mute: false,
             to: vec![],
@@ -563,7 +575,7 @@ impl Config {
         }
         for input in &self.inputs {
             input.to.iter().chain(input.levels.keys()).try_for_each(|id| place(id).map(drop))?;
-            for (from, what) in [(From::Output, "a virtual output"), (From::Daw, "an output in DAWs")] {
+            for (from, what) in From::ONCE {
                 if input.sources.iter().filter(|s| s.from == from).count() > 1 {
                     return Err(format!("{} is {what} twice", input.name));
                 }
