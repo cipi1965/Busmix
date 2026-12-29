@@ -199,6 +199,8 @@ fn decibels(gain: f32) -> f32 {
 pub struct Level {
     gain: AtomicU32,
     pub mute: AtomicBool,
+    /// What the device after it does of the gain, up to 1
+    device: AtomicU32,
     peaks: [AtomicU32; CHANNELS],
     /// The same for remote controls: taking them resets them
     remote_peaks: [AtomicU32; CHANNELS],
@@ -209,6 +211,7 @@ impl Default for Level {
         Self {
             gain: AtomicU32::new(1f32.to_bits()),
             mute: AtomicBool::new(false),
+            device: AtomicU32::new(1f32.to_bits()),
             peaks: Default::default(),
             remote_peaks: Default::default(),
         }
@@ -230,11 +233,30 @@ impl Level {
     pub fn reset(&self) {
         self.set_db(0.0);
         self.mute.store(false, Relaxed);
+        self.set_device(None);
         self.take_peaks();
         self.take_remote_peaks();
     }
     pub(crate) fn target(&self) -> f32 {
-        if self.mute.load(Relaxed) { 0.0 } else { f32::from_bits(self.gain.load(Relaxed)) }
+        if self.mute.load(Relaxed) {
+            return 0.0;
+        }
+        let gain = f32::from_bits(self.gain.load(Relaxed));
+        // the device may be about to follow the fader up: until then it's too quiet, and never too loud
+        (gain / self.device_gain()).min(gain.max(1.0))
+    }
+    /// The device after it turns the sound down by this itself, in dB: only the rest of the gain is left to do. None if
+    /// it's not to be counted.
+    pub fn set_device(&self, db: Option<f32>) {
+        let gain = db.map_or(1.0, |db| 10f32.powf(db.clamp(Self::MIN_DB, 0.0) / 20.0));
+        self.device.store(gain.to_bits(), Relaxed);
+    }
+    pub(crate) fn device_gain(&self) -> f32 {
+        f32::from_bits(self.device.load(Relaxed))
+    }
+    /// What the device does of it, in dB
+    pub fn device_db(&self) -> f32 {
+        20.0 * self.device_gain().log10()
     }
     /// The highest peaks of each channel since the last call (1.0 is full scale).
     pub fn take_peaks(&self) -> [f32; CHANNELS] {

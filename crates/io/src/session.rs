@@ -5,7 +5,9 @@ use crate::config::{self, Bus, Config, Crossing, From, Input, Sound, Source, che
 use crate::files::{self, Only};
 use crate::plugins::{Event, Manager, PluginPlace, PluginStatus, Strip};
 use crate::stream::{Activity, InputFn, OutputFn, Shape, Stream};
-use crate::{Cable, Compressor, Detour, Device, Equalizer, Gate, Limiter, Result, Routed, clock, platform, sendspin};
+use crate::{
+    Cable, Compressor, Detour, Device, Equalizer, Gate, Limiter, Result, Routed, clock, platform, sendspin, volume,
+};
 use busmix_daw_link::{Name, Server};
 use busmix_engine::{
     BUSES, Cell, Controls, Effects, Engine, Grid, INPUTS, LinkStats, Master, Matrix, Patch, Routes, SOURCES, STRIPS,
@@ -115,6 +117,8 @@ pub struct BusPlace {
     pub outputs: Vec<usize>,
     /// Sendspin servers can also play it elsewhere
     pub sendspin: bool,
+    /// Its fader is the volume of its device too
+    pub device_volume: bool,
     pub detour: DetourPlace,
     pub plugins: Vec<PluginPlace>,
 }
@@ -535,9 +539,35 @@ pub(crate) struct Shared {
     main: Mutex<Option<(Arc<Activity>, f64)>>,
     sendspin: sendspin::Devices,
     controls: Arc<Controls>,
+    /// The volume of each bus's device in percent, if its fader is that
+    volumes: Mutex<[Option<u32>; BUSES]>,
+    /// Whether devices that say they have a volume really do, by their IDs
+    turns: Mutex<HashMap<String, bool>>,
 }
 
 impl Shared {
+    pub(crate) fn controls(&self) -> &Controls {
+        &self.controls
+    }
+    pub(crate) fn stops(&self) -> bool {
+        self.stop.load(SeqCst)
+    }
+    /// The ID of the device a physical bus has now
+    pub(crate) fn device_of(&self, bus: usize) -> Option<String> {
+        lock(&self.status).buses[bus].device.clone()
+    }
+    /// The volume of a device. Whether it has one is found out only once.
+    pub(crate) fn dial(&self, id: &str) -> Result<platform::Dial> {
+        let dial = platform::Dial::open(id)?;
+        let mut turns = lock(&self.turns);
+        let known = turns.get(id).copied();
+        let works = known.or_else(|| volume::turns(&dial)).ok_or("Not open")?;
+        turns.insert(id.to_owned(), works);
+        if works { Ok(dial) } else { Err(volume::NONE.into()) }
+    }
+    pub(crate) fn show_volume(&self, bus: usize, percent: Option<u32>) {
+        lock(&self.volumes)[bus] = percent;
+    }
     /// How long after it's mixed the main output's sound is heard, in nanoseconds. None while that's just starting.
     fn heard_in(&self) -> Option<f64> {
         let main = lock(&self.main);
@@ -607,6 +637,8 @@ impl Session {
             // others may have the same strips
             sendspin: sendspin::Devices::new(controls.clone(), only.is_none()),
             controls,
+            volumes: Mutex::new([None; BUSES]),
+            turns: Mutex::default(),
         });
         let (events, heard) = channel();
         let catalog = Catalog::load();
@@ -624,12 +656,15 @@ impl Session {
             session.send(from, bus);
         }
         config.inputs.iter().try_for_each(|i| session.add_input(i).map(drop))?;
+        let volumes = shared.clone();
         let (run, sound) = (shared, config.sound);
         let supervisor = std::thread::Builder::new().name("supervisor".into());
         let supervisor = supervisor.spawn(move || Supervisor::new(run, sound, only).run());
         session.threads.push(supervisor.map_err(|e| e.to_string())?);
         let plugins = std::thread::Builder::new().name("plugins".into()).spawn(move || manager.run());
         session.threads.push(plugins.map_err(|e| e.to_string())?);
+        let volumes = std::thread::Builder::new().name("device volumes".into()).spawn(move || volume::run(&volumes));
+        session.threads.push(volumes.map_err(|e| e.to_string())?);
         session.tell(Event::Changed);
         Ok(session)
     }
@@ -859,8 +894,20 @@ impl Session {
         let (channels, outputs, detour) = (bus.channels, bus.outputs.clone(), DetourPlace::of(&bus.detour));
         self.edit(|l| {
             let number = number(bus.number, l.bus_numbers(goes.is_physical()));
-            let sendspin = bus.sendspin;
-            l.buses.push(BusPlace { index, id, number, name, channels, goes, outputs, sendspin, detour, plugins });
+            let (sendspin, device_volume) = (bus.sendspin, bus.device_volume);
+            l.buses.push(BusPlace {
+                index,
+                id,
+                number,
+                name,
+                channels,
+                goes,
+                outputs,
+                sendspin,
+                device_volume,
+                detour,
+                plugins,
+            });
         });
         self.send(index, bus);
         Ok(index)
@@ -888,6 +935,7 @@ impl Session {
                 if bus.goes.is_physical() != goes.is_physical() {
                     bus.number = other;
                 }
+                bus.device_volume &= goes.is_physical();
                 if bus.goes != goes {
                     // another device has other channels
                     bus.outputs.clear();
@@ -896,6 +944,41 @@ impl Session {
                 bus.goes = goes.clone();
             }
         });
+    }
+    /// Whether a bus's fader can be the volume of its device, or why not
+    pub fn check_device_volume(&self, bus: usize) -> Result<()> {
+        self.shared.dial(&self.shared.device_of(bus).ok_or("Not open")?).map(drop)
+    }
+    /// Makes a bus's fader the volume of its device too, or not any more. Either way it stays as loud as it is. Only one
+    /// bus has the volume of a device.
+    pub fn set_device_volume(&self, bus: usize, on: bool) -> Result<()> {
+        if self.layout().bus(bus).is_none_or(|b| b.device_volume == on) {
+            return Ok(());
+        }
+        let level = |b: usize| &self.controls().buses[b].level;
+        let mut others = vec![];
+        if on {
+            let id = self.shared.device_of(bus).ok_or("Not open")?;
+            others.extend((0..BUSES).filter(|b| *b != bus && self.shared.device_of(*b).as_ref() == Some(&id)));
+            volume::join(&self.shared.dial(&id)?, level(bus)).ok_or("Not open")?;
+        } else {
+            volume::part(level(bus));
+        }
+        self.edit(|l| {
+            for b in &mut l.buses {
+                if others.contains(&b.index) && std::mem::take(&mut b.device_volume) {
+                    volume::part(level(b.index));
+                }
+                if b.index == bus {
+                    b.device_volume = on;
+                }
+            }
+        });
+        Ok(())
+    }
+    /// The volume of a bus's device in percent, if its fader is that
+    pub fn device_volume(&self, bus: usize) -> Option<u32> {
+        lock(&self.shared.volumes)[bus]
     }
     /// Offers a bus to Sendspin servers, or not any more: then they're forgotten.
     pub fn set_sendspin(&self, bus: usize, on: bool) {
@@ -1019,6 +1102,8 @@ impl Session {
         bus.name = layout.free_name(&bus.name);
         // the same way out and back would mix both
         bus.detour = Detour::default();
+        // the device's volume is the first one's
+        bus.device_volume = false;
         let copy = self.add_bus(&bus)?;
         let controls = self.controls();
         let inputs = layout.inputs.iter().map(|i| &controls.inputs[i.index].routes);
@@ -1123,6 +1208,7 @@ impl Session {
                 microphone,
                 daw,
                 sendspin: b.sendspin,
+                device_volume: b.device_volume,
                 gain: round(bus.level.db()),
                 mute: bus.level.mute.load(Relaxed),
                 to: to(&|t| bus.routed(t)),

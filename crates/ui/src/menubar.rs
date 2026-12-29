@@ -2,19 +2,18 @@
 //! closed. The menu is made anew each time it opens.
 #![cfg(target_os = "macos")]
 
+use crate::login::{self, State};
 use crate::mixer::problems;
 use busmix_io::Session;
 use busmix_io::engine::{INPUTS, Level};
 use objc2::rc::Retained;
-use objc2::runtime::{AnyClass, AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
+use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSControlStateValueOff, NSControlStateValueOn, NSImage, NSImageView, NSMenu, NSMenuDelegate, NSMenuItem,
     NSStatusBar, NSStatusItem,
 };
-use objc2_foundation::{
-    NSActivityOptions, NSBundle, NSData, NSError, NSPoint, NSProcessInfo, NSRect, NSSize, NSString, ns_string,
-};
+use objc2_foundation::{NSActivityOptions, NSData, NSPoint, NSProcessInfo, NSRect, NSSize, NSString, ns_string};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -113,8 +112,8 @@ impl Target {
             layout.buses.iter().for_each(|b| mute(INPUTS + b.index, &b.name));
         }
         line();
-        if let Some(on) = login::is_on() {
-            item("Open at login", sel!(openAtLogin:), on, "");
+        if let Some(state) = login::state() {
+            item("Open at login", sel!(openAtLogin:), state == State::On, "");
         }
         item("Quit and stop mixing", sel!(quitBusmix:), false, "q");
     }
@@ -177,72 +176,5 @@ impl MenuBar {
 impl Drop for MenuBar {
     fn drop(&mut self) {
         NSStatusBar::systemStatusBar().removeStatusItem(&self.item);
-    }
-}
-
-/// Opening with the computer. Only an app in a bundle can.
-pub mod login {
-    use super::*;
-
-    #[link(name = "ServiceManagement", kind = "framework")]
-    unsafe extern "C" {}
-
-    /// SMAppServiceStatus
-    const ENABLED: isize = 1;
-    const NEEDS_APPROVAL: isize = 2;
-
-    fn service() -> Option<Retained<AnyObject>> {
-        NSBundle::mainBundle().bundleIdentifier()?;
-        let class = AnyClass::get(c"SMAppService")?;
-        // SAFETY: as declared in SMAppService.h
-        unsafe { msg_send![class, mainAppService] }
-    }
-    fn status(service: &AnyObject) -> isize {
-        // SAFETY: as above
-        unsafe { msg_send![service, status] }
-    }
-
-    pub fn is_on() -> Option<bool> {
-        service().map(|s| status(&s) == ENABLED)
-    }
-
-    pub fn toggle() {
-        let Some(service) = service() else { return };
-        // SAFETY: as above
-        let result: Result<(), Retained<NSError>> = unsafe {
-            if status(&service) == ENABLED {
-                msg_send![&*service, unregisterAndReturnError: _]
-            } else {
-                msg_send![&*service, registerAndReturnError: _]
-            }
-        };
-        if let Err(e) = result {
-            eprintln!("busmix-ui: opening at login: {}", e.localizedDescription());
-        }
-        // the user turned it off in the settings, so it can only be turned on there
-        if status(&service) == NEEDS_APPROVAL
-            && let Some(class) = AnyClass::get(c"SMAppService")
-        {
-            // SAFETY: as above
-            let _: () = unsafe { msg_send![class, openSystemSettingsLoginItems] };
-        }
-    }
-
-    /// Whether the system started the app at login. Only known while it starts.
-    pub fn started_it() -> bool {
-        let code = |c: &[u8; 4]| u32::from_be_bytes(*c);
-        let Some(class) = AnyClass::get(c"NSAppleEventManager") else { return false };
-        // SAFETY: as declared in NSAppleEventManager.h and NSAppleEventDescriptor.h; messages to nil give 0
-        unsafe {
-            let manager: Option<Retained<AnyObject>> = msg_send![class, sharedAppleEventManager];
-            let Some(manager) = manager else { return false };
-            let event: Option<Retained<AnyObject>> = msg_send![&*manager, currentAppleEvent];
-            let Some(event) = event else { return false };
-            // keyAEPropData, keyAELaunchedAsLogInItem
-            let why: Option<Retained<AnyObject>> = msg_send![&*event, paramDescriptorForKeyword: code(b"prdt")];
-            let Some(why) = why else { return false };
-            let why: u32 = msg_send![&*why, enumCodeValue];
-            why == code(b"lgit")
-        }
     }
 }

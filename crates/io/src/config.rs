@@ -317,6 +317,9 @@ pub struct Bus {
     /// Whether Sendspin servers like Music Assistant can play it on their speakers
     #[serde(default, skip_serializing_if = "is_default")]
     pub sendspin: bool,
+    /// Whether the fader of a physical bus is the volume of its device too
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub device_volume: bool,
     #[serde(default, skip_serializing_if = "is_default")]
     pub gain: f32,
     #[serde(default, skip_serializing_if = "is_default")]
@@ -358,6 +361,7 @@ impl Bus {
             microphone: false,
             daw: false,
             sendspin: false,
+            device_volume: false,
             gain: 0.0,
             mute: false,
             to: vec![],

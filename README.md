@@ -30,7 +30,7 @@ A virtual audio mixer for macOS and Windows. Inputs and buses are added, renamed
 | `crates/remote` | Remote control over WebSocket, for Bitfocus Companion and others. `PROTOCOL.md` describes it. |
 | `crates/sendspin` | The Sendspin protocol: a device that servers find in the network, pair with, and play to or record. |
 | `crates/cli` | `busmix`, which runs a mixer from a file. See `examples/`. |
-| `crates/ui` | `busmix-ui`, the window, with GPUI. The design is `Busmix.figcraft`, pages "Version 2 - dynamic", "Mac app", "Effects", "Sound settings", "Plugins", "Route volumes", "Remote control", "Channels and ASIO", "Output matrix", "Insert" and "Sendspin". `app` has what makes it a Mac app. |
+| `crates/ui` | `busmix-ui`, the window, with GPUI. The design is `Busmix.figcraft`, pages "Version 2 - dynamic", "Mac app", "Effects", "Sound settings", "Plugins", "Route volumes", "Remote control", "Channels and ASIO", "Output matrix", "Insert", "Sendspin", "Open at login" and "Device volume". `app` has what makes it a Mac app. |
 
 The main output is the clock: its audio callback runs the engine. It's the chosen physical bus or, without a choice or
 while that one isn't connected, the first with a connected device. Every other device is joined by a `link`,
@@ -81,6 +81,11 @@ output again, which stops the sound for a moment.
 A strip's bus buttons are also small faders: drag one sideways to make that route quieter (`levels` in the file, in dB
 by bus ID). They go up to 0 dB; the strip's fader is for all its routes together.
 
+A physical bus's fader can also be its device's volume ("Fader sets the device's volume" in the bus's menu,
+`device_volume = true` in the file). Then 0 dB is the device's 100 %, what's above that is done by the mixer, and the
+system's volume and mute move the fader as well. When it's first asked, the device is turned down by 3 dB for a moment, as
+some, like NDI's on the Mac, only claim to have a volume. ASIO devices have none.
+
 Controllers such as Bitfocus Companion can connect over WebSocket once Remote is turned on at the bottom of the window, or
 with `busmix run --remote`; `crates/remote/PROTOCOL.md` says what they send and get. Who may connect is in `remote.toml`,
 next to the setup: only this computer at first, and others with the password that's in it.
@@ -92,9 +97,12 @@ program of its own; `plugins.toml`, next to the setup, remembers how that went u
 `busmix-plugins` has to be next to the program that uses it. Not supported: VST2, instruments, side chains, plugins
 that aren't stereo, and Intel plugins on Apple silicon.
 
-`crates/ui/app/build.sh` makes `target/Busmix.app`. On the Mac the mixer goes on in the menu bar when its window is
-closed; `--background` starts it there. Sign it with a certificate (`SIGN=`), or macOS asks for the permissions again after
+`crates/ui/app/build.sh` makes `target/Busmix.app`. Sign it with a certificate (`SIGN=`), or macOS asks for the permissions again after
 each build.
+
+The mixer has an icon in the Mac's menu bar or Windows' tray. "Open at login" at the bottom of the window also sets
+whether it then shows its window, and whether the close button hides it or quits; `window.toml`, next to the setup, remembers that. `--background` starts
+it without a window.
 
 **macOS** (14.2 or later) asks for permission to record the microphone and other applications; until then they're
 silent. For the virtual devices, install the driver; this stops all sound for a second or two. The mixer then adds and
@@ -160,7 +168,7 @@ package has a right to the source archive.
 
 ## Not done yet
 
-changing the order of strips, plugins on strips with more than two channels, tray icon on Windows, VBAN. A release for
+changing the order of strips, plugins on strips with more than two channels, VBAN. A release for
 Windows needs its own USB product ID: the current one is for private tests.
 
 ## Licence

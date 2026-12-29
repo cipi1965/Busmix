@@ -1,6 +1,7 @@
 //! Core Audio devices, and applications through process taps (macOS 14.2 and later).
 
 use crate::stream::{Activity, Backend, InputFn, OutputFn, Shape, Stream, scratch};
+use crate::volume::{NONE, Turns, Volume};
 use crate::{App, Cable, Device, Result, Routed, Sound};
 use busmix_engine::{Controls, Frame, MAX_BLOCK, now_ns};
 use objc2::AnyThread;
@@ -125,6 +126,92 @@ pub fn devices() -> Result<Vec<Device>> {
 /// Also finds hidden devices, such as the mixer's side of our own.
 fn find(uid: &str) -> Option<AudioObjectID> {
     translate(kAudioHardwarePropertyTranslateUIDToDevice, &CFString::from_str(uid))
+}
+
+/// The volume of a device
+pub struct Dial {
+    device: AudioObjectID,
+    /// Those that have a volume: the device's own, or each channel's
+    volumes: Vec<u32>,
+    mutes: Vec<u32>,
+    range: [f32; 2],
+}
+
+/// A property of the whole device, or of a channel of its outputs
+fn part_address(selector: u32, element: u32) -> AudioObjectPropertyAddress {
+    AudioObjectPropertyAddress { mSelector: selector, mScope: OUTPUT, mElement: element }
+}
+
+impl Dial {
+    pub fn open(uid: &str) -> Result<Self> {
+        let device = find(uid).ok_or("Not open")?;
+        let has = |selector: u32, element: u32| {
+            let (a, mut settable) = (part_address(selector, element), 0);
+            // SAFETY: the address and the answer are ours
+            let status =
+                unsafe { AudioObjectIsPropertySettable(device, NonNull::from(&a), NonNull::from(&mut settable)) };
+            status == 0 && settable != 0
+        };
+        let channels = channels(device, OUTPUT);
+        let those = |selector: u32| -> Vec<u32> {
+            if has(selector, 0) { vec![0] } else { (1..=channels).filter(|c| has(selector, *c)).collect() }
+        };
+        let volumes = those(kAudioDevicePropertyVolumeDecibels);
+        let mut dial = Self { device, volumes, mutes: those(kAudioDevicePropertyMute), range: [0.0; 2] };
+        let first = *dial.volumes.first().ok_or(NONE)?;
+        let range: [f64; 2] = dial.get(kAudioDevicePropertyVolumeRangeDecibels, first).ok_or(NONE)?;
+        dial.range = range.map(|db| db as f32);
+        if dial.range[1] > dial.range[0] { Ok(dial) } else { Err(NONE.into()) }
+    }
+
+    /// `T` must be plain data.
+    fn get<T: Copy + Default>(&self, selector: u32, element: u32) -> Option<T> {
+        let (a, mut value, mut size) = (part_address(selector, element), T::default(), size_of::<T>() as u32);
+        // SAFETY: the size is that of the value
+        let status = unsafe {
+            let to = NonNull::from(&mut value).cast();
+            AudioObjectGetPropertyData(self.device, NonNull::from(&a), 0, null(), NonNull::from(&mut size), to)
+        };
+        (status == 0 && size as usize == size_of::<T>()).then_some(value)
+    }
+    fn put<T>(&self, selector: u32, element: u32, value: T) {
+        let a = part_address(selector, element);
+        // SAFETY: as above. If the device is gone, reading it says so.
+        unsafe {
+            let from = NonNull::from(&value).cast();
+            AudioObjectSetPropertyData(self.device, NonNull::from(&a), 0, null(), size_of::<T>() as u32, from);
+        }
+    }
+    /// The loudest of all channels
+    fn loudest(&self, selector: u32) -> Option<f32> {
+        self.volumes.iter().map(|e| self.get::<f32>(selector, *e)).try_fold(f32::NEG_INFINITY, |a, b| Some(a.max(b?)))
+    }
+}
+
+impl Turns for Dial {
+    fn floor(&self) -> f32 {
+        self.range[0] - self.range[1]
+    }
+    fn read(&self) -> Option<Volume> {
+        let db = self.loudest(kAudioDevicePropertyVolumeDecibels)?.max(self.range[0]) - self.range[1];
+        let percent = self.loudest(kAudioDevicePropertyVolumeScalar).map_or(0, |v| (v * 100.0).round() as u32);
+        let muted = self.mutes.iter().map(|e| self.get::<u32>(kAudioDevicePropertyMute, *e) == Some(1));
+        Some(Volume { db, percent, muted: muted.reduce(|a, b| a && b) })
+    }
+    fn set(&self, db: f32) {
+        let Some(now) = self.loudest(kAudioDevicePropertyVolumeDecibels) else { return };
+        // the balance stays
+        let by = (db + self.range[1]).clamp(self.range[0], self.range[1]) - now.max(self.range[0]);
+        for e in &self.volumes {
+            if let Some(one) = self.get::<f32>(kAudioDevicePropertyVolumeDecibels, *e) {
+                let new = (one.max(self.range[0]) + by).clamp(self.range[0], self.range[1]);
+                self.put(kAudioDevicePropertyVolumeDecibels, *e, new);
+            }
+        }
+    }
+    fn mute(&self, muted: bool) {
+        self.mutes.iter().for_each(|e| self.put(kAudioDevicePropertyMute, *e, muted as u32));
+    }
 }
 
 /// The object a property of the system finds by a text.

@@ -10,6 +10,7 @@ mod plugins;
 pub mod sendspin;
 mod session;
 mod stream;
+mod volume;
 
 #[cfg(target_os = "macos")]
 #[path = "mac.rs"]
@@ -27,6 +28,7 @@ pub use effects::{Compressor, Equalizer, Gate, Limiter};
 pub use plugins::{Condition, PluginPlace, PluginStatus, Strip};
 pub use session::{BusPlace, DetourPlace, Goes, InputPlace, Layout, Session, SlotStatus, SourcePlace, Status};
 pub use stream::{Activity, InputFn, OutputFn, Shape, Stream};
+pub use volume::Volume;
 
 pub type Result<T> = std::result::Result<T, String>;
 

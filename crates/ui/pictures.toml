@@ -36,6 +36,7 @@ source = [{ from = "sendspin" }]
 id = "speakers"
 sendspin = true
 name = "Speakers"
+device_volume = true
 device = "DeckLink Duo 2"
 outputs = [3, 4]
 [[bus]]

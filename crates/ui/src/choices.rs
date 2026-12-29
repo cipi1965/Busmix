@@ -19,6 +19,8 @@ pub enum Act {
     Microphone(bool),
     /// Whether music programs can record a bus
     Daw(bool),
+    /// Whether a bus's fader is the volume of its device
+    Volume(bool),
     /// Whether Sendspin servers can play a bus elsewhere
     Sendspin(bool),
     /// Shows the maker's own settings for an ASIO device
@@ -389,7 +391,7 @@ pub fn sound(layout: &Layout, status: &Status, main: &str) -> Vec<Row> {
 }
 
 /// Said of a chosen output that isn't there
-pub const GONE: &str = "Not connected";
+pub const GONE: &str = "Not open";
 
 /// The buses that can be the main output.
 pub fn main_output(layout: &Layout, status: &Status) -> Vec<Row> {
@@ -430,7 +432,8 @@ pub fn buffers(layout: &Layout, status: &Status, device: &str) -> Option<Vec<Row
 }
 
 /// What can be done with an input or a bus.
-pub fn strip(layout: &Layout, fader: Fader, label: impl Fn(&SourcePlace) -> String) -> Vec<Row> {
+/// `volume` says why a bus's fader can't be the volume of its device, if it can't.
+pub fn strip(layout: &Layout, fader: Fader, volume: Option<&str>, label: impl Fn(&SourcePlace) -> String) -> Vec<Row> {
     let mut rows = vec![item("Rename", "", false, Act::Rename)];
     rows.extend(fader.strip().map(|s| Row::Channels(fader, layout.channels(s))));
     let mut what = "input";
@@ -442,6 +445,13 @@ pub fn strip(layout: &Layout, fader: Fader, label: impl Fn(&SourcePlace) -> Stri
                 if DAWS || *daw {
                     rows.push(item("Show as a microphone in DAWs (ASIO)", "", *daw, Act::Daw(!daw)));
                 }
+            }
+            if let Some(bus) = layout.bus(b).filter(|b| b.goes.is_physical()) {
+                let text = "Fader sets the device's volume";
+                rows.push(match volume.filter(|_| !bus.device_volume) {
+                    Some(why) => Row::Off { text: text.into(), detail: why.into() },
+                    None => item(text, "", bus.device_volume, Act::Volume(!bus.device_volume)),
+                });
             }
             let sendspin = layout.bus(b).is_some_and(|b| b.sendspin);
             rows.push(item("Offer as a Sendspin source", "", sendspin, Act::Sendspin(!sendspin)));
@@ -556,6 +566,7 @@ mod tests {
             goes: Goes::Device(d.into()),
             outputs: vec![],
             sendspin: false,
+            device_volume: false,
             detour: Default::default(),
             plugins: vec![],
         };
@@ -613,6 +624,7 @@ mod tests {
             goes: Goes::Device("asio:1".into()),
             outputs: vec![],
             sendspin: false,
+            device_volume: false,
             detour: Default::default(),
             plugins: vec![],
         };
@@ -727,6 +739,7 @@ mod tests {
             goes,
             outputs: vec![],
             sendspin: false,
+            device_volume: false,
             detour: Default::default(),
             plugins: vec![],
         };
@@ -774,5 +787,27 @@ mod tests {
         layout.inputs[0].detour.input = Some("Gone".into());
         assert_eq!(texts(&layout, send)[1..], [row("Speakers", true), row("Nothing", false)]);
         assert_eq!(texts(&layout, back)[2..], [row("Gone", true), row("Nothing", false)]);
+    }
+
+    #[test]
+    fn a_fader_can_be_the_volume_of_a_device_that_has_one() {
+        let mut session = Layout::default();
+        let bus = busmix_io::Bus { device: Some("tv".into()), ..busmix_io::Bus::new("a".into(), "TV".into()) };
+        session.buses = busmix_io::Session::start(&busmix_io::Config { buses: vec![bus], ..Default::default() }, None)
+            .unwrap()
+            .layout()
+            .buses;
+        let row = |layout: &Layout, volume| {
+            let text = "Fader sets the device's volume";
+            let rows = strip(layout, Fader::Bus(0), volume, |_| String::new());
+            rows.into_iter().find(|r| matches!(r, Row::Off { text: t, .. } | Row::Item { text: t, .. } if t == text))
+        };
+        assert!(matches!(row(&session, None), Some(Row::Item { chosen: false, act: Act::Volume(true), .. })));
+        assert!(matches!(row(&session, Some("It has none")), Some(Row::Off { detail, .. }) if detail == "It has none"));
+        // one that's on can be turned off, whether it's connected or not
+        session.buses[0].device_volume = true;
+        assert!(matches!(row(&session, Some("Not open")), Some(Row::Item { act: Act::Volume(false), .. })));
+        session.buses[0].goes = Goes::Virtual { microphone: false, daw: false };
+        assert_eq!(row(&session, None), None);
     }
 }

@@ -111,8 +111,38 @@ impl Control {
     }
 }
 
-fn small(text: impl Into<SharedString>, colour: u32) -> Div {
+pub fn small(text: impl Into<SharedString>, colour: u32) -> Div {
     div().text_size(px(11.)).line_height(px(13.)).text_color(rgb(colour)).child(text.into())
+}
+
+/// A part of a panel, between lines
+pub fn part() -> Div {
+    div().px(px(15.)).py(px(12.)).flex().flex_col()
+}
+
+/// The panel of a button at the bottom of the window
+pub fn foot_panel(id: &'static str, name: &'static str, focus: &FocusHandle, parts: Vec<AnyElement>) -> AnyElement {
+    let panel = div()
+        .id(id)
+        .role(Role::Dialog)
+        .aria_label(name)
+        .track_focus(focus)
+        .tab_stop(true)
+        .occlude()
+        .w(px(WIDTH))
+        .flex()
+        .flex_col()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(rgb(POPUP_BORDER))
+        .shadow_lg()
+        .bg(rgb(POPUP))
+        .text_color(rgb(TEXT))
+        .text_size(px(12.))
+        .children(parts);
+    // at the bottom of the window it opens upwards
+    let panel = anchored().anchor(Anchor::BottomLeft).snap_to_window_with_margin(px(8.)).child(panel);
+    deferred(panel).with_priority(2).into_any_element()
 }
 
 fn row(name: &'static str) -> Div {
@@ -239,7 +269,6 @@ impl Mixer {
             .child(div().text_size(px(13.)).font_weight(gpui::FontWeight::SEMIBOLD).child("Remote control"))
             .child(self.remote_switch("remote-on", "Remote control", settings.on, |s| s.on = !s.on, cx));
         let about = "Lets Bitfocus Companion and other controllers set levels, mutes and routes.";
-        let part = || div().px(px(15.)).py(px(12.)).flex().flex_col();
         let first = part().gap(px(8.)).child(head).child(small(about, SECONDARY).max_w(px(250.)));
         let first = first.children(problem.clone().map(|p| small(p, PROBLEM)));
         let mut parts = vec![first.into_any_element()];
@@ -310,26 +339,6 @@ impl Mixer {
             parts.extend([line().into_any_element(), middle.into_any_element()]);
             parts.extend([line().into_any_element(), last.into_any_element()]);
         }
-        let panel = div()
-            .id("remote-panel")
-            .role(Role::Dialog)
-            .aria_label("Remote control")
-            .track_focus(focus)
-            .tab_stop(true)
-            .occlude()
-            .w(px(WIDTH))
-            .flex()
-            .flex_col()
-            .rounded(px(8.))
-            .border_1()
-            .border_color(rgb(POPUP_BORDER))
-            .shadow_lg()
-            .bg(rgb(POPUP))
-            .text_color(rgb(TEXT))
-            .text_size(px(12.))
-            .children(parts);
-        // at the bottom of the window it opens upwards
-        let panel = anchored().anchor(Anchor::BottomLeft).snap_to_window_with_margin(px(8.)).child(panel);
-        deferred(panel).with_priority(2).into_any_element()
+        foot_panel("remote-panel", "Remote control", focus, parts)
     }
 }

@@ -1,6 +1,6 @@
 //! Virtual devices: emulated USB Audio 2.0 devices that usbip-win2 plugs in, and Windows' own USB audio driver runs.
 
-use super::wasapi;
+use super::{usbip, wasapi};
 use crate::stream::{Activity, Backend, InputFn, OutputFn, Shape, Stream, scratch};
 use crate::{Cable, Result, Sound};
 use busmix_engine::{Frame, MAX_BLOCK, now_ns};
@@ -182,7 +182,7 @@ impl Backend for Attached {
 
 impl Drop for Attached {
     fn drop(&mut self) {
-        let _ = usbip_exe::detach(&self.exe, self.port);
+        let _ = usbip::detach(&self.exe, self.port);
         if let Ok(server) = server() {
             // also unplugs it, should that have failed
             server.remove(&self.bus_id);
@@ -229,7 +229,7 @@ fn open(id: &str, microphone: bool, shape: Shape, callback: Callback) -> Result<
     static COUNT: AtomicU32 = AtomicU32::new(1);
     let bus_id = format!("1-{}", COUNT.fetch_add(1, Relaxed));
     server.add(&bus_id, Arc::new(Line(Uac2Device::new(config(id, microphone, shape), streams)?)));
-    let port = usbip_exe::attach(&exe, server.port(), &bus_id).inspect_err(|_| server.remove(&bus_id))?;
+    let port = usbip::attach(&exe, server.port(), &bus_id).inspect_err(|_| server.remove(&bus_id))?;
     let attached = Attached { exe, port, bus_id, id: id.into() };
     // Windows transfers audio only while an application uses the device
     Ok(Stream::new(shape, activity, Box::new(attached)).may_idle())

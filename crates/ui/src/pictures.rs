@@ -1,5 +1,6 @@
 //! Draws the window into pictures, without showing it: `cargo run --features pictures -- <folder>`.
 
+use crate::login;
 use crate::mixer::{End, Fader, List, Mixer};
 use busmix_io::engine::Cell;
 use busmix_io::{Config, DetourPlace, Paired, Session, Strip};
@@ -32,6 +33,8 @@ pub fn draw(folder: &Path) -> busmix_io::Result<()> {
         ("many", Some(List::Channels(Fader::Bus(0)))),
         ("main", Some(List::Main)),
         ("sound", Some(List::Sound)),
+        ("login", Some(List::Login)),
+        ("device-volume", Some(List::Strip(Fader::Bus(0)))),
         ("buffer", Some(List::Sound)),
         ("effects", Some(List::Effects(Strip::Input(1)))),
         ("bus-effects", Some(List::Effects(Strip::Bus(0)))),
@@ -70,6 +73,10 @@ pub fn draw(folder: &Path) -> busmix_io::Result<()> {
                 }
                 mixer.pretend_paired =
                     if name == "sendspin-code" { None } else { toml::from_str::<Paired>(&paired).ok() };
+                if name == "login" && login::state() == Some(login::State::Off) {
+                    login::toggle();
+                    mixer.login.found(login::state());
+                }
                 mixer.update();
                 mixer.ends = [-14.0, -20.0];
                 if let Some(source) = mixer.sendspin_source(4) {

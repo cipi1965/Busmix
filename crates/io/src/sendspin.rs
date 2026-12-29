@@ -232,16 +232,22 @@ pub(crate) fn player(
     })
 }
 
+/// When a source's block is from. They follow one another exactly, whenever the thread wakes up: it makes up for being
+/// late, except after the computer slept.
+fn follow(last: Option<u64>, now: u64) -> u64 {
+    last.map(|last| last + BLOCK_NS).filter(|at| now.abs_diff(*at) <= 20 * BLOCK_NS).unwrap_or(now)
+}
+
 /// Gives servers what `make` fills.
 pub(crate) fn source(sound: Sound, make: impl FnOnce(Shape) -> OutputFn) -> Result<Stream> {
     let activity = Arc::new(Activity::default());
     let mut fill = make(Shape::new(RATE, 2));
     stream(activity.clone(), move |stop| {
         let mut block: [Frame; BLOCK] = [[0.0; 2]; BLOCK];
-        let mut at = 0u64;
+        let mut last = None;
         clock::every_block(BLOCK, RATE, stop, |now| {
-            // the blocks follow one another exactly, whenever the thread wakes up
-            at = if now.abs_diff(at + BLOCK_NS) > 5 * BLOCK_NS { now } else { at + BLOCK_NS };
+            let at = follow(last, now);
+            last = Some(at);
             fill(&mut block, now);
             activity.output(BLOCK);
             sound.send(&block, at);
@@ -252,6 +258,17 @@ pub(crate) fn source(sound: Sound, make: impl FnOnce(Shape) -> OutputFn) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sources_blocks_follow_one_another() {
+        // the clock may have started only just now
+        assert_eq!(follow(None, 31_000_000), 31_000_000);
+        assert_eq!(follow(Some(31_000_000), 41_400_000), 41_000_000);
+        // late by 80 ms, which it makes up for
+        let late = (0..8).fold(41_000_000, |last, _| follow(Some(last), 131_000_000));
+        assert_eq!(late, 121_000_000);
+        assert_eq!(follow(Some(late), 5_000_000_000), 5_000_000_000);
+    }
 
     #[test]
     fn a_servers_volume_is_the_sources_level() {

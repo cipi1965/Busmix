@@ -13,6 +13,7 @@ pictures = ["gpui/test-support", "gpui_platform/test-support", "gpui_platform/be
 [dependencies]
 busmix-io = { path = "../io" }
 busmix-remote = { path = "../remote" }
+serde = { version = "1", features = ["derive"] }
 toml = "1"
 gpui = "=0.3.0"
 gpui_platform = { version = "=0.3.0", features = ["font-kit"] }
@@ -21,6 +22,16 @@ gpui_platform = { version = "=0.3.0", features = ["font-kit"] }
 objc2 = "0.6"
 objc2-app-kit = "0.3"
 objc2-foundation = "0.3"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [dev-dependencies]
 gpui = { version = "=0.3.0", features = ["test-support"] }

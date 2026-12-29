@@ -142,6 +142,8 @@ pub struct Engine {
     /// What there is of each strip: inputs, then buses
     strips: Box<[Strip]>,
     bus_gains: [f32; BUSES],
+    /// What the buses' devices do of that, before and after this block: all who get the sound elsewhere need it too
+    device_gains: [(f32, f32); BUSES],
     was_open: u64,
     /// The pairs of a feed, one after the other
     feed: Box<[Frame]>,
@@ -199,6 +201,7 @@ pub fn engine(rate: u32, controls: Arc<Controls>) -> (Engine, Patch) {
         gains: Gains::new(),
         strips: (0..INPUTS + BUSES).map(|_| strip()).collect(),
         bus_gains: [1.0; BUSES],
+        device_gains: [(1.0, 1.0); BUSES],
         was_open: 0,
         feed: block(DEVICE_PAIRS),
         inputs: (0..INPUTS).map(|_| std::array::from_fn(|_| block(1))).collect(),
@@ -434,6 +437,7 @@ impl Engine {
         for b in bits(self.was_open & !open) {
             // jump, should it be used again
             self.bus_gains[b] = 1.0;
+            self.device_gains[b] = (1.0, 1.0);
             self.strips[INPUTS + b].reset();
             self.effects[INPUTS + b].reset();
             self.detours[INPUTS + b].rest(&self.controls.buses[b].detour);
@@ -498,8 +502,14 @@ impl Engine {
             }
         }
         self.limiters[b].run(&bus.effects.limiter, mix, frames);
+        let device = &mut self.device_gains[b];
+        device.0 = device.1;
+        for _ in (0..frames).step_by(RAMP) {
+            step(&mut device.1, bus.level.device_gain(), self.smoothing);
+        }
+        let device = device.1;
         for (n, pair) in mix.iter().enumerate() {
-            bus.level.add_peaks(n, peaks(&pair[..frames]));
+            bus.level.add_peaks(n, peaks(&pair[..frames]).map(|p| p * device));
         }
         for to in bits((bus.routes.bits() | state.sounding) & open) {
             let mut sounds = false;
@@ -507,7 +517,8 @@ impl Engine {
             if left & 1 << to != 0 {
                 let out = &mut self.mix[to][..self.controls.buses[to].width.pairs()];
                 let grid = grid(&bus.routes, to, mix.len(), out.len());
-                sounds = send(mixed, &grid, &self.gains, bus.routes.target(to), self.smoothing, mix, out, frames);
+                sounds =
+                    send(mixed, &grid, &self.gains, bus.routes.target(to) * device, self.smoothing, mix, out, frames);
             } else {
                 *mixed = Default::default();
             }
@@ -532,9 +543,13 @@ impl Engine {
                 }
             }
             used |= tap.used;
+            // only its own device turns it down
+            let (first, last) = if i < BUSES { (1.0, 1.0) } else { self.device_gains[b] };
+            let slope = (last - first) / (out.len() / pairs) as f32;
             tap.each(|from, to, sides, gain| {
                 if to < pairs {
-                    add_part(&mix[from], out[to..].iter_mut().step_by(pairs), sides, |_| gain);
+                    let gain = |i: usize| gain * (first + slope * (i + 1) as f32);
+                    add_part(&mix[from], out[to..].iter_mut().step_by(pairs), sides, gain);
                 }
             });
         }

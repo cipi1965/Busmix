@@ -3,6 +3,7 @@
 mod apps;
 mod asio;
 mod route;
+mod usbip;
 mod virtual_usb;
 mod wasapi;
 
@@ -10,7 +11,7 @@ pub use apps::{app_name, apps};
 pub use asio::{show_panel, try_device, try_devices};
 pub use route::{Router, can_share};
 pub use virtual_usb::{open_virtual_microphone, open_virtual_output, set_cables};
-pub use wasapi::{open_app, raw, volume};
+pub use wasapi::{Dial, open_app, raw, volume};
 
 use crate::stream::{InputFn, OutputFn, Shape, Stream};
 use crate::{ASIO, Device, Result, Sound};

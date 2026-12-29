@@ -141,7 +141,7 @@ Function ${un}Free
                 FileClose $2
                 ${ExitWhile}
             ${EndIf}
-            MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "$0 is in use. Close Busmix and all music programs, then try again." /SD IDCANCEL IDRETRY +3
+            MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "$0 is in use. Quit Busmix and close all music programs, then try again." /SD IDCANCEL IDRETRY +3
             SetErrorLevel 3
             Quit
         ${EndWhile}
@@ -178,4 +178,6 @@ Section "Uninstall"
     RMDir $INSTDIR
     Delete "$SMPROGRAMS\Busmix.lnk"
     DeleteRegKey HKLM "${ENTRY}"
+    ; opening at login
+    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Busmix"
 SectionEnd

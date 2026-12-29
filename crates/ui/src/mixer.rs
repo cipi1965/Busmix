@@ -3,6 +3,7 @@
 use crate::choices::Act;
 use crate::effects::{Band, Dial, Shown};
 use crate::field::{Ended, Field};
+use crate::login::{self, Login};
 use crate::look::ROUTE_WIDTH;
 use crate::plugins::Picker;
 use crate::remote::Control;
@@ -143,6 +144,8 @@ pub enum List {
     Main,
     /// Who may set the mixer from elsewhere
     Remote,
+    /// Opening with the computer, and closing
+    Login,
     /// Not a list, but it opens and closes like one
     Effects(Strip),
     /// The plugins of an input or a bus
@@ -167,6 +170,8 @@ pub struct Menu {
     pub found: Option<(Vec<Device>, Vec<App>)>,
     /// The device whose buffer sizes are shown instead of those of all
     pub device: Option<String>,
+    /// Why the fader of the bus can't be its device's volume, if it can't
+    pub volume: Option<String>,
     pub focus: FocusHandle,
     /// What had the keyboard before
     before: Option<FocusHandle>,
@@ -175,6 +180,7 @@ pub struct Menu {
 pub struct Mixer {
     /// Before the session, which it has to let go of first
     pub remote: Control,
+    pub login: Login,
     pub session: Arc<Session>,
     pub layout: Layout,
     pub status: Status,
@@ -247,7 +253,6 @@ pub fn is_waiting(slot: &SlotStatus) -> bool {
 }
 
 /// What isn't working, such as "Headphones: not connected".
-#[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "for the menu bar"))]
 pub fn problems(session: &Session) -> Vec<String> {
     let (layout, status) = (session.layout(), session.status());
     let inputs = layout.inputs.iter().flat_map(|i| i.sources.iter().map(|s| (&i.name, &status.sources[s.index])));
@@ -279,7 +284,15 @@ impl Mixer {
             cx.spawn(async move |this, cx| {
                 loop {
                     cx.background_executor().timer(Duration::from_secs(1)).await;
-                    if this.update(cx, |this, _| this.save()).is_err() {
+                    // it can be changed elsewhere, and asking the system may take a moment
+                    let state = cx.background_executor().spawn(async { login::state() }).await;
+                    let look = |this: &mut Self, cx: &mut Context<Self>| {
+                        this.save();
+                        if this.login.found(state) {
+                            cx.notify();
+                        }
+                    };
+                    if this.update(cx, look).is_err() {
                         break;
                     }
                 }
@@ -289,6 +302,7 @@ impl Mixer {
         let session = Arc::new(session);
         Self {
             remote: Control::new(session.clone(), file.as_deref()),
+            login: Login::new(file.as_deref()),
             layout: session.layout(),
             status: session.status(),
             plugins: session.plugin_status(),
@@ -364,8 +378,15 @@ impl Mixer {
         if list == List::Remote {
             self.remote.look();
         }
+        if list == List::Login {
+            self.login.found(login::state());
+        }
         self.outputs_scroll = ScrollHandle::new();
-        self.menu = Some(Menu { list, found: None, device: None, focus, before });
+        let volume = match list {
+            List::Strip(Fader::Bus(b)) => self.session.check_device_volume(b).err(),
+            _ => None,
+        };
+        self.menu = Some(Menu { list, found: None, device: None, volume, focus, before });
         self.problem = None;
         if let List::Picker(_) = list {
             self.picker = Some(Picker::new(window, cx));
@@ -379,6 +400,7 @@ impl Mixer {
             List::Sound
                 | List::Main
                 | List::Remote
+                | List::Login
                 | List::Plugins(_)
                 | List::Picker(_)
                 | List::Matrix(_)
@@ -603,6 +625,12 @@ impl Mixer {
             cx.notify();
             return;
         }
+        if let (Act::Volume(on), List::Strip(Fader::Bus(b))) = (&act, list) {
+            let done = self.session.set_device_volume(b, *on);
+            self.close_menu(window, cx);
+            self.problem = done.err();
+            return;
+        }
         if let (Act::Sendspin(on), List::Strip(Fader::Bus(b))) = (&act, list) {
             self.session.set_sendspin(b, *on);
             self.close_menu(window, cx);
@@ -708,6 +736,14 @@ impl Mixer {
                 *shown = (20.0 * peak.log10()).max(*shown - fall).clamp(Level::MIN_DB, Level::MAX_DB);
             }
         }
+    }
+    /// The volume of a bus's device in percent, if its fader is that
+    pub fn device_volume(&self, bus: usize) -> Option<u32> {
+        #[cfg(feature = "pictures")]
+        if self.layout.bus(bus).is_some_and(|b| b.device_volume) {
+            return Some(40);
+        }
+        self.session.device_volume(bus)
     }
     pub fn meter(&self, fader: Fader) -> [f32; CHANNELS] {
         match fader {
@@ -1192,6 +1228,39 @@ mod tests {
         click(cx, "remote-on");
         assert!(!Settings::load(&file).unwrap().on);
         until(cx, "Remote: off");
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "GPUI knows where things are only in debug builds")]
+    fn opening_and_closing_are_set_in_a_panel(cx: &mut TestAppContext) {
+        use crate::login::{Choices, State};
+        let folder = std::env::temp_dir().join(format!("busmix-ui-login-{}", std::process::id()));
+        let (view, cx) = open(Some(folder.join(files::SETUP)), cx);
+        let summary = |cx: &mut VisualTestContext| read(&view, cx, |m| m.login.summary());
+        assert_eq!(summary(cx), "Open at login: off");
+        click(cx, "login");
+        click(cx, "login-on");
+        assert_eq!((summary(cx), login::state()), ("Open at login: on", Some(State::On)));
+        // from the icon's menu
+        login::toggle();
+        cx.executor().advance_clock(Duration::from_millis(1100));
+        cx.run_until_parked();
+        assert_eq!(summary(cx), "Open at login: off");
+        assert!(cx.debug_bounds("login-window").is_none());
+        click(cx, "login-on");
+        let steps = [
+            ("close-quits", false, false),
+            ("login-window", false, true),
+            ("close-hides", true, true),
+            ("login-hidden", true, false),
+        ];
+        for (button, close_hides, login_shows) in steps {
+            click(cx, button);
+            let wanted = Choices { close_hides, login_shows };
+            let kept = Login::new(Some(&folder.join(files::SETUP))).choices;
+            assert_eq!((read(&view, cx, |m| m.login.choices), kept), (wanted, wanted));
+        }
         std::fs::remove_dir_all(folder).unwrap();
     }
 

@@ -518,6 +518,9 @@ impl Mixer {
             cx,
         );
         let shown = if db <= Level::MIN_DB { "Off".to_owned() } else { format!("{db:+.1} dB") };
+        let volume = if let Fader::Bus(b) = fader { self.device_volume(b) } else { None };
+        let volume = volume.map(|v| div().text_color(rgb(SECONDARY)).child(format!("Device {v}%")));
+        let shown = div().flex().justify_between().child(shown).children(volume);
         // where lists open: under the name, or over the sources, as there's little room below them
         let menu = match &self.menu {
             Some(menu) if menu.list == List::Strip(fader) => Some((6., 48., self.list(menu, cx))),
@@ -650,7 +653,9 @@ impl Mixer {
         let label = |s: &SourcePlace| self.label(s);
         let found = menu.found.as_ref();
         let (title, rows, width) = match menu.list {
-            List::Strip(fader) => ("What to do", Some(choices::strip(&self.layout, fader, label)), 300.),
+            List::Strip(fader) => {
+                ("What to do", Some(choices::strip(&self.layout, fader, menu.volume.as_deref(), label)), 320.)
+            }
             List::Sound => {
                 let main = self.status.master.and_then(|b| self.layout.bus(b));
                 let main = main.map_or("the main output", |b| &b.name);
@@ -666,6 +671,7 @@ impl Mixer {
             }
             // drawn by their own panels
             List::Remote
+            | List::Login
             | List::Effects(_)
             | List::Plugins(_)
             | List::Picker(_)
@@ -874,6 +880,7 @@ impl Mixer {
         };
         let shown = self.menu.as_ref().filter(|m| m.list == list).map(|menu| match list {
             List::Remote => self.remote_panel(&menu.focus, cx),
+            List::Login => self.login_panel(&menu.focus, cx),
             _ => self.list(menu, cx),
         });
         let button = self
@@ -903,6 +910,10 @@ impl Mixer {
         let (remote, wrong) = self.remote.summary();
         let label = format!("{remote}. Opens the settings of remote control");
         let remote = self.foot_button("remote", remote, label, if wrong { PROBLEM } else { TEXT }, List::Remote, cx);
+        let login = self.login.state.map(|_| {
+            let label = format!("{}, and what the close button does", self.login.summary());
+            self.foot_button("login", self.login.summary().into(), label, TEXT, List::Login, cx)
+        });
         let (saving, wrong) = match (&self.problem, &self.save_problem, &self.file) {
             (Some(problem), _, _) => (problem.clone(), true),
             (_, Some(problem), _) => (format!("Changes aren't saved: {problem}"), true),
@@ -918,7 +929,7 @@ impl Mixer {
             .justify_between()
             .text_size(px(11.))
             .text_color(rgb(SECONDARY))
-            .child(div().flex().items_center().gap(px(12.)).child(main).child(sound).child(remote))
+            .child(div().flex().items_center().gap(px(12.)).child(main).child(sound).child(remote).children(login))
             .child(div().when(wrong, |d| d.text_color(rgb(PROBLEM))).child(saving))
     }
 

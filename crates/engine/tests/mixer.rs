@@ -480,3 +480,29 @@ fn a_buss_limiter_comes_after_its_fader() {
     r.controls.open_bus(0);
     assert!(!bus.effects.compressor.on.load(Relaxed));
 }
+
+#[test]
+fn what_a_device_turns_down_itself_is_missing_only_there() {
+    let mut rig = Rig::new(&[0.8]);
+    rig.controls.inputs[0].route(0, true);
+    rig.controls.send_bus(0, 1, true);
+    // a second way out of the same bus, as Sendspin servers and music programs have
+    rig.patch.bus(BUSES, Some((2, Tap::to_device(2, &[0, 1])))).unwrap();
+    let level = &rig.controls.buses[0].level;
+    level.set_db(-20.0);
+    level.set_device(Some(-20.0));
+    let all = [rig.settled(0), rig.settled(1), rig.settled(2)];
+    near(all[0], 0.8);
+    near(all[1], 0.08);
+    near(all[2], 0.08);
+    rig.controls.buses[0].level.take_peaks();
+    rig.run(1, Some(0));
+    assert!((rig.controls.buses[0].level.take_peaks()[0] - 0.08).abs() < 1e-3, "meters show what's heard");
+    // it turned down less than it should, so the engine does the rest
+    rig.controls.buses[0].level.set_device(Some(-14.0));
+    near(rig.settled(0), 0.8 * 10f32.powf(-6.0 / 20.0));
+    near(rig.settled(1), 0.08);
+    // and more: nothing is boosted to make up for it
+    rig.controls.buses[0].level.set_device(Some(-40.0));
+    near(rig.settled(0), 0.8);
+}

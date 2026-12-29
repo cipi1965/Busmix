@@ -2,6 +2,7 @@
 
 use super::{Handle, at, audio_thread, com};
 use crate::stream::{Activity, Backend, InputFn, OutputFn, Shape, Stream, scratch};
+use crate::volume::{NONE, Turns, Volume};
 use crate::{Device, Result, Sound};
 use busmix_engine::{Frame, MAX_BLOCK, now_ns};
 use std::sync::Arc;
@@ -246,6 +247,50 @@ pub fn volume(id: &str) -> Result<(f32, [f32; 3], bool)> {
         volume.GetVolumeRange(least, most, step).map_err(at("GetVolumeRange"))?;
         let level = volume.GetMasterVolumeLevel().map_err(at("GetMasterVolumeLevel"))?;
         Ok((level, range, volume.GetMute().map_err(at("GetMute"))?.as_bool()))
+    }
+}
+
+/// The volume of a device
+pub struct Dial {
+    volume: IAudioEndpointVolume,
+    range: [f32; 2],
+}
+
+impl Dial {
+    pub fn open(id: &str) -> Result<Self> {
+        com();
+        // ASIO devices have none that others know of
+        if id.starts_with(crate::ASIO) {
+            return Err(NONE.into());
+        }
+        unsafe {
+            let device = enumerator()?.GetDevice(&HSTRING::from(id)).map_err(|_| "Not open")?;
+            let volume: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None).map_err(|_| NONE)?;
+            let ([mut least, mut most], mut step) = ([0.0; 2], 0.0);
+            volume.GetVolumeRange(&mut least, &mut most, &mut step).map_err(|_| NONE)?;
+            if most > least { Ok(Self { volume, range: [least, most] }) } else { Err(NONE.into()) }
+        }
+    }
+}
+
+impl Turns for Dial {
+    fn floor(&self) -> f32 {
+        self.range[0] - self.range[1]
+    }
+    fn read(&self) -> Option<Volume> {
+        unsafe {
+            let db = self.volume.GetMasterVolumeLevel().ok()? - self.range[1];
+            let percent = (self.volume.GetMasterVolumeLevelScalar().ok()? * 100.0).round() as u32;
+            Some(Volume { db, percent, muted: self.volume.GetMute().ok().map(|m| m.as_bool()) })
+        }
+    }
+    fn set(&self, db: f32) {
+        let db = (db + self.range[1]).clamp(self.range[0], self.range[1]);
+        // if it's gone, reading it says so
+        let _ = unsafe { self.volume.SetMasterVolumeLevel(db, std::ptr::null()) };
+    }
+    fn mute(&self, muted: bool) {
+        let _ = unsafe { self.volume.SetMute(muted, std::ptr::null()) };
     }
 }
 

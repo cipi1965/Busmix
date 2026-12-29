@@ -1,13 +1,14 @@
 //! The mixer's window: inputs and buses with faders, routes and live meters.
 //!
-//!     busmix-ui [<configuration file> | --demo] [--seconds <n>] [--background]
+//!     busmix-ui [<configuration file> | --demo] [--seconds <n>] [--background | --login]
 //!
 //! Without a file it opens the setup of the last time and saves changes to it. Changes to a file given here aren't
 //! saved. The demo plays test tones, with the output muted. With `--seconds` it ends by itself and reports how
 //! smoothly it drew and whether the audio had glitches.
 //!
-//! On the Mac it stays in the menu bar when the window is closed. With `--background` it starts there, without a
-//! window, as it does at login.
+//! It has an icon in the Mac's menu bar or Windows' tray, and can stay there when the window is closed. With
+//! `--background` it starts there, without a window. `--login` is how the system starts it:
+//! then a setting says whether there's a window.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod channels;
@@ -15,6 +16,7 @@ mod choices;
 mod detour;
 mod effects;
 mod field;
+mod login;
 mod look;
 mod menubar;
 mod mixer;
@@ -25,12 +27,13 @@ mod remote;
 mod sendspin;
 mod strips;
 mod timing;
+mod tray;
 
 use busmix_io::{Config, Session, files};
 use gpui::{
-    ActivationPolicy, App, Bounds, Context, Entity, Global, KeyBinding, Menu, MenuItem, TitlebarOptions, Window,
-    WindowBounds, WindowHandle, WindowKind, WindowOptions, WindowingRequest, actions, div, point, prelude::*, px, rgb,
-    size,
+    ActivationPolicy, App, Bounds, Context, Entity, Global, KeyBinding, Menu, MenuItem, QuitMode, TitlebarOptions,
+    Window, WindowBounds, WindowHandle, WindowKind, WindowOptions, WindowingRequest, actions, div, point, prelude::*,
+    px, rgb, size,
 };
 use mixer::Mixer;
 use std::path::{Path, PathBuf};
@@ -97,19 +100,25 @@ fn start() -> busmix_io::Result<()> {
         seconds = Some(value.ok_or("--seconds needs a number")?);
         args.drain(i..i + 2);
     }
-    let mut background = false;
-    if let Some(i) = args.iter().position(|a| a == "--background") {
-        background = cfg!(target_os = "macos");
-        args.remove(i);
-    }
+    let mut given = |name: &str| args.iter().position(|a| a == name).map(|i| args.remove(i)).is_some();
+    let (mut background, at_login) = (given("--background"), given("--login"));
     let opened = open(args.first().map(String::as_str));
+    #[cfg(windows)]
+    if opened.is_err() && args.is_empty() && tray::show_running(!background && !at_login) {
+        return Ok(());
+    }
     if let Err(e) = &opened {
         eprintln!("busmix-ui: {e}");
     }
-    let application = gpui_platform::application();
+    // it ends when `window_closed` says so
+    let application = gpui_platform::application().with_quit_mode(QuitMode::Explicit);
+    let stays = seconds.is_none() && opened.is_ok();
     // in the Dock only once it has a window
-    let stays = cfg!(target_os = "macos") && seconds.is_none() && opened.is_ok();
-    let application = if stays { application.with_windowing(WindowingRequest::Headless) } else { application };
+    let application = if stays && cfg!(target_os = "macos") {
+        application.with_windowing(WindowingRequest::Headless)
+    } else {
+        application
+    };
     // the app was opened again, or its Dock icon was clicked
     application.on_reopen(show);
     application.run(move |cx: &mut App| {
@@ -134,13 +143,14 @@ fn start() -> busmix_io::Result<()> {
             }
         };
         let mixer = cx.new(|cx| Mixer::new(session, file, seconds.is_some(), cx));
-        cx.set_global(Running { mixer, stays, timed: seconds.is_some(), opening: false, window: None });
+        cx.set_global(Running { icon: None, mixer, stays, timed: seconds.is_some(), opening: false, window: None });
         #[cfg(target_os = "macos")]
+        let at_login = at_login || stays && login::started_it();
+        background |= at_login && !cx.global::<Running>().mixer.read(cx).login.choices.login_shows;
         if stays {
-            background |= menubar::login::started_it();
-            add_menu_bar(cx);
+            add_icon(cx);
         }
-        if !background {
+        if !background || !cx.global::<Running>().stays {
             show(cx);
         }
         if let Some(seconds) = seconds {
@@ -161,8 +171,10 @@ fn start() -> busmix_io::Result<()> {
 
 /// The mixer, which has a window or not.
 struct Running {
+    /// Goes before the mixer, whose devices close when nothing holds it any more
+    icon: Option<Icon>,
     mixer: Entity<Mixer>,
-    /// It goes on without a window
+    /// It has an icon, so it can go on without a window
     stays: bool,
     timed: bool,
     /// The window is on its way
@@ -243,7 +255,7 @@ fn window_closed(cx: &mut App) {
     if !cx.windows().is_empty() {
         return;
     }
-    if !cx.try_global::<Running>().is_some_and(|r| r.stays) {
+    if !cx.try_global::<Running>().is_some_and(|r| r.stays && r.mixer.read(cx).login.choices.close_hides) {
         quit(cx);
         return;
     }
@@ -261,20 +273,28 @@ fn quit(cx: &mut App) {
 }
 
 #[cfg(target_os = "macos")]
-fn add_menu_bar(cx: &mut App) {
+use menubar::MenuBar as Icon;
+#[cfg(windows)]
+use tray::Tray as Icon;
+
+/// The one in the menu bar or the tray
+fn add_icon(cx: &mut App) {
     let later = |what: fn(&mut App)| {
         let cx = cx.to_async();
         move || cx.spawn(async move |cx| cx.update(what)).detach()
     };
     let session = cx.global::<Running>().mixer.read(cx).session.clone();
-    let Some(menu_bar) = menubar::MenuBar::new(session, later(show), later(quit)) else {
-        eprintln!("busmix-ui: there's no place in the menu bar");
-        cx.global_mut::<Running>().stays = false;
+    let icon = Icon::new(session, later(show), later(quit));
+    let running = cx.global_mut::<Running>();
+    if icon.is_none() {
+        eprintln!("busmix-ui: there's no place for the icon");
+        running.stays = false;
         return;
-    };
+    }
+    running.icon = icon;
     cx.spawn(async move |cx| {
-        while cx.update(|cx| cx.has_global::<Running>()) {
-            menu_bar.update();
+        let update = |cx: &mut App| cx.try_global::<Running>().map(|r| r.icon.iter().for_each(Icon::update)).is_some();
+        while cx.update(update) {
             cx.background_executor().timer(Duration::from_secs(1)).await;
         }
     })
@@ -297,7 +317,7 @@ mod tests {
             let session = Session::start(&Config::parse(SETUP).unwrap(), None).unwrap();
             let mixer = cx.new(|cx| Mixer::new(session, file, false, cx));
             cx.on_window_closed(|cx, _| window_closed(cx)).detach();
-            cx.set_global(Running { mixer, stays, timed: false, opening: false, window: None });
+            cx.set_global(Running { icon: None, mixer, stays, timed: false, opening: false, window: None });
             // asked for twice, it's still one
             show(cx);
             show(cx);
@@ -332,6 +352,17 @@ mod tests {
             std::thread::sleep(Duration::from_millis(100));
         }
         assert_eq!(mixer::problems(&session), ["Headphones: not connected"]);
+    }
+
+    #[gpui::test]
+    fn closing_can_end_it_though_it_has_an_icon(cx: &mut TestAppContext) {
+        let folder = std::env::temp_dir().join(format!("busmix-quits-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("window.toml"), "close_hides = false").unwrap();
+        run(true, Some(folder.join(files::SETUP)), cx);
+        close(cx);
+        assert!(cx.update(|cx| !cx.has_global::<Running>()));
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[gpui::test]
