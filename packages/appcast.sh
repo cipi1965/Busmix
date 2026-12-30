@@ -9,9 +9,13 @@ version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 out="${OUT:-target/packages}"
 from="${FROM:-https://github.com/cipi1965/Busmix/releases/download/v$version}"
 case "${1:-}" in
-    mac) package="Busmix-$version.pkg" list=appcast.xml system=14.2 installer= ;;
+    mac) package="Busmix-$version.pkg" list=appcast.xml system=14.2 installer= style= ;;
     windows) package="Busmix-$version-setup.exe" list=appcast-windows.xml system=10.0.19041
-        installer=' sparkle:installerArguments="/UPDATE"' ;;
+        installer=' sparkle:installerArguments="/UPDATE"'
+        # as in the rest of WinSparkle's window, which leaves the font to the browser. Sparkle sets its own
+        style='<style>body { font: 9pt/1.4 "Segoe UI", sans-serif; color: #1a1a1a; margin: 10px 14px }
+ul { margin: 0; padding-left: 14px } li { margin-bottom: 6px }</style>
+' ;;
     *) echo "For which: mac or windows?" >&2; exit 2 ;;
 esac
 tools/sparkle.sh
@@ -39,7 +43,7 @@ cat > "$out/$list" <<END
             <sparkle:shortVersionString>$version</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>$system</sparkle:minimumSystemVersion>
             <sparkle:fullReleaseNotesLink>https://github.com/cipi1965/Busmix/releases</sparkle:fullReleaseNotesLink>
-            <description><![CDATA[<ul>
+            <description><![CDATA[$style<ul>
 $news
 </ul>]]></description>
             <enclosure url="$from/$package" length="$(stat -f %z "$out/$package")"
