@@ -335,7 +335,11 @@ mod tests {
 
     #[gpui::test]
     fn the_mixer_goes_on_without_its_window(cx: &mut TestAppContext) {
-        run(true, None, cx);
+        // on Windows it's not what the close button does at first
+        let folder = std::env::temp_dir().join(format!("busmix-hides-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("window.toml"), "close_hides = true").unwrap();
+        run(true, Some(folder.join(files::SETUP)), cx);
         let session = cx.update(|cx| cx.global::<Running>().mixer.read(cx).session.clone());
         session.rename_input(0, "Guitar").unwrap();
         close(cx);
@@ -353,6 +357,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(100));
         }
         assert_eq!(mixer::problems(&session), ["Headphones: not connected"]);
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[gpui::test]
