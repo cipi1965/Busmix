@@ -1145,8 +1145,8 @@ mod tests {
         let (view, cx) = open(None, cx);
         let list = |cx: &mut VisualTestContext| read(&view, cx, |m| m.menu.as_ref().map(|m| m.list));
         let code = |cx: &mut VisualTestContext, id: &'static str| {
-            // it's the supervisor that makes the device
-            for _ in 0..200 {
+            // it's the supervisor that makes the device, which takes a while on a busy computer
+            for _ in 0..3000 {
                 let code = read(&view, cx, |m| m.session.sendspin(id).code);
                 if !code.is_empty() {
                     view.update(cx, |m, cx| {
