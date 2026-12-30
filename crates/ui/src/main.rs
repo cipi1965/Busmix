@@ -11,6 +11,7 @@
 //! then a setting says whether there's a window.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod analyzer;
 mod channels;
 mod choices;
 mod detour;

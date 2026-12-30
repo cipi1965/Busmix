@@ -170,6 +170,7 @@ impl Mixer {
 
     fn meter_of(&self, fader: Fader) -> impl IntoElement {
         let shown = self.meter(fader);
+        let highest = fader.strip().map(|s| self.highest[s.place()].lines());
         let channels = fader.strip().map_or(2, |s| self.layout.channels(s));
         // more of them are narrower, and take some of the room beside them
         let (width, gap, left) = match channels {
@@ -198,6 +199,13 @@ impl Mixer {
                     if db > step[0] {
                         bar(step[0], db.min(step[1]), colour);
                     }
+                }
+                // the highest of the last moments
+                if let Some(db) = highest.map(|h| h[c]).filter(|db| *db > Level::MIN_DB) {
+                    let colour = METER[if db <= -18.0 { 0 } else { 1 + (db > -3.0) as usize }];
+                    let top = y(db).min(bounds.size.height - px(2.));
+                    let line = Bounds::new(point(x, bounds.origin.y + top), size(width, px(2.)));
+                    window.paint_quad(fill(line, rgb(colour)));
                 }
             }
             let mut bar = |top: gpui::Pixels, height: gpui::Pixels, colour: Rgba| {
@@ -517,7 +525,9 @@ impl Mixer {
                 );
                 if physical {
                     let list = List::Outputs(Some(b));
-                    below = below.child(link(format!("device-{key}"), "Change device", list, cx));
+                    let volume = self.device_volume(b).map(|v| div().text_color(rgb(SECONDARY)).child(format!("{v}%")));
+                    let change = link(format!("device-{key}"), "Change device", list, cx);
+                    below = below.child(div().flex_none().flex().justify_between().child(change).children(volume));
                     under = Some(list);
                 }
                 below = below.children(self.sendspin_state(Strip::Bus(b), name, cx));
@@ -563,9 +573,9 @@ impl Mixer {
             cx,
         );
         let shown = if db <= Level::MIN_DB { "Off".to_owned() } else { format!("{db:+.1} dB") };
-        let volume = if let Fader::Bus(b) = fader { self.device_volume(b) } else { None };
-        let volume = volume.map(|v| div().text_color(rgb(SECONDARY)).child(format!("Device {v}%")));
-        let shown = div().flex().justify_between().child(shown).children(volume);
+        let peak = fader.strip().and_then(|s| self.peak(s, name, cx));
+        let shown = div().flex().justify_between().child(shown).children(peak);
+        let wave = fader.strip().map(|s| self.wave(s, name, cx));
         // where lists open: under the name, or over the sources, as there's little room below them
         let menu = match &self.menu {
             Some(menu) if menu.list == List::Strip(fader) => Some((6., 48., self.list(menu, cx))),
@@ -573,6 +583,9 @@ impl Mixer {
             // beside it, so that its fader and buttons stay visible
             Some(Menu { list: List::Effects(s), focus, .. }) if Some(*s) == fader.strip() => {
                 Some((STRIP_WIDTH + 4., 180., self.panel(*s, name, focus, cx)))
+            }
+            Some(Menu { list: List::Analyzer(s), focus, .. }) if Some(*s) == fader.strip() => {
+                Some((STRIP_WIDTH + 4., 180., self.analyzer_panel(*s, name, focus, cx)))
             }
             Some(Menu { list: List::Plugins(f), focus, .. }) if *f == fader => {
                 Some((STRIP_WIDTH + 4., 180., self.plugin_panel(fader, name, focus, cx)))
@@ -633,6 +646,7 @@ impl Mixer {
                                 .child(kind),
                         ),
                     )
+                    .children(wave)
                     .child(
                         div()
                             .flex()
@@ -721,6 +735,7 @@ impl Mixer {
             | List::Plugins(_)
             | List::Picker(_)
             | List::Matrix(_)
+            | List::Analyzer(_)
             | List::Insert(_)
             | List::Sendspin(_)
             | List::Streams(_)

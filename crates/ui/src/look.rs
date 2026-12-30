@@ -25,13 +25,15 @@ pub fn dimmed(colour: u32) -> u32 {
 pub const MUTED: (u32, u32) = (0xd93a40, 0xffffff);
 pub const SOLOED: (u32, u32) = (0xf2c14b, 0x241a00);
 pub const METER: [u32; 3] = [0x3fb984, 0xf2c14b, 0xe5484d];
+/// Of the equalizer's bands, from low to high
+pub const BANDS: [u32; 6] = [0xf0787c, 0xf2a04b, 0xe6d04f, 0x4fc98f, 0x5aa9ff, 0xb79cff];
 pub const PROBLEM: u32 = 0xff8a8e;
 pub const KNOB: u32 = 0xd5d8dd;
 
 pub const STRIP_WIDTH: f32 = 156.0;
 pub const STRIP_HEIGHT: f32 = 540.0;
 /// The length of a fader's path
-pub const TRAVEL: f32 = 267.0;
+pub const TRAVEL: f32 = 235.0;
 pub const KNOB_HEIGHT: f32 = 24.0;
 /// What can't be chosen now
 pub const OFF: u32 = 0x6b707b;

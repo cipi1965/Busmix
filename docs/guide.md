@@ -39,6 +39,19 @@ A physical bus's fader can also be its device's volume ("Fader sets the device's
 system's volume and mute move the fader as well. When it's first asked, the device is turned down by 3 dB for a moment, as
 some, like NDI's on the Mac, only claim to have a volume. ASIO devices have none.
 
+## Meters and analyzer
+
+Meters and waveforms show a strip after its fader, and a bus after its limiter too. The line on a meter is the highest level
+of the last moments. "Peak" keeps the highest one until it's clicked, and is red from 0 dB on. The waveform on a strip is of
+about three seconds, red where the sound reached 0 dB; a click on it opens the analyzer.
+
+The analyzer shows the frequencies from 20 Hz to 20 kHz, with the highest since it was opened as a grey line. A tone at full
+scale is at 0 dB. Of left and right the louder one counts, and more channels are added up to these two. The same picture is
+behind the equalizer, there of the sound that leaves the equalizer, before compressor and fader. Frequencies are only worked
+out while one of the two is open.
+
+A bell of the equalizer can have a width (Q) of 0.3 to 16, where more is narrower. A shelf gets no steeper than 4.
+
 ## Noise removal and ducking
 
 Noise removal is RNNoise, a small neural network that knows voices, from the library `nnnoiseless`. It also takes music

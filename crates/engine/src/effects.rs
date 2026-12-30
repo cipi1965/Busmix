@@ -219,7 +219,7 @@ pub struct Equalizer {
     pub low_on: AtomicBool,
     pub low_bell: AtomicBool,
     pub low_gain: Param,
-    /// How narrow it is; of a shelf, how steep
+    /// How narrow it is; of a shelf, how steep, up to `STEEPEST_SHELF`
     pub low_q: Param,
     /// What's around this frequency
     pub low_mid: Param,
@@ -246,8 +246,8 @@ pub struct Equalizer {
 impl Default for Equalizer {
     fn default() -> Self {
         let gain = || Param::new(0.0, -18.0..=18.0);
-        let shelf = || Param::new(FLAT, 0.3..=4.0);
-        let bell = || Param::new(1.0, 0.3..=8.0);
+        let shelf = || Param::new(FLAT, 0.3..=16.0);
+        let bell = || Param::new(1.0, 0.3..=16.0);
         let (on, off) = (|| AtomicBool::new(true), || AtomicBool::new(false));
         Self {
             on: off(),
@@ -322,7 +322,9 @@ impl Equalizer {
         let band = |switch: &AtomicBool, gain: &Param, hz: &Param, q: &Param| {
             [if on(switch) { gain.get() } else { 0.0 }, hz.get(), q.get()]
         };
-        let shape = |bell: &AtomicBool, shelf| if on(bell) { Shape::Peak } else { shelf };
+        let either = |bell: &AtomicBool, shelf, [gain, hz, q]: [f32; 3]| {
+            if on(bell) { (Shape::Peak, [gain, hz, q]) } else { (shelf, [gain, hz, q.min(STEEPEST_SHELF)]) }
+        };
         let cut = |shape, switch: &AtomicBool, steep: &AtomicBool, hz: &Param| {
             let amount = |on: bool| if on { 1.0 } else { 0.0 };
             // both together are as flat as the single one
@@ -337,10 +339,10 @@ impl Equalizer {
         [
             cut1,
             cut2,
-            (shape(&self.low_bell, Shape::Low), band(&self.low_on, &self.low_gain, &self.low, &self.low_q)),
+            either(&self.low_bell, Shape::Low, band(&self.low_on, &self.low_gain, &self.low, &self.low_q)),
             (Shape::Peak, band(&self.low_mid_on, &self.low_mid_gain, &self.low_mid, &self.low_mid_q)),
             (Shape::Peak, band(&self.mid_on, &self.mid_gain, &self.mid, &self.mid_q)),
-            (shape(&self.high_bell, Shape::High), band(&self.high_on, &self.high_gain, &self.high, &self.high_q)),
+            either(&self.high_bell, Shape::High, band(&self.high_on, &self.high_gain, &self.high, &self.high_q)),
             top1,
             top2,
         ]
@@ -348,6 +350,10 @@ impl Equalizer {
 
     /// How much louder it makes a frequency, in dB, whether it's on or not. For drawing its curve.
     pub fn response(&self, hz: f32, rate: f32) -> f32 {
+        self.responses(hz, rate).iter().sum()
+    }
+    /// The same for each of its bands: the low cut, low, low mid, mid, high and the high cut
+    pub fn responses(&self, hz: f32, rate: f32) -> [f32; 6] {
         let warp = |hz: f32| (std::f64::consts::PI * hz.min(rate * 0.499) as f64 / rate as f64).tan();
         let stage = |(shape, [level, middle, q]): (Shape, [f32; 3])| {
             if level == 0.0 {
@@ -367,7 +373,8 @@ impl Equalizer {
             let size = |[a, b, c]: [f64; 3]| (c - a * w * w).hypot(b * w);
             20.0 * (size(top) / size(bottom)).log10()
         };
-        self.stages().into_iter().map(stage).sum::<f64>() as f32
+        let [cut1, cut2, low, low_mid, mid, high, top1, top2] = self.stages().map(stage);
+        [cut1 + cut2, low, low_mid, mid, high, top1 + top2].map(|db| db as f32)
     }
 }
 
@@ -408,6 +415,8 @@ impl Effects {
 
 /// The filters of an equalizer: one for each band, and two for each cut
 const STAGES: usize = 8;
+/// The highest Q of a shelf. It has a bump beside its frequency that grows with Q, far above the shelf's own gain.
+pub const STEEPEST_SHELF: f32 = 4.0;
 /// The Q of a filter that's as steep as it can be without a bump
 const FLAT: f32 = std::f32::consts::FRAC_1_SQRT_2;
 /// Those of two filters that are so together (Butterworth, fourth order)
@@ -488,13 +497,21 @@ impl Chain {
     }
 
     /// The channels are turned down together, so that the sound stays in its place. `audio` has a buffer for each pair.
-    pub fn run(&mut self, effects: &Effects, audio: &mut [Box<[Frame]>], frames: usize) {
+    /// `equalized` gets it as it leaves the equalizer.
+    pub fn run(
+        &mut self,
+        effects: &Effects,
+        audio: &mut [Box<[Frame]>],
+        frames: usize,
+        equalized: impl FnOnce(&[Box<[Frame]>]),
+    ) {
         let Effects { gate, equalizer: eq, compressor, .. } = effects;
         let fresh = std::mem::take(&mut self.fresh);
         self.noise.run(&effects.noise, effects.noise.on.load(Relaxed), fresh, audio, frames);
         audio.iter().for_each(|pair| effects.add_peak(peaks(&pair[..frames])));
         let on = [&gate.on, &eq.on, &compressor.on].map(|on| on.load(Relaxed));
         if self.resting && on == [false; 3] {
+            equalized(audio);
             return;
         }
         if fresh && on[0] {
@@ -506,6 +523,7 @@ impl Chain {
         for (band, (shape, [level, hz, q])) in self.bands.iter_mut().zip(eq.stages()) {
             band.run(shape, [if on[1] { level } else { 0.0 }, hz, q], fresh, audio, frames);
         }
+        equalized(audio);
 
         self.compressor.run(compressor, on[2], fresh, audio, frames);
         self.resting = self.gate.gain == 1.0
@@ -801,7 +819,7 @@ mod tests {
     fn run(chain: &mut Chain, effects: &Effects, audio: &mut [Frame]) {
         for block in audio.chunks_mut(480) {
             let mut pairs = [Box::from(&*block)];
-            chain.run(effects, &mut pairs, block.len());
+            chain.run(effects, &mut pairs, block.len(), |_| ());
             block.copy_from_slice(&pairs[0]);
         }
     }
@@ -843,7 +861,7 @@ mod tests {
     #[test]
     fn the_equalizer_follows_the_textbook() {
         type Set = fn(&Equalizer, f32);
-        let bands: [(&str, Set); 11] = [
+        let bands: [(&str, Set); 12] = [
             ("low", |e, db| e.low_gain.set(db)),
             ("high", |e, db| e.high_gain.set(db)),
             ("mid", |e, db| {
@@ -873,6 +891,10 @@ mod tests {
                 e.high_gain.set(-db);
                 e.high_q.set(3.0);
             }),
+            ("narrow bell", |e, db| {
+                e.mid_gain.set(db);
+                e.mid_q.set(16.0);
+            }),
             ("shelves of other widths", |e, db| {
                 e.low_gain.set(db);
                 e.low_q.set(0.4);
@@ -898,6 +920,36 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn bells_can_be_narrower_than_shelves() {
+        let e = Equalizer::default();
+        e.low_gain.set(18.0);
+        let curve = || [100.0, 140.0, 150.0, 170.0].map(|hz| e.response(hz, RATE));
+        e.low_q.set(STEEPEST_SHELF);
+        let shelf = curve();
+        e.low_q.set(100.0);
+        assert_eq!((e.low_q.get(), curve()), (16.0, shelf));
+        e.low_bell.store(true, Relaxed);
+        assert!((e.response(150.0, RATE) - 18.0).abs() < 0.05);
+        // a third of an octave away there's little of it left
+        assert!(e.response(150.0 * 2f32.powf(1.0 / 3.0), RATE) < 5.0);
+    }
+
+    #[test]
+    fn each_band_has_its_part_in_the_curve() {
+        let e = Equalizer::default();
+        e.cutting.store(true, Relaxed);
+        e.low_mid_gain.set(6.0);
+        e.high_gain.set(-9.0);
+        for hz in [30.0, 400.0, 5000.0] {
+            let parts = e.responses(hz, RATE);
+            assert_eq!(parts.iter().sum::<f32>(), e.response(hz, RATE));
+            assert_eq!([parts[1], parts[3], parts[5]], [0.0; 3]);
+        }
+        assert!(e.responses(40.0, RATE)[0] < -12.0 && (e.responses(400.0, RATE)[2] - 6.0).abs() < 0.05);
+        assert!((e.responses(23_000.0, RATE)[4] + 9.0).abs() < 0.05);
     }
 
     #[test]
@@ -1042,7 +1094,7 @@ mod tests {
             ("cut", |e, on| e.equalizer.cutting.store(on, Relaxed)),
             ("low", |e, on| e.equalizer.low_gain.set(if on { 12.0 } else { -12.0 })),
             ("frequency", |e, on| e.equalizer.mid.set(if on { 100.0 } else { 12_000.0 })),
-            ("q", |e, on| e.equalizer.mid_q.set(if on { 0.3 } else { 8.0 })),
+            ("q", |e, on| e.equalizer.mid_q.set(if on { 0.3 } else { 16.0 })),
             ("shelf or bell", |e, on| e.equalizer.low_bell.store(on, Relaxed)),
             ("a band's switch", |e, on| e.equalizer.low_on.store(on, Relaxed)),
             ("low mid", |e, on| e.equalizer.low_mid_gain.set(if on { 12.0 } else { -12.0 })),

@@ -8,6 +8,7 @@ use busmix_io::{Config, DetourPlace, Paired, Session, Strip};
 use gpui::{AppContext, HeadlessAppContext, px, size};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
 
 pub fn draw(folder: &Path) -> busmix_io::Result<()> {
     // away from the plugins that this computer's mixer knows; nothing else runs yet
@@ -39,8 +40,10 @@ pub fn draw(folder: &Path) -> busmix_io::Result<()> {
         ("device-volume", Some(List::Strip(Fader::Bus(0)))),
         ("buffer", Some(List::Sound)),
         ("effects", Some(List::Effects(Strip::Input(1)))),
+        ("equalizer", Some(List::Effects(Strip::Input(1)))),
         ("ducking-listens", Some(List::Effects(Strip::Input(1)))),
         ("ducking-acts", Some(List::Effects(Strip::Input(1)))),
+        ("analyzer", Some(List::Analyzer(Strip::Input(1)))),
         ("bus-effects", Some(List::Effects(Strip::Bus(0)))),
         ("plugins", Some(List::Plugins(Fader::Input(2)))),
         ("insert-missing", Some(List::Insert(Strip::Input(1)))),
@@ -101,11 +104,24 @@ pub fn draw(folder: &Path) -> busmix_io::Result<()> {
                 if let Some(source) = mixer.sendspin_source(4) {
                     mixer.controls().sources[source].set_db(-3.7);
                 }
+                if name == "equalizer" {
+                    let e = &mixer.controls().inputs[1].effects.equalizer;
+                    [&e.on, &e.cutting, &e.high_cutting].iter().for_each(|on| on.store(true, Relaxed));
+                    let gains = [(&e.low_gain, -3.0), (&e.low_mid_gain, -4.0), (&e.mid_gain, 6.0), (&e.high_gain, 3.0)];
+                    gains.iter().for_each(|(gain, db)| gain.set(*db));
+                    e.mid_q.set(3.0);
+                }
                 if name == "outputs" {
                     mixer.set_cell(Fader::Bus(0), End::Device, (0, 6), Cell { on: true, db: -6.0 });
                 }
                 for (i, meters) in mixer.meters.iter_mut().enumerate() {
                     *meters = [-14., -13., -9., -20., -28., -27., -35., -60.].map(|db| db - i as f32 % 5.);
+                }
+                mixer.history.pretend();
+                mixer.spectrum.pretend();
+                let shown: Vec<_> = mixer.highest.iter_mut().zip(&mixer.meters).enumerate().collect();
+                for (i, (highest, meters)) in shown {
+                    highest.pretend(*meters, if i == 1 { 1.2 } else { -5.1 - i as f32 % 5. });
                 }
                 cx.notify();
             });

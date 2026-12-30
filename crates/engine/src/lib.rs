@@ -19,12 +19,13 @@ mod link;
 mod master;
 mod matrix;
 mod resample;
+mod scope;
 mod shared;
 mod tap;
 
 pub use controls::{Bus, Controls, Level, Routes, Strip};
 pub use detour::{Delay, Detour};
-pub use effects::{Compressor, Ducking, Effects, Equalizer, Gate, Limiter, NoiseRemoval, Param};
+pub use effects::{Compressor, Ducking, Effects, Equalizer, Gate, Limiter, NoiseRemoval, Param, STEEPEST_SHELF};
 pub use engine::{Disconnected, Engine, MAX_BLOCK, Patch, PatchError, engine};
 pub use grid::{Cell, Grid};
 pub use insert::{Insert, Seam};
@@ -32,6 +33,7 @@ pub use link::{LinkStats, Receiver, Sender, State, direct, link, link_wide, link
 pub use master::Master;
 pub use matrix::{Matrix, Outputs};
 pub use resample::Quality;
+pub use scope::{Scope, Spot};
 pub use shared::{Drain, Supply};
 pub use tap::Tap;
 

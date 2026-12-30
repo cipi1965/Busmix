@@ -8,6 +8,7 @@ use crate::shared::{Drain, Feed, Output, Supply};
 use crate::tap::{Tap, add_part};
 use crate::{
     BUSES, CHANNELS, Controls, DEVICE_PAIRS, FEEDS, Frame, INPUTS, OUTPUTS, PAIRS, Receiver, SOURCES, STRIPS, Sender,
+    Spot,
 };
 use std::ops::Range;
 use std::sync::Arc;
@@ -401,7 +402,11 @@ impl Engine {
             }
             let state = &mut self.strips[i];
             let input = &mut self.inputs[i][..state.pairs];
-            self.effects[i].run(&strip.effects, input, frames);
+            self.effects[i].run(&strip.effects, input, frames, |audio| {
+                if controls.scope.watches(i, Spot::Equalizer) {
+                    controls.scope.add(audio, 0..frames, 1.0);
+                }
+            });
             if let [pair] = input {
                 let goes = self.outs[i].is_some();
                 self.detours[i].run(&strip.detour, goes, self.rate, self.smoothing, &mut pair[..frames]);
@@ -430,6 +435,12 @@ impl Engine {
                         strip.level.add_peaks(n, peaks(step).map(|p| p * gain * duck));
                     }),
                     None => strip.level.add_peaks(n, peaks(&pair[..frames]).map(|p| p * gain)),
+                }
+            }
+            if controls.scope.watches(i, Spot::Level) {
+                for (n, start) in (0..frames).step_by(RAMP).enumerate() {
+                    let duck = shown.map_or(1.0, |d| d[n]);
+                    controls.scope.add(input, start..(start + RAMP).min(frames), gain * duck);
                 }
             }
             for bus in bits((strip.routes.bits() | state.sounding) & open) {
@@ -520,7 +531,12 @@ impl Engine {
         // taking an empty one's place costs no memory
         let mut whole = std::mem::take(&mut self.mix[b]);
         let mix = &mut whole[..state.pairs];
-        self.effects[INPUTS + b].run(&bus.effects, mix, frames);
+        let scope = &self.controls.scope;
+        self.effects[INPUTS + b].run(&bus.effects, mix, frames, |audio| {
+            if scope.watches(INPUTS + b, Spot::Equalizer) {
+                scope.add(audio, 0..frames, 1.0);
+            }
+        });
         let detour = &mut self.detours[INPUTS + b];
         if let [pair] = mix {
             let goes = self.outs[INPUTS + b].is_some();
@@ -553,6 +569,9 @@ impl Engine {
         let device = device.1;
         for (n, pair) in mix.iter().enumerate() {
             bus.level.add_peaks(n, peaks(&pair[..frames]).map(|p| p * device));
+        }
+        if scope.watches(INPUTS + b, Spot::Level) {
+            scope.add(mix, 0..frames, device);
         }
         for to in bits((bus.routes.bits() | state.sounding) & open) {
             let mut sounds = false;

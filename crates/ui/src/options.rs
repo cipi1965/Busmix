@@ -20,7 +20,7 @@ struct Use {
     wrong: bool,
 }
 
-fn fader(strip: Strip) -> Fader {
+pub fn fader(strip: Strip) -> Fader {
     match strip {
         Strip::Input(i) => Fader::Input(i),
         Strip::Bus(b) => Fader::Bus(b),
@@ -58,7 +58,7 @@ impl Mixer {
         uses
     }
 
-    fn open_options(&mut self, panel: List, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_options(&mut self, panel: List, window: &mut Window, cx: &mut Context<Self>) {
         self.matrix_to = None;
         self.open_menu(panel, window, cx);
     }
@@ -69,7 +69,7 @@ impl Mixer {
         let first = uses.iter().find(|u| u.wrong).map_or(List::Effects(strip), |u| u.panel);
         let open =
             move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| this.open_options(first, window, cx);
-        let label = format!("{name}: effects, insert, plugins and matrix");
+        let label = format!("{name}: effects, insert, plugins, matrix and analyzer");
         let button = self
             .pressable(format!("options-{key}"), Role::Button, label, open, cx)
             .h(px(24.))
@@ -123,6 +123,7 @@ impl Mixer {
             ("insert", "Insert", List::Insert(strip)),
             ("plugins", "Plugins", List::Plugins(fader)),
             ("matrix", "Matrix", List::Matrix(fader)),
+            ("analyzer", "Analyzer", List::Analyzer(strip)),
         ];
         let tabs = tabs.map(|(id, name, panel)| {
             let here = panel == shown;

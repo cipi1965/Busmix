@@ -753,6 +753,7 @@ dependencies = [
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
+ "realfft",
  "serde",
  "toml 1.2.3+spec-1.1.0",
  "windows 0.58.0",

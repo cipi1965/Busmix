@@ -1,5 +1,6 @@
 //! The window: what it knows and does. How it looks is in `strips`.
 
+use crate::analyzer::{Highest, History, Spectrum};
 use crate::choices::Act;
 use crate::effects::{Band, Dial, MOST, Reach, Shown};
 use crate::field::{Ended, Field};
@@ -159,6 +160,8 @@ pub enum List {
     Picker(Fader),
     /// Which channels of an input or a bus go where
     Matrix(Fader),
+    /// How a strip sounds, as a picture
+    Analyzer(Strip),
     /// Where a strip's sound goes out and comes back
     Insert(Strip),
     /// Who plays to a strip or records it over the network
@@ -219,6 +222,11 @@ pub struct Mixer {
     pub problem: Option<String>,
     /// Shown on each meter, in dB
     pub meters: Vec<[f32; CHANNELS]>,
+    /// The highest peaks and the last seconds of all strips, inputs first
+    pub highest: Vec<Highest>,
+    pub history: History,
+    /// The frequencies in the open panel
+    pub spectrum: Spectrum,
     /// How much the compressors turn down, in dB, inputs first
     pub reductions: Vec<f32>,
     /// How much the inputs' gates turn down, in dB
@@ -352,6 +360,9 @@ impl Mixer {
             save_problem: None,
             problem: None,
             meters: vec![[Level::MIN_DB; CHANNELS]; INPUTS + BUSES],
+            highest: vec![Highest::default(); INPUTS + BUSES],
+            history: History::default(),
+            spectrum: Spectrum::default(),
             reductions: vec![0.0; INPUTS + BUSES],
             gates: vec![0.0; INPUTS],
             drag: None,
@@ -449,6 +460,7 @@ impl Mixer {
                 | List::Plugins(_)
                 | List::Picker(_)
                 | List::Matrix(_)
+                | List::Analyzer(_)
                 | List::Insert(_)
                 | List::Sendspin(_)
                 | List::Streams(_)
@@ -750,7 +762,8 @@ impl Mixer {
 
     /// Reads the audio side.
     pub fn update(&mut self) {
-        let fall = self.timing.frame().as_secs_f32() * FALL;
+        let time = self.timing.frame();
+        let fall = time.as_secs_f32() * FALL;
         self.status = self.session.status();
         #[cfg(any(test, feature = "pictures"))]
         if let Some(outputs) = self.pretend {
@@ -802,10 +815,29 @@ impl Mixer {
             *shown = input.effects.gate.take_reduction().max(*shown - opens).max(0.0);
         }
         let levels = controls.inputs.iter().map(|s| &s.level).chain(controls.buses.iter().map(|b| &b.level));
-        for (shown, level) in self.meters.iter_mut().zip(levels) {
-            for (shown, peak) in shown.iter_mut().zip(level.take_peaks()) {
+        for (strip, (shown, level)) in self.meters.iter_mut().zip(levels).enumerate() {
+            let peaks = level.take_peaks();
+            for (shown, peak) in shown.iter_mut().zip(peaks) {
                 *shown = (20.0 * peak.log10()).max(*shown - fall).clamp(Level::MIN_DB, Level::MAX_DB);
             }
+            let used = match strip.checked_sub(INPUTS) {
+                Some(bus) => self.layout.bus(bus).is_some(),
+                None => self.layout.input(strip).is_some(),
+            };
+            if used {
+                self.highest[strip].update(peaks, time.as_secs_f32(), fall);
+                self.history.add(strip, peaks.into_iter().fold(0.0, f32::max));
+            } else {
+                // the next one in its place starts anew
+                self.highest[strip] = Highest::default();
+                self.history.forget(strip);
+            }
+        }
+        self.history.advance(time.as_secs_f32());
+        let open = self.menu.as_ref().map(|m| m.list);
+        self.spectrum.update(controls, open, self.layout.sound.rate, time, fall);
+        if let Some(List::Analyzer(strip)) = open {
+            self.spectrum.tell(&self.highest[strip.place()]);
         }
     }
     /// The volume of a bus's device in percent, if its fader is that
@@ -1585,6 +1617,7 @@ mod tests {
             ("tab-matrix", List::Matrix(Fader::Input(0))),
             ("tab-plugins", List::Plugins(Fader::Input(0))),
             ("tab-insert", List::Insert(strip)),
+            ("tab-analyzer", List::Analyzer(strip)),
             ("tab-effects", List::Effects(strip)),
         ] {
             click(cx, name);
@@ -1609,6 +1642,57 @@ mod tests {
         }
         click(cx, "options-input-0");
         assert_eq!(shown(cx), Some(List::Insert(strip)));
+    }
+
+    #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "GPUI knows where things are only in debug builds")]
+    fn sound_can_be_seen(cx: &mut TestAppContext) {
+        let (view, cx) = open(None, cx);
+        // a tone of 440 Hz, which has to arrive first
+        let wait = |cx: &mut VisualTestContext, what: &str, seen: &dyn Fn(&Mixer) -> bool| {
+            for _ in 0..200 {
+                std::thread::sleep(Duration::from_millis(20));
+                view.update(cx, |m, cx| {
+                    m.update();
+                    cx.notify();
+                });
+                cx.run_until_parked();
+                if read(&view, cx, seen) {
+                    return;
+                }
+            }
+            panic!("no {what}");
+        };
+        let list = |cx: &mut VisualTestContext| read(&view, cx, |m| m.menu.as_ref().map(|m| m.list));
+        assert!(cx.debug_bounds("peak-bus-0").is_none(), "nothing goes there");
+        wait(cx, "peak", &|m| m.highest[0].lines()[0] > -30.0);
+        assert!(cx.debug_bounds("peak-input-0").is_some());
+        view.update(cx, |m, _| m.controls().inputs[0].level.mute.store(true, Relaxed));
+        wait(cx, "silence", &|m| m.meters[0][0] <= Level::MIN_DB);
+        click(cx, "peak-input-0");
+        assert!(cx.debug_bounds("peak-input-0").is_none(), "it's forgotten");
+        view.update(cx, |m, _| m.controls().inputs[0].level.mute.store(false, Relaxed));
+
+        click(cx, "wave-input-0");
+        assert_eq!(list(cx), Some(List::Analyzer(Strip::Input(0))));
+        wait(cx, "tone", &|m| m.spectrum.loudest().is_some_and(|hz| (hz - 440.0).abs() < 2.0));
+        let graph = cx.debug_bounds("analyzer-frequencies").unwrap();
+        cx.simulate_mouse_move(graph.center(), None, Modifiers::none());
+        assert!((read(&view, cx, |m| m.spectrum.pointer().unwrap()) - 0.5).abs() < 0.01);
+        cx.simulate_mouse_move(graph.origin - point(px(5.), px(5.)), None, Modifiers::none());
+        assert_eq!(read(&view, cx, |m| m.spectrum.pointer()), None);
+        // a stopped picture stays, and goes on
+        click(cx, "analyzer-freeze");
+        view.update(cx, |m, _| m.controls().inputs[0].level.mute.store(true, Relaxed));
+        wait(cx, "silence", &|m| m.meters[0][0] <= Level::MIN_DB);
+        assert!(read(&view, cx, |m| m.spectrum.loudest()).is_some());
+        click(cx, "analyzer-freeze");
+        wait(cx, "silence", &|m| m.spectrum.loudest().is_none());
+        // before the fader it's still there
+        click(cx, "tab-effects");
+        wait(cx, "tone", &|m| m.spectrum.loudest().is_some_and(|hz| (hz - 440.0).abs() < 2.0));
+        click(cx, "effects-close");
+        wait(cx, "end", &|m| m.spectrum.loudest().is_none());
     }
 
     #[gpui::test]

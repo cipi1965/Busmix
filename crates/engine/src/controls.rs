@@ -1,4 +1,4 @@
-use crate::{BUSES, CHANNELS, Detour, Effects, Frame, Grid, INPUTS, Outputs, PAIRS, SOURCES};
+use crate::{BUSES, CHANNELS, Detour, Effects, Frame, Grid, INPUTS, Outputs, PAIRS, SOURCES, Scope};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 /// Everything a user interface sets and reads, from any thread. Inputs, buses and sources that aren't in use have a
@@ -8,6 +8,8 @@ pub struct Controls {
     pub buses: Box<[Bus]>,
     /// What's mixed together into the inputs
     pub sources: Box<[Level]>,
+    /// The sound of a strip, to draw it
+    pub scope: Scope,
     /// The buses in use, a bit each
     open: AtomicU64,
 }
@@ -17,7 +19,8 @@ impl Default for Controls {
         fn all<T: Default>(n: usize) -> Box<[T]> {
             (0..n).map(|_| T::default()).collect()
         }
-        Self { inputs: all(INPUTS), buses: all(BUSES), sources: all(SOURCES), open: AtomicU64::new(0) }
+        let scope = Scope::default();
+        Self { inputs: all(INPUTS), buses: all(BUSES), sources: all(SOURCES), scope, open: AtomicU64::new(0) }
     }
 }
 

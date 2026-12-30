@@ -639,3 +639,37 @@ fn ducking_doesnt_click() {
     let steepest = all[RATE as usize / 10..].windows(2).map(|w| (w[1][0] - w[0][0]).abs()).fold(0.0, f32::max);
     assert!(steepest < 0.005, "{steepest}");
 }
+
+#[test]
+fn a_strips_sound_can_be_watched() {
+    let mut r = Rig::new(&[0.4, 0.2]);
+    let c = r.controls.clone();
+    c.inputs[0].route(1, true);
+    c.inputs[1].route(1, true);
+    c.inputs[0].level.set_db(-20.0);
+    c.buses[1].level.set_db(-6.0);
+    r.settled(1);
+    let mut out = [[0.0; 2]; 100];
+    let written = c.scope.latest(&mut out);
+    r.settled(1);
+    assert_eq!((written, c.scope.latest(&mut out), out), (0, 0, [[0.0; 2]; 100]), "nobody watches");
+    for (strip, spot, level) in [
+        (0, Spot::Equalizer, 0.4),
+        (0, Spot::Level, 0.04),
+        (1, Spot::Level, 0.2),
+        (INPUTS + 1, Spot::Equalizer, 0.24),
+        (INPUTS + 1, Spot::Level, 0.24 * 10f32.powf(-6.0 / 20.0)),
+    ] {
+        c.scope.watch(Some((strip, spot)));
+        let before = c.scope.latest(&mut out);
+        assert_eq!(out, [[0.0; 2]; 100], "what was heard elsewhere is forgotten");
+        r.run(3, Some(1));
+        assert_eq!(c.scope.latest(&mut out) - before, 3 * BLOCK as u64);
+        out.iter().for_each(|f| near(*f, level));
+    }
+    // an input that nothing comes to stands still
+    c.scope.watch(Some((5, Spot::Level)));
+    let before = c.scope.latest(&mut out);
+    r.run(3, Some(1));
+    assert_eq!(c.scope.latest(&mut out), before);
+}
