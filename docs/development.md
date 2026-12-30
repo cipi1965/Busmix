@@ -77,8 +77,8 @@ package has a right to the source archive.
 stops if the tag and the version differ. Started by hand from the Actions page, it builds the packages without publishing
 them.
 
-These secrets of the repository sign the Mac packages. Without them the release still works, but macOS blocks the packages
-until someone allows them.
+These secrets of the repository sign the packages. Without them the release still works, but macOS blocks the packages until
+someone allows them, and Windows warns about the installer.
 
 | Secret | What it is |
 |---|---|
@@ -86,5 +86,5 @@ until someone allows them.
 | `MAC_CERTIFICATES_PASSWORD` | The password of that file |
 | `NOTARY_KEY` | The text of an App Store Connect API key (.p8), with which Apple checks the packages |
 | `NOTARY_KEY_ID`, `NOTARY_ISSUER` | The IDs of that key and of its issuer |
-
-The workflow doesn't sign the Windows installer.
+| `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET` | An application in Microsoft Entra that may sign with Azure Artifact Signing |
+| `WIN_SIGN_ENDPOINT`, `WIN_SIGN_ACCOUNT`, `WIN_SIGN_PROFILE` | Where it signs: `https://<region>.codesigning.azure.net`, the account and the certificate profile |
