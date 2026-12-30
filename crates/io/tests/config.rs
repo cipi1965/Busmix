@@ -251,3 +251,36 @@ fn inserts_are_kept() {
     let plain = toml::to_string(&Config::parse(&text("i", "")).unwrap()).unwrap();
     assert!(!plain.contains("insert"), "{plain}");
 }
+
+#[test]
+fn vban_streams_come_in_and_go_out() {
+    let text = "[vban]\nport = 7000\n\
+                [[input]]\nid = \"a\"\nname = \"A\"\n\
+                source = [{ from = { vban = { name = \"Stream1\", address = \"192.168.1.20\" } }, delay = 50 }]\n\
+                [[bus]]\nid = \"b\"\nname = \"B\"\n\
+                vban = { on = true, to = [{ address = \"192.168.1.31\", name = \"Speakers\", bits = 24 }] }";
+    let config = Config::parse(text).unwrap();
+    let source = &config.inputs[0].sources[0];
+    let From::Vban(stream) = &source.from else { panic!("{source:?}") };
+    assert_eq!((stream.name.as_str(), stream.address.to_string().as_str()), ("Stream1", "192.168.1.20"));
+    assert_eq!((source.delay, config.vban_port.port), (50, 7000));
+    let place = &config.buses[0].vban.places[0];
+    assert_eq!((place.port, place.bits, config.buses[0].vban.sends()), (6980, 24, true));
+    assert_eq!(again(&config), config);
+    // the usual delay and port aren't written
+    let usual = text.replace("port = 7000", "").replace(", delay = 50", "");
+    let usual = toml::to_string(&Config::parse(&usual).unwrap()).unwrap();
+    assert!(!usual.contains("delay") && !usual.contains("port"), "{usual}");
+
+    for (good, bad) in [
+        ("port = 7000", "port = 80"),
+        ("delay = 50", "delay = 4000"),
+        ("192.168.1.20", "studio"),
+        ("192.168.1.31", "0.0.0.0"),
+        ("Stream1", "a name that is too long"),
+        ("Speakers", "K\u{fc}che"),
+        ("bits = 24", "bits = 20"),
+    ] {
+        assert!(Config::parse(&text.replace(good, bad)).is_err(), "{bad}");
+    }
+}

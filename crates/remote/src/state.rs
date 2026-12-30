@@ -122,6 +122,7 @@ pub fn source_id(from: &From) -> String {
         From::Output => "output".into(),
         From::Daw => "daw".into(),
         From::Sendspin => "sendspin".into(),
+        From::Vban(stream) => format!("vban:{}:{}", stream.address, stream.name),
         From::Tone(hz) => format!("tone:{hz}"),
     }
 }
@@ -166,6 +167,7 @@ impl State {
                 (From::Sendspin, _) => "Sendspin".into(),
                 (_, Some(slot)) if !slot.name.is_empty() => slot.name.clone(),
                 (From::App(name) | From::Device(name), _) => name.clone(),
+                (From::Vban(stream), _) => stream.name.clone(),
                 (From::Tone(hz), _) => format!("{hz} Hz tone"),
             };
             Source { id, name, level: round(level.db()), mute: level.mute.load(Relaxed), problem: problem(slot) }

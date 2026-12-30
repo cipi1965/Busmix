@@ -659,6 +659,7 @@ dependencies = [
  "busmix-engine",
  "busmix-plugin-link",
  "busmix-sendspin",
+ "busmix-vban",
  "libc",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
@@ -755,6 +756,13 @@ dependencies = [
  "serde",
  "toml 1.2.3+spec-1.1.0",
  "windows 0.58.0",
+]
+
+[[package]]
+name = "busmix-vban"
+version = "0.12.0"
+dependencies = [
+ "busmix-engine",
 ]
 
 [[package]]

@@ -25,6 +25,8 @@ the result to speakers, recordings and calls, each with its own mix.
 - **ASIO** on Windows: Busmix uses ASIO devices, and is one in DAWs.
 - **[Sendspin](https://www.sendspin-audio.com)**: an input can be a speaker for Music Assistant and other servers, and a bus
   a source for them.
+- **[VBAN](https://vb-audio.com/Voicemeeter/vban.htm)**: inputs play streams from Voicemeeter and other programs on the
+  network, and buses are sent to them.
 - **Remote control** over WebSocket, for Bitfocus Companion and others: see [the protocol](crates/remote/PROTOCOL.md).
 
 ![The effects of an input: noise removal, gate, equalizer, compressor and ducking](docs/effects.png)
@@ -71,7 +73,6 @@ With [Rust](https://rustup.rs), and Xcode or Visual Studio's C++ tools:
 
 - Changing the order of strips
 - Plugins on strips with more than two channels
-- VBAN
 - A USB product ID of its own for the virtual devices on Windows, which still use one meant for tests
 
 ## Licence

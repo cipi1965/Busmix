@@ -11,6 +11,7 @@ busmix-daw-link = { path = "../daw-link" }
 busmix-engine = { path = "../engine" }
 busmix-plugin-link = { path = "../plugin-link" }
 busmix-sendspin = { path = "../sendspin" }
+busmix-vban = { path = "../vban" }
 serde = { version = "1", features = ["derive"] }
 toml = "1"
 

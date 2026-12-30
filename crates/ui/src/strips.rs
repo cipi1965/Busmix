@@ -348,6 +348,7 @@ impl Mixer {
 
     fn source(&self, source: &SourcePlace, alone: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let (slot, name) = (&self.status.sources[source.index], self.label(source));
+        let (index, network) = (source.index, matches!(source.from, From::Vban(_)));
         let problem = slot.problem.clone().filter(|_| !is_waiting(slot));
         let fader = Fader::Source(source.index);
         let db = fader.level(self.controls()).db();
@@ -381,11 +382,30 @@ impl Mixer {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child(div().flex_1().min_w_0().truncate().text_color(rgb(colour)).child(name))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("source-name-{index}")))
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(rgb(colour))
+                            // the row below does that for the keyboard
+                            .when(network, |s| {
+                                s.cursor_pointer().on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_menu(List::Stream(index), window, cx);
+                                }))
+                            })
+                            .child(name),
+                    )
                     .children(self.channel_chip(fader, cx))
                     .children(volume),
             )
-            .children(problem.map(|p| div().pb(px(4.)).text_size(px(10.)).text_color(rgb(SECONDARY)).child(p)))
+            // a stream has a row for that
+            .children(
+                problem
+                    .filter(|_| !network)
+                    .map(|p| div().pb(px(4.)).text_size(px(10.)).text_color(rgb(SECONDARY)).child(p)),
+            )
     }
 
     /// Whether something is in a strip: itself, or one of its sources.
@@ -444,12 +464,14 @@ impl Mixer {
                     [] => "No sources",
                     _ if sources.iter().all(|s| matches!(s.from, From::Device(_))) => "Device",
                     _ if sources.iter().all(|s| s.from == From::Sendspin) => "Sendspin speaker",
+                    _ if sources.iter().all(|s| matches!(s.from, From::Vban(_))) => "VBAN stream",
                     _ => "Virtual input",
                 };
                 for source in sources {
                     let sendspin = source.from == From::Sendspin;
                     below = below.child(self.source(source, sources.len() == 1 && !sendspin, cx));
                     below = below.children(self.sendspin_state(Strip::Input(i), name, cx).filter(|_| sendspin));
+                    below = below.children(self.stream_state(source, cx));
                 }
                 below = below.child(link(format!("add-source-{i}"), "+ Add source", List::Sources(i), cx));
                 under = Some(List::Sources(i));
@@ -499,6 +521,7 @@ impl Mixer {
                     under = Some(list);
                 }
                 below = below.children(self.sendspin_state(Strip::Bus(b), name, cx));
+                below = below.children(self.sent_state(b, cx));
             }
             _ => {}
         }
@@ -562,6 +585,15 @@ impl Mixer {
             }
             Some(Menu { list: List::Sendspin(s), focus, .. }) if Some(*s) == fader.strip() => {
                 Some((STRIP_WIDTH + 4., 180., self.sendspin_panel(*s, name, focus, cx)))
+            }
+            Some(Menu { list: List::Streams(i), focus, .. }) if fader == Fader::Input(*i) => {
+                Some((STRIP_WIDTH + 4., 180., self.streams_panel(*i, name, focus, cx)))
+            }
+            Some(Menu { list: List::Stream(s), focus, .. }) if self.has(fader, Fader::Source(*s)) => {
+                self.stream_panel(*s, focus, cx).map(|panel| (STRIP_WIDTH + 4., 180., panel))
+            }
+            Some(Menu { list: List::Sent(b), focus, .. }) if fader == Fader::Bus(*b) => {
+                self.sent_panel(*b, name, focus, cx).map(|panel| (STRIP_WIDTH + 4., 180., panel))
             }
             Some(Menu { list: List::Channels(f), focus, .. }) if self.has_end(fader, *f) => {
                 Some((STRIP_WIDTH + 4., 180., self.channel_panel(*f, focus, cx)))
@@ -691,6 +723,9 @@ impl Mixer {
             | List::Matrix(_)
             | List::Insert(_)
             | List::Sendspin(_)
+            | List::Streams(_)
+            | List::Stream(_)
+            | List::Sent(_)
             | List::Channels(_) => ("", Some(vec![]), 0.),
             List::End(end) => {
                 let rows = found.map(|(devices, _)| {

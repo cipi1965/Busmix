@@ -66,6 +66,36 @@ strip stops being a device. Sound is stereo at 48 kHz without compression. What 
 output plays it when it should: that counts the mixer's own buffers and what the device says about its delay, but not the
 delay of plugins and inserts, for which the server can set one. Buses on other devices are off by their difference.
 
+## VBAN
+
+An input can play VBAN streams, and a bus can be sent as up to 8:
+
+```toml
+[vban]
+port = 6980   # where streams come in, for all inputs
+
+[[input]]
+id = "games"
+name = "Games"
+source = [{ from = { vban = { name = "Stream1", address = "192.168.1.20" } }, delay = 20 }]
+
+[[bus]]
+id = "speakers"
+name = "Speakers"
+vban = { on = true, to = [{ address = "192.168.1.31", port = 6980, name = "Speakers", bits = 24 }] }
+```
+
+A stream is taken only from the address it was chosen from. `delay` is how long after it was sent a packet plays, 5 to
+200 ms: less for a cable, more for Wi-Fi, which can hold packets back for so long that it takes 100 ms. Packets that come later than that are lost, which the stream's panel counts.
+Busmix opens the port only while an input has a stream or the panel for choosing one is open; Windows may then ask
+whether its firewall should let Busmix receive. Another program that receives VBAN on the same computer, such as
+Voicemeeter, needs a port of its own.
+
+A bus is sent after its fader and limiter, with all its channels, as 16 or 24 bit. VBAN gives no answer, so Busmix can't
+tell whether anyone listens. It has no password and isn't encrypted either: use it on a network you trust. Only sound over
+IPv4 is supported, not VBAN's text, MIDI or compressed streams. A stream that comes back to the bus it was sent from
+makes a loop, which Busmix can't see.
+
 ## Plugins
 
 Plugins are looked for in the usual VST3 folders, and in `BUSMIX_VST3` if that's set. Each one is first tried in a

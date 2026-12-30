@@ -8,6 +8,7 @@ use crate::look::ROUTE_WIDTH;
 use crate::plugins::Picker;
 use crate::remote::Control;
 use crate::timing::Timing;
+use crate::vban::Panels;
 use busmix_io::engine::{BUSES, CHANNELS, Cell, Controls, INPUTS, Level, Routes};
 use busmix_io::{
     App, Bus, Config, Device, From, Goes, Input, Layout, PluginStatus, Sendspin, Session, SlotStatus, Source,
@@ -122,6 +123,8 @@ pub enum Held {
     Point(Strip, Band),
     /// A plugin in its list, by key
     Plugin(u64),
+    /// The delay of a source that's a VBAN stream
+    Delay(usize),
 }
 
 pub struct Drag {
@@ -160,6 +163,12 @@ pub enum List {
     Insert(Strip),
     /// Who plays to a strip or records it over the network
     Sendspin(Strip),
+    /// The VBAN streams an input can have
+    Streams(usize),
+    /// A source that's one
+    Stream(usize),
+    /// Where a bus is sent with VBAN
+    Sent(usize),
     /// The devices for an end of that
     End(Fader),
     /// Which channels of its device a source or a bus has, or an end of an insert
@@ -189,6 +198,7 @@ pub struct Mixer {
     pub plugins: PluginStatus,
     /// The strips that are Sendspin devices
     pub sendspins: Vec<(Strip, Sendspin)>,
+    pub vban: Panels,
     /// How many servers a strip was paired with when another one was wanted, while its panel is open
     pub pairing: Option<usize>,
     pub menu: Option<Menu>,
@@ -234,6 +244,12 @@ pub struct Mixer {
     /// A server that seems to play to all strips, or listen to them
     #[cfg(feature = "pictures")]
     pub pretend_paired: Option<busmix_io::Paired>,
+    /// No VBAN stream seems to arrive
+    #[cfg(feature = "pictures")]
+    pub pretend_quiet: bool,
+    /// The port for them seems to be taken
+    #[cfg(feature = "pictures")]
+    pub pretend_taken: bool,
     /// How far the matrix of a bus's outputs is scrolled
     pub outputs_scroll: ScrollHandle,
     timing: Timing,
@@ -257,9 +273,11 @@ fn route_decibels(position: f32) -> f32 {
     Level::MIN_DB * (1.0 - position.clamp(0.0, 1.0).powf(1.0 / 1.6))
 }
 
-/// An app that isn't open is nothing to worry about, nor is a DAW.
+/// An app that isn't open is nothing to worry about, nor is a DAW, or a computer that sends nothing.
 pub fn is_waiting(slot: &SlotStatus) -> bool {
-    slot.problem.as_ref().is_some_and(|p| p.starts_with("not running") || p.starts_with("no program"))
+    slot.problem
+        .as_ref()
+        .is_some_and(|p| ["not running", "no program", "nothing is arriving"].iter().any(|w| p.starts_with(w)))
 }
 
 /// What isn't working, such as "Headphones: not connected".
@@ -277,7 +295,9 @@ pub fn problems(session: &Session) -> Vec<String> {
     let wrong = wrong.filter_map(|(name, slot)| slot.problem.as_ref().map(|p| format!("{name}: {p}")));
     // an input's is that of its source
     let offers = layout.buses.iter().filter(|b| b.sendspin);
-    wrong.chain(offers.filter_map(|b| Some(format!("{}: {}", b.name, session.sendspin(&b.id).problem?)))).collect()
+    let wrong = wrong.chain(offers.filter_map(|b| Some(format!("{}: {}", b.name, session.sendspin(&b.id).problem?))));
+    let sent = layout.buses.iter().filter(|b| b.vban.sends());
+    wrong.chain(sent.filter_map(|b| Some(format!("{}: {}", b.name, session.vban_problem(&b.id)?)))).collect()
 }
 
 impl Mixer {
@@ -317,6 +337,7 @@ impl Mixer {
             status: session.status(),
             plugins: session.plugin_status(),
             sendspins: vec![],
+            vban: Panels::default(),
             pairing: None,
             // a file from an older version is saved again in today's form
             saved: Config::default(),
@@ -345,6 +366,10 @@ impl Mixer {
             pretend: None,
             #[cfg(feature = "pictures")]
             pretend_paired: None,
+            #[cfg(feature = "pictures")]
+            pretend_quiet: false,
+            #[cfg(feature = "pictures")]
+            pretend_taken: false,
             outputs_scroll: ScrollHandle::new(),
             timing: Timing::new(timed),
             bounds: None,
@@ -355,6 +380,7 @@ impl Mixer {
     pub fn show_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         (self.menu, self.renaming, self.fresh, self.drag, self.problem) = (None, None, None, None, None);
         self.picker = None;
+        self.session.watch_vban(false);
         // what had the keyboard is gone, such as a removed bus: keys must still work
         cx.on_focus_lost(window, |this, window, cx| {
             let focus = this.menu.as_ref().map_or(&this.focus, |m| &m.focus).clone();
@@ -395,6 +421,11 @@ impl Mixer {
         if list == List::Login {
             self.login.found(login::state());
         }
+        self.session.watch_vban(matches!(list, List::Streams(_)));
+        self.vban.look();
+        if let List::Sent(bus) = list {
+            self.first_place(bus);
+        }
         self.outputs_scroll = ScrollHandle::new();
         let volume = match list {
             List::Strip(Fader::Bus(b)) => self.session.check_device_volume(b).err(),
@@ -420,6 +451,9 @@ impl Mixer {
                 | List::Matrix(_)
                 | List::Insert(_)
                 | List::Sendspin(_)
+                | List::Streams(_)
+                | List::Stream(_)
+                | List::Sent(_)
                 | List::Channels(_)
         ) {
             cx.notify();
@@ -457,6 +491,8 @@ impl Mixer {
     pub fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         (self.fresh, self.picker, self.reach) = (None, None, None);
         self.remote.finish(cx);
+        self.vban.finish(cx);
+        self.session.watch_vban(false);
         if let Some(menu) = self.menu.take() {
             window.focus(menu.before.as_ref().unwrap_or(&self.focus), cx);
             cx.notify();
@@ -532,6 +568,7 @@ impl Mixer {
             From::Output => "Output in apps".into(),
             From::Daw => "Output in DAWs".into(),
             From::Sendspin => "Sendspin".into(),
+            From::Vban(stream) => stream.name.clone(),
             _ if !name.is_empty() => name.clone(),
             From::App(name) | From::Device(name) => name.clone(),
             From::Tone(hz) => format!("{hz} Hz tone"),
@@ -570,7 +607,7 @@ impl Mixer {
         self.add_bus("Virtual bus", None, window, cx);
     }
 
-    fn toggle_source(&mut self, input: usize, from: From, text: &str) -> busmix_io::Result<()> {
+    pub fn toggle_source(&mut self, input: usize, from: From, text: &str) -> busmix_io::Result<()> {
         let layout = self.session.layout();
         let place = layout.input(input).ok_or("the input is gone")?;
         if let Some(there) = place.sources.iter().find(|s| s.from == from) {
@@ -603,6 +640,10 @@ impl Mixer {
                 self.show_code(Strip::Input(input), window, cx);
             }
             cx.notify();
+            return;
+        }
+        if let (Act::Streams, List::Sources(input)) = (&act, list) {
+            self.open_menu(List::Streams(input), window, cx);
             return;
         }
         if let (Act::End(device), List::End(end)) = (&act, list) {
@@ -651,6 +692,11 @@ impl Mixer {
             self.session.set_sendspin(b, *on);
             self.close_menu(window, cx);
             self.show_code(Strip::Bus(b), window, cx);
+            return;
+        }
+        if let (Act::Sent(on), List::Strip(Fader::Bus(b))) = (&act, list) {
+            self.close_menu(window, cx);
+            self.send_vban(b, *on, window, cx);
             return;
         }
         self.close_menu(window, cx);
@@ -728,6 +774,7 @@ impl Mixer {
             (status.server, status.streaming) = (Some(server.name.clone()), true);
             (status.paired, status.format) = (vec![server.clone()], [48_000, 16, 2]);
         }
+        self.update_vban();
         self.remote.update();
         if let Some(List::Effects(strip)) = self.menu.as_ref().map(|m| m.list) {
             self.shown.update(strip.effects(self.session.controls()), fall);
@@ -893,6 +940,7 @@ impl Mixer {
             // counted from the top
             Held::Plugin(key) => self.session.move_plugin(key, (-up).round().max(0.0) as usize),
             Held::Point(strip, band) => band.move_to(strip.effects(self.controls()), across, up),
+            Held::Delay(source) => self.drag_delay(source, across),
         }
         cx.notify();
     }
@@ -1137,6 +1185,102 @@ mod tests {
         tab(cx, "options-input-0", "tab-insert");
         cx.run_until_parked();
         assert!(cx.debug_bounds("insert-daw").is_none());
+    }
+
+    #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "GPUI knows where things are only in debug builds")]
+    fn vban_streams_are_chosen_and_sent(cx: &mut TestAppContext) {
+        let (view, cx) = open(None, cx);
+        let list = |cx: &mut VisualTestContext| read(&view, cx, |m| m.menu.as_ref().map(|m| m.list));
+        let show = |cx: &mut VisualTestContext| {
+            view.update(cx, |m, cx| {
+                m.update();
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        let type_in = |cx: &mut VisualTestContext, field: &'static str, text: &str| {
+            click(cx, field);
+            cx.simulate_input(text);
+            cx.simulate_keystrokes("enter");
+            cx.run_until_parked();
+        };
+        let port = {
+            let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            socket.local_addr().unwrap().port().to_string()
+        };
+
+        // a bus that isn't sent anywhere yet
+        view.update_in(cx, |m, window, cx| {
+            m.open_menu(List::Strip(Fader::Bus(1)), window, cx);
+            m.act(Act::Sent(true), "", window, cx);
+        });
+        assert_eq!(list(cx), Some(List::Sent(1)));
+        show(cx);
+        type_in(cx, "vban-address-0", "studio");
+        assert!(config(&view, cx).buses[1].vban.places.is_empty());
+        type_in(cx, "vban-port-0", &port);
+        type_in(cx, "vban-name-0", "Tone");
+        type_in(cx, "vban-address-0", "127.0.0.1");
+        click(cx, "vban-bits-0-24");
+        show(cx);
+        let sent = config(&view, cx).buses[1].vban.clone();
+        let place = &sent.places[0];
+        assert_eq!((place.address.to_string(), place.port.to_string()), ("127.0.0.1".into(), port.clone()));
+        assert_eq!((sent.on, place.name.as_str(), place.bits), (true, "Tone", 24));
+        // a second one is only there once it has an address
+        click(cx, "vban-place");
+        assert_eq!(config(&view, cx).buses[1].vban.places.len(), 1);
+        click(cx, "vban-remove-1");
+        click(cx, "vban-close");
+        click(cx, "vban-bus-1");
+        assert_eq!(list(cx), Some(List::Sent(1)));
+
+        // a new input that gets it
+        view.update_in(cx, |m, window, cx| m.add_input(window, cx));
+        view.update_in(cx, |m, window, cx| m.act(Act::Streams, "", window, cx));
+        assert_eq!(list(cx), Some(List::Streams(1)));
+        type_in(cx, "vban-port", "80");
+        assert_eq!(config(&view, cx).vban_port.port, 6980);
+        type_in(cx, "vban-port", &port);
+        assert_eq!(config(&view, cx).vban_port.port.to_string(), port);
+        for _ in 0..3000 {
+            show(cx);
+            if cx.debug_bounds("vban-stream-Tone").is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        click(cx, "vban-stream-Tone");
+        let input = config(&view, cx).inputs.swap_remove(1);
+        let From::Vban(stream) = &input.sources[0].from else { panic!("{input:?}") };
+        assert_eq!((input.name.as_str(), stream.name.as_str(), &input.to), ("Tone 2", "Tone", &vec!["out".to_owned()]));
+        show(cx);
+        click(cx, "vban-stream-Tone");
+        assert!(config(&view, cx).inputs[1].sources.is_empty());
+
+        // one that isn't arriving
+        type_in(cx, "vban-name", "Later");
+        type_in(cx, "vban-from", "192.0.2.7");
+        click(cx, "vban-add");
+        click(cx, "vban-close");
+        show(cx);
+        assert_eq!(config(&view, cx).inputs[1].sources.len(), 1);
+        let source = read(&view, cx, |m| m.layout.input(1).unwrap().sources[0].index);
+        click(cx, format!("vban-source-{source}").leak());
+        assert_eq!(list(cx), Some(List::Stream(source)));
+        let slider = cx.debug_bounds("vban-delay").unwrap();
+        cx.simulate_mouse_down(slider.center(), MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(slider.center() + point(px(400.), px(0.)), MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(slider.center(), MouseButton::Left, Modifiers::none());
+        assert_eq!(config(&view, cx).inputs[1].sources[0].delay, 200);
+        cx.simulate_keystrokes("left");
+        assert_eq!(config(&view, cx).inputs[1].sources[0].delay, 195);
+        click(cx, "vban-another");
+        assert_eq!(list(cx), Some(List::Streams(1)));
+        view.update_in(cx, |m, window, cx| m.open_menu(List::Stream(source), window, cx));
+        click(cx, "vban-remove");
+        assert_eq!((list(cx), config(&view, cx).inputs[1].sources.len()), (None, 0));
     }
 
     #[gpui::test]

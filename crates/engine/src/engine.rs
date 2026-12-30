@@ -13,8 +13,8 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
-/// A bus can go to two outputs at once
-const TAPS: usize = 3 * BUSES;
+/// A bus can go to several outputs at once: a device or a microphone, music programs, and two kinds of networks
+const TAPS: usize = 4 * BUSES;
 
 /// The largest block any device asks for at once. Links must see each block whole, or their timing is off.
 pub const MAX_BLOCK: usize = 4096;

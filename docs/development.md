@@ -14,6 +14,7 @@
 | `crates/daw-link` | What the mixer and that driver share: every channel in shared memory, at the engine's pace. |
 | `crates/remote` | Remote control over WebSocket, for Bitfocus Companion and others. [PROTOCOL.md](../crates/remote/PROTOCOL.md) describes it. |
 | `crates/sendspin` | The Sendspin protocol: a device that servers find in the network, pair with, and play to or record. |
+| `crates/vban` | The VBAN protocol: receiving streams, playing them in step with whoever sends them, and sending. |
 | `crates/cli` | `busmix`, which runs a mixer from a file. See `examples/`. |
 | `crates/ui` | `busmix-ui`, the window, with GPUI. `app` has what makes it a Mac app. |
 

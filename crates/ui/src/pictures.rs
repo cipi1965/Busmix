@@ -15,7 +15,7 @@ pub fn draw(folder: &Path) -> busmix_io::Result<()> {
     let render = gpui_platform::current_headless_renderer;
     let mut cx = HeadlessAppContext::with_platform(gpui_platform::bench_text_system(), Arc::new(()), render);
     let session = Session::start(&Config::parse(include_str!("../pictures.toml"))?, None)?;
-    let window = cx.open_window(size(px(1256.), px(664.)), |window, cx| {
+    let window = cx.open_window(size(px(1560.), px(664.)), |window, cx| {
         cx.new(|cx| {
             let mut mixer = Mixer::new(session, None, false, cx);
             mixer.show_in(window, cx);
@@ -23,6 +23,7 @@ pub fn draw(folder: &Path) -> busmix_io::Result<()> {
         })
     });
     let window = window.map_err(|e| e.to_string())?;
+    let stream = window.update(&mut cx, |m, _, _| m.layout.input(5).map(|i| i.sources[0].index)).ok().flatten();
     let paired = format!("server = 's'\nname = 'Music Assistant'\nkey = '{}'", "A".repeat(43));
     for (name, list) in [
         ("strips", None),
@@ -49,6 +50,13 @@ pub fn draw(folder: &Path) -> busmix_io::Result<()> {
         ("sendspin-code", Some(List::Sendspin(Strip::Input(4)))),
         ("sendspin", Some(List::Sendspin(Strip::Input(4)))),
         ("sendspin-bus", Some(List::Sendspin(Strip::Bus(0)))),
+        ("vban-streams", Some(List::Streams(5))),
+        ("vban-quiet", Some(List::Streams(4))),
+        ("vban-stream", stream.map(List::Stream)),
+        ("vban-taken", stream.map(List::Stream)),
+        ("vban-sent", Some(List::Sent(1))),
+        ("vban-menu", Some(List::Strip(Fader::Bus(1)))),
+        ("vban-sources", Some(List::Sources(5))),
     ] {
         // a list is where it belongs by the second frame
         for _ in 0..3 {
@@ -85,6 +93,7 @@ pub fn draw(folder: &Path) -> busmix_io::Result<()> {
                     "ducking-acts" => Some(Reach::Acts),
                     _ => None,
                 };
+                (mixer.pretend_quiet, mixer.pretend_taken) = (name == "vban-quiet", name == "vban-taken");
                 mixer.update();
                 mixer.ends = [-14.0, -20.0];
                 mixer.reductions[0] = 6.0;

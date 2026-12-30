@@ -7,7 +7,7 @@ use crate::plugins::{Event, Manager, PluginPlace, PluginStatus, Strip};
 use crate::stream::{Activity, InputFn, OutputFn, Shape, Stream};
 use crate::{
     Cable, Compressor, Detour, Device, Ducking, Equalizer, Gate, Limiter, NoiseRemoval, Result, Routed, clock,
-    platform, sendspin, volume,
+    platform, sendspin, vban, volume,
 };
 use busmix_daw_link::{Name, Server};
 use busmix_engine::{
@@ -28,11 +28,13 @@ const RETRY: Duration = Duration::from_secs(1);
 /// Feeds for devices and the like: there are as many as sources and inserts. The engine's last one, and its last output,
 /// are for DAWs.
 const FEEDS: usize = SOURCES + STRIPS;
-const OUTPUTS: usize = 2 * BUSES + STRIPS;
-/// Sources, buses, what buses are in DAWs and for Sendspin servers, and both ends of the inserts of all strips
+const OUTPUTS: usize = 3 * BUSES + STRIPS;
+/// Sources, buses, what buses are in DAWs, for Sendspin servers and as VBAN streams, and both ends of the inserts of all
+/// strips
 const DAWS: usize = SOURCES + BUSES;
 const OFFERS: usize = DAWS + BUSES;
-const SENDS: usize = OFFERS + BUSES;
+const STREAMS: usize = OFFERS + BUSES;
+const SENDS: usize = STREAMS + BUSES;
 const RETURNS: usize = SENDS + STRIPS;
 const SLOTS: usize = RETURNS + STRIPS;
 
@@ -68,6 +70,8 @@ pub struct SourcePlace {
     pub channels: Vec<usize>,
     /// An application is also heard directly
     pub direct: bool,
+    /// How long after it was sent a VBAN stream is played, in milliseconds
+    pub delay: u32,
 }
 
 /// What a strip's insert is connected to. The rest of it is in [`Controls`].
@@ -118,6 +122,8 @@ pub struct BusPlace {
     pub outputs: Vec<usize>,
     /// Sendspin servers can also play it elsewhere
     pub sendspin: bool,
+    /// Where it's sent with VBAN
+    pub vban: vban::Sent,
     /// Its fader is the volume of its device too
     pub device_volume: bool,
     pub detour: DetourPlace,
@@ -134,6 +140,8 @@ pub struct Layout {
     pub main: Option<usize>,
     pub inputs: Vec<InputPlace>,
     pub buses: Vec<BusPlace>,
+    /// Where VBAN streams come in
+    pub vban_port: u16,
     /// Goes up with each change
     pub version: u64,
 }
@@ -326,6 +334,10 @@ impl Layout {
             let what = What::Sendspin(b.id.clone(), Role::Source);
             (OFFERS + b.index, Want { what, strip: b.index, width: b.channels, channels: vec![] })
         });
+        let streams = self.buses.iter().filter(|b| b.vban.sends()).map(|b| {
+            let what = What::Vban(b.id.clone());
+            (STREAMS + b.index, Want { what, strip: b.index, width: b.channels, channels: vec![] })
+        });
         let [outputs, inputs] = self.daw_places();
         let sends = inputs.clone();
         let places = move |all: &[(usize, usize)], slot: usize, width: usize| -> Vec<usize> {
@@ -382,7 +394,7 @@ impl Layout {
             (place, Want { what: What::Apps(i.id.clone()), strip: i.index, width: i.channels, channels: vec![] })
         });
         let hidden: Vec<_> = hidden.collect();
-        buses.chain(daws).chain(sources).chain(hidden).chain(offers).chain(detours).collect()
+        buses.chain(daws).chain(sources).chain(hidden).chain(offers).chain(streams).chain(detours).collect()
     }
 
     /// The strips that are Sendspin devices, with their IDs
@@ -461,6 +473,8 @@ enum What {
     Daw,
     /// Servers play to a strip with this ID, or record it
     Sendspin(String, Role),
+    /// The bus with this ID is sent
+    Vban(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -539,6 +553,7 @@ pub(crate) struct Shared {
     /// What that one reports, and how long the sound takes to get to it from the engine, in nanoseconds
     main: Mutex<Option<(Arc<Activity>, f64)>>,
     sendspin: sendspin::Devices,
+    vban: Arc<vban::Network>,
     controls: Arc<Controls>,
     /// The volume of each bus's device in percent, if its fader is that
     volumes: Mutex<[Option<u32>; BUSES]>,
@@ -616,7 +631,12 @@ impl Session {
         let controls = Arc::new(Controls::default());
         let (engine, patch) = engine(config.sound.rate, controls.clone());
         let shared = Arc::new(Shared {
-            layout: Mutex::new(Layout { sound: config.sound, buffers: config.buffers.clone(), ..Default::default() }),
+            layout: Mutex::new(Layout {
+                sound: config.sound,
+                buffers: config.buffers.clone(),
+                vban_port: config.vban_port.port,
+                ..Default::default()
+            }),
             changed: Condvar::new(),
             status: Mutex::new(Status {
                 sources: vec![SlotStatus::default(); SOURCES],
@@ -637,6 +657,7 @@ impl Session {
             main: Mutex::default(),
             // others may have the same strips
             sendspin: sendspin::Devices::new(controls.clone(), only.is_none()),
+            vban: Arc::new(vban::Network::new(only.is_none())),
             controls,
             volumes: Mutex::new([None; BUSES]),
             turns: Mutex::default(),
@@ -810,9 +831,11 @@ impl Session {
                 }
             }
             config::check_chosen(&source.channels, input.channels)?;
+            vban::check_delay(source.delay)?;
             level(index);
+            self.shared.vban.set_delay(index, source.delay);
             let (from, channels) = (source.from.clone(), source.channels.clone());
-            input.sources.push(SourcePlace { index, from, channels, direct: source.direct });
+            input.sources.push(SourcePlace { index, from, channels, direct: source.direct, delay: source.delay });
             Ok(index)
         })
     }
@@ -897,6 +920,7 @@ impl Session {
         config::check_channels(bus.channels)?;
         config::check_chosen(&bus.outputs, bus.channels)?;
         config::check_matrix(bus)?;
+        bus.vban.check()?;
         let index = free(self.layout().buses.iter().map(|b| b.index), BUSES, "buses")?;
         self.controls().open_bus(index);
         self.controls().buses[index].width.set(bus.channels);
@@ -921,7 +945,7 @@ impl Session {
         let (channels, outputs, detour) = (bus.channels, bus.outputs.clone(), DetourPlace::of(&bus.detour));
         self.edit(|l| {
             let number = number(bus.number, l.bus_numbers(goes.is_physical()));
-            let (sendspin, device_volume) = (bus.sendspin, bus.device_volume);
+            let (sendspin, vban, device_volume) = (bus.sendspin, bus.vban.clone(), bus.device_volume);
             l.buses.push(BusPlace {
                 index,
                 id,
@@ -931,6 +955,7 @@ impl Session {
                 goes,
                 outputs,
                 sendspin,
+                vban,
                 device_volume,
                 detour,
                 plugins,
@@ -1021,6 +1046,47 @@ impl Session {
     }
     pub fn forget_sendspin(&self, strip: &str, server: &str) {
         self.shared.sendspin.forget(strip, server);
+    }
+    /// Sets where a bus is sent with VBAN.
+    pub fn set_vban(&self, bus: usize, sent: vban::Sent) -> Result<()> {
+        sent.check()?;
+        self.edit(|l| l.buses.iter_mut().filter(|b| b.index == bus).for_each(|b| b.vban = sent.clone()));
+        Ok(())
+    }
+    /// Why a bus with this ID can't be sent, as far as this computer knows
+    pub fn vban_problem(&self, bus: &str) -> Option<String> {
+        self.shared.vban.sending_problem(bus)
+    }
+    /// Sets where VBAN streams come in, for all inputs.
+    pub fn set_vban_port(&self, port: u16) -> Result<()> {
+        vban::check_port(port)?;
+        if port != self.layout().vban_port {
+            self.edit(|l| l.vban_port = port);
+        }
+        Ok(())
+    }
+    /// Listens for streams though no input has one, so that [`Session::vban`] shows them.
+    pub fn watch_vban(&self, watch: bool) {
+        self.shared.vban.watched.store(watch, Relaxed);
+    }
+    pub fn vban(&self) -> vban::Vban {
+        self.shared.vban.status()
+    }
+    /// How a source is doing that's a VBAN stream
+    pub fn vban_source(&self, source: usize) -> Option<vban::VbanSource> {
+        let layout = lock(&self.shared.layout);
+        let place = layout.inputs.iter().flat_map(|i| &i.sources).find(|s| s.index == source)?;
+        if let From::Vban(stream) = &place.from { Some(self.shared.vban.source(source, stream)) } else { None }
+    }
+    /// How long after it was sent a VBAN stream is played, in milliseconds
+    pub fn set_delay(&self, source: usize, delay: u32) -> Result<()> {
+        vban::check_delay(delay)?;
+        self.shared.vban.set_delay(source, delay);
+        // nothing has to be connected again
+        let mut layout = lock(&self.shared.layout);
+        let all = layout.inputs.iter_mut().flat_map(|i| &mut i.sources);
+        all.filter(|s| s.index == source).for_each(|s| s.delay = delay);
+        Ok(())
     }
     pub fn remove_bus(&self, index: usize) {
         self.edit(|l| {
@@ -1129,8 +1195,9 @@ impl Session {
         bus.name = layout.free_name(&bus.name);
         // the same way out and back would mix both
         bus.detour = Detour::default();
-        // the device's volume is the first one's
+        // the device's volume is the first one's, and two streams with one name are taken for one
         bus.device_volume = false;
+        bus.vban = vban::Sent::default();
         let copy = self.add_bus(&bus)?;
         let controls = self.controls();
         let inputs = layout.inputs.iter().map(|i| &controls.inputs[i.index].routes);
@@ -1209,7 +1276,7 @@ impl Session {
         let source = |s: &SourcePlace| {
             let level = &controls.sources[s.index];
             let (gain, mute) = (round(level.db()), level.mute.load(Relaxed));
-            Source { from: s.from.clone(), channels: s.channels.clone(), direct: s.direct, gain, mute }
+            Source { from: s.from.clone(), channels: s.channels.clone(), direct: s.direct, delay: s.delay, gain, mute }
         };
         let input = |i: &InputPlace| {
             let strip = &controls.inputs[i.index];
@@ -1252,6 +1319,7 @@ impl Session {
                 microphone,
                 daw,
                 sendspin: b.sendspin,
+                vban: b.vban.clone(),
                 device_volume: b.device_volume,
                 gain: round(bus.level.db()),
                 mute: bus.level.mute.load(Relaxed),
@@ -1273,6 +1341,7 @@ impl Session {
             main: layout.main.and_then(|b| layout.bus(b)).map(|b| b.id.clone()),
             inputs: layout.inputs.iter().map(input).collect(),
             buses: layout.buses.iter().map(bus).collect(),
+            vban_port: config::VbanPort { port: layout.vban_port },
         }
     }
 }
@@ -1335,11 +1404,15 @@ enum Plug {
     Microphone(String, usize),
     /// A strip that Sendspin servers use, by its ID
     Sendspin(String, Role),
+    /// A stream for the source with this place, which has a delay of its own
+    Arriving(vban::Stream, usize),
+    /// A bus that's sent, by its ID and with its channels
+    Sent(String, usize),
 }
 
 impl Plug {
     fn plays(&self) -> bool {
-        matches!(self, Plug::Output(_) | Plug::Microphone(..) | Plug::Sendspin(_, Role::Source))
+        matches!(self, Plug::Output(_) | Plug::Microphone(..) | Plug::Sendspin(_, Role::Source) | Plug::Sent(..))
     }
     fn is_ours(&self) -> bool {
         matches!(self, Plug::Apps(..) | Plug::Microphone(..))
@@ -1505,6 +1578,7 @@ fn label(what: &What, devices: &[Device]) -> String {
             From::Device(d) => device(d, true),
             From::App(app) => platform::app_name(app),
             From::Tone(hz) => format!("{hz} Hz tone"),
+            From::Vban(stream) => stream.name.clone(),
             From::Output | From::Daw | From::Sendspin => String::new(),
         },
         What::Apps(_) => "Output in apps".into(),
@@ -1514,11 +1588,12 @@ fn label(what: &What, devices: &[Device]) -> String {
         What::Microphone(_) => "Microphone in apps".into(),
         What::Daw => "Output in DAWs".into(),
         What::Sendspin(..) => "Sendspin".into(),
+        What::Vban(_) => "VBAN".into(),
     }
 }
 
-/// What has to be opened for something, what to call it, and its channels for the left and right side.
-fn plug(want: &Want, devices: &[Device]) -> Result<(Plug, String, [usize; 2])> {
+/// What has to be opened for a slot, what to call it, and its channels for the left and right side.
+fn plug(slot: usize, want: &Want, devices: &[Device]) -> Result<(Plug, String, [usize; 2])> {
     let plug = match &want.what {
         What::Source(From::Device(d), _) => {
             let d = resolve(devices, d, true)?;
@@ -1530,10 +1605,12 @@ fn plug(want: &Want, devices: &[Device]) -> Result<(Plug, String, [usize; 2])> {
         }
         What::Source(From::App(app), direct) => Plug::App { id: app.clone(), direct: *direct },
         What::Source(From::Tone(hz), _) => Plug::Tone(*hz),
+        What::Source(From::Vban(stream), _) => Plug::Arriving(stream.clone(), slot),
         What::Source(From::Output | From::Daw | From::Sendspin, _) | What::Daw => return Err("it has no device".into()),
         What::Apps(id) | What::Shared(_, id) => Plug::Apps(id.clone(), want.width),
         What::Microphone(id) => Plug::Microphone(id.clone(), want.width),
         What::Sendspin(id, role) => Plug::Sendspin(id.clone(), *role),
+        What::Vban(id) => Plug::Sent(id.clone(), want.width),
     };
     Ok((plug, label(&want.what, devices), [0, 1]))
 }
@@ -1714,6 +1791,10 @@ impl Supervisor {
         }
         self.set_daws(&layout);
         self.shared.sendspin.set(&layout.offered());
+        let mut sources = layout.inputs.iter().flat_map(|i| &i.sources);
+        let listens = sources.any(|s| matches!(s.from, From::Vban(_))) || self.shared.vban.watched.load(Relaxed);
+        self.shared.vban.listen(listens.then_some(layout.vban_port));
+        self.shared.vban.send(layout.buses.iter().filter(|b| b.vban.sends()).map(|b| (b.id.as_str(), &b.vban)));
         for i in 0..self.slots.len() {
             let want = wants.iter().find(|(slot, _)| *slot == i).map(|(_, want)| want);
             let slot = &mut self.slots[i];
@@ -1728,7 +1809,7 @@ impl Supervisor {
             }
             slot.want = want.cloned();
         }
-        let plugs: Vec<_> = wants.iter().map(|(i, want)| (*i, plug(want, &devices))).collect();
+        let plugs: Vec<_> = wants.iter().map(|(i, want)| (*i, plug(*i, want, &devices))).collect();
         for i in 0..self.lines.len() {
             let Some(line) = &mut self.lines[i] else { continue };
             let wanted = plugs.iter().any(|(_, plug)| plug.as_ref().is_ok_and(|p| p.0 == line.plug));
@@ -2035,6 +2116,7 @@ impl Supervisor {
             };
             let stream = match plug {
                 Plug::Sendspin(id, _) => sendspin::source(self.shared.sendspin.sound(id)?, make)?,
+                Plug::Sent(id, channels) => self.shared.vban.source_of(id, sound.rate, *channels, make)?,
                 _ => open_output(plug, sound, make)?,
             };
             let sender = sender.ok_or("the device didn't start")?;
@@ -2062,6 +2144,7 @@ impl Supervisor {
                     };
                     sendspin::player(self.shared.sendspin.sound(id)?, latency, make)?
                 }
+                Plug::Arriving(stream, source) => self.shared.vban.open(stream, *source, make)?,
                 _ => open_input(plug, sound, make)?,
             };
             let receiver = receiver.ok_or("the device didn't start")?;
@@ -2090,6 +2173,7 @@ impl Supervisor {
             let link_rate = if brings(i) { rate } else { self.sound.rate };
             let network = line.and_then(|l| match &l.plug {
                 Plug::Sendspin(id, _) => self.shared.sendspin.status(id).problem,
+                Plug::Arriving(stream, _) => self.shared.vban.problem(stream),
                 _ => None,
             });
             let since = line.zip(slot.seen).filter(|(l, _)| l.stream.is_some());
@@ -2200,9 +2284,14 @@ mod tests {
 
     #[test]
     fn applications_share_the_output_of_their_input() {
-        let app =
-            |index, name: &str, direct| SourcePlace { index, from: From::App(name.into()), channels: vec![], direct };
-        let output = SourcePlace { index: 5, from: From::Output, channels: vec![], direct: false };
+        let app = |index, name: &str, direct| SourcePlace {
+            index,
+            from: From::App(name.into()),
+            channels: vec![],
+            direct,
+            delay: 20,
+        };
+        let output = SourcePlace { index: 5, from: From::Output, channels: vec![], direct: false, delay: 20 };
         let input = |index: usize, id: &str, sources: Vec<SourcePlace>| InputPlace {
             index,
             id: id.into(),

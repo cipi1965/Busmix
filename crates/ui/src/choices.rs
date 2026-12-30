@@ -23,6 +23,10 @@ pub enum Act {
     Volume(bool),
     /// Whether Sendspin servers can play a bus elsewhere
     Sendspin(bool),
+    /// Shows the VBAN streams an input can have
+    Streams,
+    /// Whether a bus is sent with VBAN
+    Sent(bool),
     /// Shows the maker's own settings for an ASIO device
     Panel(String),
     /// Whether an application is also heard directly
@@ -208,6 +212,8 @@ pub fn sources(
     let (output, _) = find(&|f| *f == From::Output);
     let (daw, _) = find(&|f| *f == From::Daw);
     let (sendspin, _) = find(&|f| *f == From::Sendspin);
+    // they have a panel of their own
+    let streams = left.extract_if(.., |s| matches!(s.from, From::Vban(_))).count();
     // what isn't there now stays in the list, so that it can be removed
     for source in left {
         let row = item(label(source), "Not there now", true, Act::Source(source.from.clone()));
@@ -225,6 +231,8 @@ pub fn sources(
     }
     let detail = if sendspin.is_some() { "On" } else { "" };
     rows.push(item("Show as a Sendspin speaker", detail, sendspin.is_some(), Act::Source(From::Sendspin)));
+    let detail = if streams > 0 { format!("{streams} here") } else { String::new() };
+    rows.push(item("Receive a VBAN stream", detail, false, Act::Streams));
     rows
 }
 
@@ -455,6 +463,8 @@ pub fn strip(layout: &Layout, fader: Fader, volume: Option<&str>, label: impl Fn
             }
             let sendspin = layout.bus(b).is_some_and(|b| b.sendspin);
             rows.push(item("Offer as a Sendspin source", "", sendspin, Act::Sendspin(!sendspin)));
+            let sent = layout.bus(b).is_some_and(|b| b.vban.on);
+            rows.push(item("Send over VBAN", "", sent, Act::Sent(!sent)));
         }
         Fader::Input(i) => {
             let sources = layout.input(i).into_iter().flat_map(|i| &i.sources);
@@ -498,7 +508,7 @@ mod tests {
         let mut count = 0;
         let mut source = |from: &From| {
             count += 1;
-            SourcePlace { index: count - 1, from: from.clone(), channels: vec![], direct: false }
+            SourcePlace { index: count - 1, from: from.clone(), channels: vec![], direct: false, delay: 20 }
         };
         let mut input = |(index, all): (usize, &&[From])| {
             let sources = all.iter().map(&mut source).collect();
@@ -566,6 +576,7 @@ mod tests {
             goes: Goes::Device(d.into()),
             outputs: vec![],
             sendspin: false,
+            vban: Default::default(),
             device_volume: false,
             detour: Default::default(),
             plugins: vec![],
@@ -624,6 +635,7 @@ mod tests {
             goes: Goes::Device("asio:1".into()),
             outputs: vec![],
             sendspin: false,
+            vban: Default::default(),
             device_volume: false,
             detour: Default::default(),
             plugins: vec![],
@@ -739,6 +751,7 @@ mod tests {
             goes,
             outputs: vec![],
             sendspin: false,
+            vban: Default::default(),
             device_volume: false,
             detour: Default::default(),
             plugins: vec![],

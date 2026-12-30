@@ -29,6 +29,7 @@ mod sendspin;
 mod strips;
 mod timing;
 mod tray;
+mod vban;
 
 use busmix_io::{Config, Session, files};
 use gpui::{

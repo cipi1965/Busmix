@@ -40,6 +40,11 @@ id = "i5"
 name = "Living room"
 to = ["speakers"]
 source = [{ from = "sendspin" }]
+[[input]]
+id = "i6"
+name = "Games"
+to = ["speakers"]
+source = [{ from = { vban = { name = "Stream1", address = "192.168.1.20" } } }]
 
 [[bus]]
 id = "speakers"
@@ -58,6 +63,7 @@ insert = { output = "UMC404 HD", input = "UMC404 HD" }
 grids = { rec = [[1, 1, -6.0]] }
 [[bus]]
 id = "rec"
+vban = { on = true, to = [{ address = "192.168.1.31", name = "Recording" }, { address = "192.168.1.20", port = 6981, name = "Recording", bits = 24 }] }
 name = "Recording"
 channels = 8
 microphone = false

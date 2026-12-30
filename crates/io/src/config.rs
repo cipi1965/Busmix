@@ -1,4 +1,4 @@
-use crate::{Compressor, Ducking, Equalizer, Gate, Limiter, NoiseRemoval, Result, Shape, old};
+use crate::{Compressor, Ducking, Equalizer, Gate, Limiter, NoiseRemoval, Result, Shape, old, vban};
 use busmix_engine::{BUSES, CHANNELS, Cell, Grid, INPUTS, Level, Matrix, SOURCES};
 use busmix_plugin_link::Kind;
 use serde::{Deserialize, Serialize};
@@ -19,6 +19,8 @@ pub enum From {
     Daw,
     /// What a Sendspin server like Music Assistant plays to a speaker with the input's name
     Sendspin,
+    /// A stream that another computer sends with VBAN
+    Vban(vban::Stream),
     /// A test tone of this frequency
     Tone(f32),
 }
@@ -43,6 +45,9 @@ pub struct Source {
     /// For an application: keep playing it directly too
     #[serde(default, skip_serializing_if = "is_default")]
     pub direct: bool,
+    /// For a VBAN stream: how long after it was sent it's played, in milliseconds. What comes later is lost.
+    #[serde(default = "usual_delay", skip_serializing_if = "is_usual_delay")]
+    pub delay: u32,
     #[serde(default, skip_serializing_if = "is_default")]
     pub gain: f32,
     #[serde(default, skip_serializing_if = "is_default")]
@@ -51,7 +56,7 @@ pub struct Source {
 
 impl Source {
     pub fn new(from: From) -> Self {
-        Self { from, channels: vec![], direct: false, gain: 0.0, mute: false }
+        Self { from, channels: vec![], direct: false, delay: vban::DELAY, gain: 0.0, mute: false }
     }
 }
 
@@ -120,6 +125,12 @@ pub(crate) const RETURN: &str = "-return";
 /// The most a strip can have
 pub(crate) const PLUGINS: usize = 32;
 
+fn usual_delay() -> u32 {
+    vban::DELAY
+}
+fn is_usual_delay(delay: &u32) -> bool {
+    *delay == vban::DELAY
+}
 fn yes() -> bool {
     true
 }
@@ -323,6 +334,9 @@ pub struct Bus {
     /// Whether Sendspin servers like Music Assistant can play it on their speakers
     #[serde(default, skip_serializing_if = "is_default")]
     pub sendspin: bool,
+    /// Where it's sent with VBAN
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub vban: vban::Sent,
     /// Whether the fader of a physical bus is the volume of its device too
     #[serde(default, skip_serializing_if = "is_default")]
     pub device_volume: bool,
@@ -371,6 +385,7 @@ impl Bus {
             microphone: false,
             daw: false,
             sendspin: false,
+            vban: vban::Sent::default(),
             device_volume: false,
             gain: 0.0,
             mute: false,
@@ -436,6 +451,20 @@ pub struct Config {
     pub inputs: Vec<Input>,
     /// Without that one, the first with a connected device is the clock
     pub buses: Vec<Bus>,
+    /// Where VBAN streams come in
+    pub vban_port: VbanPort,
+}
+
+/// The UDP port of VBAN
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct VbanPort {
+    pub port: u16,
+}
+impl Default for VbanPort {
+    fn default() -> Self {
+        Self { port: busmix_vban::PORT }
+    }
 }
 
 /// How a [`Config`] is written.
@@ -444,6 +473,8 @@ pub struct Config {
 struct File {
     #[serde(default, skip_serializing_if = "is_default")]
     sound: FileSound,
+    #[serde(default, skip_serializing_if = "is_default")]
+    vban: VbanPort,
     #[serde(default, rename = "input", skip_serializing_if = "Vec::is_empty")]
     inputs: Vec<Input>,
     #[serde(default, rename = "bus", skip_serializing_if = "Vec::is_empty")]
@@ -468,13 +499,13 @@ impl Default for FileSound {
 }
 
 impl std::convert::From<File> for Config {
-    fn from(File { sound: FileSound { rate, buffer, main, devices }, inputs, buses }: File) -> Self {
-        Self { sound: Sound { rate, buffer }, buffers: devices, main, inputs, buses }
+    fn from(File { sound: FileSound { rate, buffer, main, devices }, vban, inputs, buses }: File) -> Self {
+        Self { sound: Sound { rate, buffer }, buffers: devices, main, inputs, buses, vban_port: vban }
     }
 }
 impl std::convert::From<Config> for File {
-    fn from(Config { sound: Sound { rate, buffer }, buffers, main, inputs, buses }: Config) -> Self {
-        Self { sound: FileSound { rate, buffer, main, devices: buffers }, inputs, buses }
+    fn from(Config { sound: Sound { rate, buffer }, buffers, main, inputs, buses, vban_port }: Config) -> Self {
+        Self { sound: FileSound { rate, buffer, main, devices: buffers }, vban: vban_port, inputs, buses }
     }
 }
 
@@ -527,6 +558,7 @@ impl Config {
 
     pub fn check(&self) -> Result<()> {
         self.sound.check()?;
+        vban::check_port(self.vban_port.port)?;
         self.buffers.values().try_for_each(|b| Sound::check_buffer(*b))?;
         let sources: usize = self.inputs.iter().map(|i| i.sources.len()).sum();
         for (n, most, what) in
@@ -597,8 +629,10 @@ impl Config {
                 }
             }
             for source in &input.sources {
-                match source.from {
-                    From::Tone(hz) if !(1.0..20_000.0).contains(&hz) => return Err(format!("a tone of {hz} Hz")),
+                vban::check_delay(source.delay)?;
+                match &source.from {
+                    From::Tone(hz) if !(1.0..20_000.0).contains(hz) => return Err(format!("a tone of {hz} Hz")),
+                    From::Vban(stream) => stream.check()?,
                     _ => {}
                 }
             }
@@ -608,6 +642,7 @@ impl Config {
             if (bus.microphone || bus.daw) && bus.device.is_some() {
                 return Err(format!("{} can't have a device and be a microphone", bus.name));
             }
+            bus.vban.check()?;
             bus.levels.keys().try_for_each(|id| place(id).map(drop))?;
             to.push(bus.to.iter().map(place).collect::<Result<Vec<_>>>()?);
         }
