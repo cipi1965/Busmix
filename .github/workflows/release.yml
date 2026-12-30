@@ -110,7 +110,7 @@ jobs:
             echo "::warning::Without SPARKLE_KEY and the secrets to sign, Busmix on Macs doesn't learn of this version"
             exit
           fi
-          packages/appcast.sh
+          packages/appcast.sh mac
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: package-mac
@@ -148,6 +148,9 @@ jobs:
       XWIN: 0.25.0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # as for the Mac packages
+          fetch-depth: 0
       - run: |
           rustup toolchain install "$RUST" --profile minimal --target x86_64-pc-windows-msvc
           rustup default "$RUST"
@@ -177,10 +180,22 @@ jobs:
         run: |
           [ -n "$AZURE_CLIENT_SECRET" ] || echo "::warning::Without the secret AZURE_CLIENT_SECRET the Windows installer isn't signed"
           packages/package-windows.sh
+      - name: List of updates
+        env:
+          SPARKLE_KEY: ${{ secrets.SPARKLE_KEY }}
+          SIGNED: ${{ secrets.AZURE_CLIENT_SECRET != '' }}
+        run: |
+          if [ -z "$SPARKLE_KEY" ] || [ "$SIGNED" != true ]; then
+            echo "::warning::Without SPARKLE_KEY and the secrets to sign, Busmix on Windows doesn't learn of this version"
+            exit
+          fi
+          packages/appcast.sh windows
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: package-windows
-          path: target/packages/*.exe
+          path: |
+            target/packages/*.exe
+            target/packages/appcast-windows.xml
           if-no-files-found: error
 
   signature:

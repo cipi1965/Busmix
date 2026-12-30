@@ -148,13 +148,13 @@ The mixer has an icon in the Mac's menu bar or Windows' tray. "Settings" at the 
 whether it then shows its window, and whether the close button hides it or quits; `window.toml`, next to the setup,
 remembers that. `--background` starts it without a window.
 
-## Updates on the Mac
+## Updates
 
 Busmix looks for a new version once a day, unless that's turned off in "Settings". It never interrupts: a button at the
-bottom of the window and a line in the menu bar's menu say that there's one. They open a window with what's new, where it
-can be installed or skipped. That asks for an administrator's password, as the virtual devices' driver may be new too, and
-stops the sound until Busmix has opened again. The list of versions comes from GitHub; nothing about the Mac or the
-setup is sent.
+bottom of the window and a line in the menu of its icon say that there's one. They open a window with what's new, where it
+can be installed or skipped. Installing it asks for an administrator, and stops the sound until Busmix has opened again. On
+Windows, close music programs that use Busmix as an ASIO device before that. The list of versions comes from GitHub;
+nothing about the computer or the setup is sent.
 
 ## Applications on Windows
 

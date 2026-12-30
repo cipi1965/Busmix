@@ -4,11 +4,12 @@
 
 use crate::login::{self, State};
 use crate::mixer::problems;
+use crate::updates;
 use busmix_io::Session;
 use busmix_io::engine::INPUTS;
 use std::cell::Cell;
 use std::rc::Rc;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicIsize, Ordering::Relaxed};
 use std::sync::{Arc, Weak};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -36,7 +37,11 @@ const SHOW: u32 = WM_APP + 2;
 const OPEN: usize = 1;
 const LOGIN: usize = 2;
 const QUIT: usize = 3;
+const UPDATE: usize = 4;
 const MUTE: usize = 100;
+
+/// The window of this program's icon, or 0
+static WINDOW: AtomicIsize = AtomicIsize::new(0);
 
 struct Inner {
     /// The icon mustn't keep it: its devices have to close before the program ends, or drivers never let go of it
@@ -66,6 +71,16 @@ pub fn show_running(open: bool) -> bool {
             return PostMessageW(window, SHOW, WPARAM(0), LPARAM(0)).is_ok();
         }
         true
+    }
+}
+
+/// Ends this program as the menu does, from any thread.
+#[cfg_attr(any(test, feature = "pictures"), allow(dead_code, reason = "they don't update"))]
+pub fn quit_running() {
+    let window = HWND(WINDOW.load(Relaxed) as _);
+    if !window.is_invalid() {
+        // SAFETY: if the window is gone, it fails
+        let _ = unsafe { PostMessageW(window, WM_CLOSE, WPARAM(0), LPARAM(0)) };
     }
 }
 
@@ -102,6 +117,7 @@ impl Tray {
                 CreateWindowExW(style, CLASS, w!("Busmix"), WS_OVERLAPPED, 0, 0, 0, 0, None, None, program, None);
             let window = window.ok()?;
             inner.window.set(window);
+            WINDOW.store(window.0 as isize, Relaxed);
             SetWindowLongPtrW(window, GWLP_USERDATA, Rc::as_ptr(&inner) as isize);
             let tray = Self(inner);
             tray.update();
@@ -125,6 +141,7 @@ impl Tray {
 impl Drop for Tray {
     fn drop(&mut self) {
         let window = self.0.window.get();
+        WINDOW.store(0, Relaxed);
         // SAFETY: the window is ours
         unsafe {
             let _ = Shell_NotifyIconW(NIM_DELETE, &self.0.data(""));
@@ -199,6 +216,11 @@ impl Inner {
         if let Some(state) = login::state() {
             add(ticked(state == State::On), LOGIN, "Open at login")?;
         }
+        match updates::state().map(|u| u.found) {
+            Some(Some(version)) => add(MF_STRING, UPDATE, &format!("Update to {version}…"))?,
+            Some(None) => add(MF_STRING, UPDATE, "Check for updates…")?,
+            None => {}
+        }
         add(MF_STRING, QUIT, "Quit and stop mixing")
     }
 
@@ -230,6 +252,7 @@ impl Inner {
             OPEN => (self.open)(),
             LOGIN => login::toggle(),
             QUIT => (self.quit)(),
+            UPDATE => updates::check(),
             MUTE.. => {
                 let place = chosen - MUTE;
                 let level = match place.checked_sub(INPUTS) {

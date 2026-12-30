@@ -153,7 +153,7 @@ fn start() -> busmix_io::Result<()> {
         let at_login = at_login || stays && login::started_it();
         background |= at_login && !cx.global::<Running>().mixer.read(cx).login.choices.login_shows;
         if stays {
-            #[cfg(all(target_os = "macos", not(any(test, feature = "pictures"))))]
+            #[cfg(not(any(test, feature = "pictures")))]
             updates::start();
             add_icon(cx);
         }
@@ -285,6 +285,8 @@ fn quit(cx: &mut App) {
         let running = cx.remove_global::<Running>();
         running.mixer.update(cx, |mixer, _| mixer.save());
     }
+    #[cfg(all(windows, not(any(test, feature = "pictures"))))]
+    updates::stop();
     cx.quit();
 }
 

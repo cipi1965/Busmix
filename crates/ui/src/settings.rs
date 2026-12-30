@@ -146,7 +146,7 @@ impl Mixer {
         part().gap(px(8.)).child(head).child(about).child(row).children(stops)
     }
 
-    /// Opens Sparkle's window
+    /// Opens the window of Sparkle or WinSparkle
     fn check_button(&self, id: &str, text: String, lit: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         self.pressable(id.into(), Role::Button, text.clone(), |_, _, _| updates::check(), cx)
             .flex_none()

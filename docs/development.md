@@ -87,17 +87,24 @@ someone allows them, and Windows warns about the installer.
 | `MAC_CERTIFICATES_PASSWORD` | The password of that file |
 | `NOTARY_KEY` | The text of an App Store Connect API key (.p8), with which Apple checks the packages |
 | `NOTARY_KEY_ID`, `NOTARY_ISSUER` | The IDs of that key and of its issuer |
-| `SPARKLE_KEY` | The private key for updates on the Mac |
+| `SPARKLE_KEY` | The private key for updates |
 | `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET` | An application in Microsoft Entra that may sign with Azure Artifact Signing |
 | `WIN_SIGN_ENDPOINT`, `WIN_SIGN_ACCOUNT`, `WIN_SIGN_PROFILE` | Where it signs: `https://<region>.codesigning.azure.net`, the account and the certificate profile |
 
-### Updates on the Mac
+### Updates
 
-[Sparkle](https://sparkle-project.org) is in the app's bundle; `tools/sparkle.sh` gets it for `build.sh`. A program without it, or
-with an ad hoc signature, has no updates. Busmix reads `appcast.xml` of the latest release, which `packages/appcast.sh`
-makes. Its text is the subjects of the commits since the version before. The package has the driver too, so macOS asks for an
-administrator's password each time.
+[Sparkle](https://sparkle-project.org) is in the Mac app's bundle, and [WinSparkle](https://winsparkle.org) next to the
+program on Windows; `tools/sparkle.sh` and `tools/winsparkle.sh` get them for the packages. A program without them has no
+updates, nor has a Mac app with an ad hoc signature. Busmix reads `appcast.xml` or `appcast-windows.xml` of the latest
+release, which `packages/appcast.sh` makes. Their text is the subjects of the commits since the version before.
 
-The list and the package have to be signed with the key to `SUPublicEDKey` in `Info.plist`. If that key is lost, nobody's Busmix
-takes an update any more, and everyone has to install the next version by hand. It was made with
+On Windows, Busmix looks for updates itself, as WinSparkle would open a window with what it finds. The installer then runs
+with `/UPDATE`: it waits for Busmix to end, asks nothing, and opens it again.
+
+To try an update, another list can be set, for example of `python3 -m http.server`: on the Mac with
+`defaults write dev.busmix.app SUFeedURL <address>`, on Windows as the value `List` in `HKCU\Software\Busmix\Updates`.
+`FROM=<address> packages/appcast.sh` makes one for it.
+
+The packages, and the list for the Mac, have to be signed with the key to `SUPublicEDKey` in `Info.plist`. If that key is lost,
+nobody's Busmix takes an update any more, and everyone has to install the next version by hand. It was made with
 `target/sparkle/bin/generate_keys --account busmix`, is in that Mac's keychain, and `-x <file>` writes it to a file for a backup.

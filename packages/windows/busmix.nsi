@@ -1,10 +1,12 @@
-; Busmix-<version>-setup.exe, made by package-windows.sh. /S installs without asking anything.
+; Busmix-<version>-setup.exe, made by package-windows.sh. /S installs without asking anything. With /UPDATE, as Busmix
+; starts it, it waits for Busmix to end, shows only how far it is, and opens Busmix again.
 Unicode true
 SetCompressor /SOLID lzma
 !include MUI2.nsh
 !include x64.nsh
 !include WinVer.nsh
 !include LogicLib.nsh
+!include FileFunc.nsh
 
 Name "Busmix"
 OutFile "${OUT}"
@@ -16,6 +18,7 @@ RequestExecutionLevel admin
 !ifndef USBIP_PLACE
     !define USBIP_PLACE "$PROGRAMFILES64\USBip\usbip.exe"
 !endif
+Var Update
 VIProductVersion "${VERSION}.0"
 VIAddVersionKey ProductName "Busmix"
 VIAddVersionKey FileDescription "Busmix setup"
@@ -30,9 +33,12 @@ VIAddVersionKey LegalCopyright "GPL-3.0"
 !define MUI_FINISHPAGE_RUN
 !define MUI_FINISHPAGE_RUN_FUNCTION Open
 !define MUI_FINISHPAGE_RUN_TEXT "Open Busmix"
+!define MUI_PAGE_CUSTOMFUNCTION_PRE NotInUpdate
 !insertmacro MUI_PAGE_COMPONENTS
+!define MUI_PAGE_CUSTOMFUNCTION_PRE NotInUpdate
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
+!define MUI_PAGE_CUSTOMFUNCTION_PRE NotInUpdate
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
@@ -46,14 +52,30 @@ Function Open
     Exec '"$WINDIR\explorer.exe" "$SMPROGRAMS\Busmix.lnk"'
 FunctionEnd
 
+Function NotInUpdate
+    ${If} $Update == 1
+        Abort
+    ${EndIf}
+FunctionEnd
+
+Function .onInstSuccess
+    ${If} $Update == 1
+        Call Open
+    ${EndIf}
+FunctionEnd
+
 Section "Busmix"
     SectionIn RO
+    ${If} $Update == 1
+        SetAutoClose true
+    ${EndIf}
     Call Free
     SetOutPath $INSTDIR
     File "${FILES}/busmix-ui.exe"
     File "${FILES}/busmix.exe"
     File "${FILES}/busmix-plugins.exe"
     File "${FILES}/busmix_asio.dll"
+    File "${FILES}/WinSparkle.dll"
     File "${FILES}/LICENSE.txt"
     File "${FILES}/Libraries.txt"
     File "${FILES}/usbip-win2-LICENSE.txt"
@@ -118,11 +140,20 @@ Function ${init}
             !insertmacro SetSectionFlag ${VIRTUAL} ${SF_RO}
             SectionSetText ${VIRTUAL} "Virtual inputs and outputs (already there)"
         ${EndIf}
+        ${GetParameters} $0
+        ClearErrors
+        ${GetOptions} $0 "/UPDATE" $1
+        ${IfNot} ${Errors}
+            StrCpy $Update 1
+            ; whoever has Busmix without them wanted it so
+            !insertmacro UnselectSection ${VIRTUAL}
+        ${EndIf}
     !endif
 FunctionEnd
 
 ; Windows doesn't replace files that a program has open
 Function ${un}Free
+    StrCpy $3 0
     ${For} $1 1 4
         ${Select} $1
             ${Case} 1
@@ -141,7 +172,20 @@ Function ${un}Free
                 FileClose $2
                 ${ExitWhile}
             ${EndIf}
+            ; Busmix is still ending
+            ${If} $Update == 1
+            ${AndIf} $3 < 60
+                IntOp $3 $3 + 1
+                Sleep 500
+                ${Continue}
+            ${EndIf}
             MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "$0 is in use. Quit Busmix and close all music programs, then try again." /SD IDCANCEL IDRETRY +3
+            !if "${un}" == ""
+                ; nothing has changed, so it's the one that was there
+                ${If} $Update == 1
+                    Call Open
+                ${EndIf}
+            !endif
             SetErrorLevel 3
             Quit
         ${EndWhile}
@@ -169,6 +213,7 @@ Section "Uninstall"
     Delete "$INSTDIR\busmix.exe"
     Delete "$INSTDIR\busmix-plugins.exe"
     Delete "$INSTDIR\busmix_asio.dll"
+    Delete "$INSTDIR\WinSparkle.dll"
     ; from 0.10.0
     Delete "$INSTDIR\busmix.ico"
     Delete "$INSTDIR\LICENSE.txt"
@@ -180,4 +225,6 @@ Section "Uninstall"
     DeleteRegKey HKLM "${ENTRY}"
     ; opening at login
     DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Busmix"
+    DeleteRegKey HKCU "Software\Busmix\Updates"
+    DeleteRegKey /ifempty HKCU "Software\Busmix"
 SectionEnd

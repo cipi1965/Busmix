@@ -22,10 +22,16 @@ for file in busmix-ui.exe busmix.exe busmix-plugins.exe busmix_asio.dll; do
     cp "$CARGO_TARGET_DIR/x86_64-pc-windows-msvc/release/$file" "$work/"
 done
 no_paths "$work"/*
+tools/winsparkle.sh
+cp target/winsparkle/WinSparkle.dll "$work/"
 packages/windows/sign.sh "$work"/*.exe "$work"/*.dll
 cp LICENSE "$work/LICENSE.txt"
 cp packages/windows/usbip-win2-LICENSE.txt "$work/"
 tools/licences.py x86_64-pc-windows-msvc "$work/Libraries.txt"
+{
+    printf '\n%s\n\nWinSparkle\n\n' "--------------------------------------------------------------------------------"
+    cat target/winsparkle/COPYING
+} >> "$work/Libraries.txt"
 cp crates/ui/app/icon.ico "$work/busmix.ico"
 setup="$out/Busmix-$version-setup.exe"
 makensis -V2 -WX -NOCD "-DVERSION=$version" "-DFILES=$work" "-DOUT=$setup" "-DUSBIP_SETUP=$usbip_setup" "-DUSBIP_VERSION=$usbip" "-DSIGN=$PWD/packages/windows/sign.sh" \
