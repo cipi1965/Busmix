@@ -1,6 +1,7 @@
 //! How the window looks: sections of strips, and the lists over them.
 
 use crate::choices::{self, Act, Row};
+use crate::effects::MOST;
 use crate::look::*;
 use crate::mixer::{Fader, Held, List, Menu, Mixer, is_waiting, position, route_position};
 use busmix_io::engine::Level;
@@ -178,6 +179,9 @@ impl Mixer {
             _ => (2., 1., -8.),
         };
         let width = px(width);
+        // how much the compressor turns down, from the top
+        let compressor = fader.strip().filter(|s| s.effects(self.controls()).compressor.on.load(Relaxed));
+        let less = compressor.map(|s| self.reduction(s) / MOST);
         let draw = move |bounds: Bounds<gpui::Pixels>, (), window: &mut Window, _: &mut gpui::App| {
             // on the fader's scale, so that both can be compared
             let y = |db: f32| bounds.size.height * (1.0 - position(db));
@@ -195,8 +199,17 @@ impl Mixer {
                     }
                 }
             }
+            if let Some(less) = less {
+                let mut bar = |height: gpui::Pixels, colour: u32| {
+                    let at = bounds.origin + point(px(17.), px(0.));
+                    window.paint_quad(fill(Bounds::new(at, size(px(3.), height)), rgb(colour)));
+                };
+                bar(bounds.size.height, TRACK);
+                bar(bounds.size.height * less, METER[1]);
+            }
         };
-        canvas(|_, _, _| (), draw).w(px(12.)).h(px(TRAVEL)).flex_none()
+        // with room for the compressor's
+        canvas(|_, _, _| (), draw).w(px(16.)).h(px(TRAVEL)).flex_none()
     }
 
     /// A button that's also a small fader: a click turns the route on or off, and dragging sideways sets its level.
@@ -408,7 +421,7 @@ impl Mixer {
             .text_size(px(11.));
         let (mut kind, mut wrong) = ("Virtual bus", false);
         let (mut solo, mut under) = (None, None);
-        let effects = fader.strip().map(|s| self.effect_buttons(s, name, cx));
+        let options = fader.strip().map(|s| self.options(s, name, cx));
         match fader {
             Fader::Input(i) => {
                 let sources = self.layout.input(i).map(|i| i.sources.as_slice()).unwrap_or_default();
@@ -527,10 +540,10 @@ impl Mixer {
             Some(menu) if Some(menu.list) == under => Some((6., 132., self.list(menu, cx))),
             // beside it, so that its fader and buttons stay visible
             Some(Menu { list: List::Effects(s), focus, .. }) if Some(*s) == fader.strip() => {
-                Some((STRIP_WIDTH + 4., 268., self.panel(*s, name, focus, cx)))
+                Some((STRIP_WIDTH + 4., 180., self.panel(*s, name, focus, cx)))
             }
             Some(Menu { list: List::Plugins(f), focus, .. }) if *f == fader => {
-                Some((STRIP_WIDTH + 4., 320., self.plugin_panel(fader, name, focus, cx)))
+                Some((STRIP_WIDTH + 4., 180., self.plugin_panel(fader, name, focus, cx)))
             }
             Some(Menu { list: List::Matrix(f), focus, .. }) if *f == fader => {
                 Some((STRIP_WIDTH + 4., 180., self.matrix_panel(fader, name, focus, cx)))
@@ -590,16 +603,7 @@ impl Mixer {
                     )
                     .child(div().flex_none().h(px(14.)).line_height(px(14.)).text_size(px(11.)).child(shown))
                     .child(div().flex().flex_none().gap(px(6.)).child(mute).children(solo))
-                    .children(effects)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_none()
-                            .gap(px(5.))
-                            .child(self.plugin_button(fader, name, cx))
-                            .children(self.insert_button(fader, name, cx))
-                            .child(self.matrix_button(fader, name, cx)),
-                    )
+                    .children(options)
                     .child(div().flex_none().h(px(1.)).bg(rgb(LINE)))
                     .child(below),
             )

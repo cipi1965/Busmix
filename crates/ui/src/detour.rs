@@ -31,29 +31,13 @@ impl Mixer {
         };
         (!slot.unused).then_some(slot)
     }
-    fn end_problem(&self, end: Fader) -> Option<&String> {
+    pub fn end_problem(&self, end: Fader) -> Option<&String> {
         self.end_status(end).and_then(|s| s.problem.as_ref())
     }
 
-    /// The button on a strip: whether its insert is on, and works.
-    pub fn insert_button(&self, fader: Fader, name: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let strip = fader.strip()?;
-        let on = strip.detour(self.controls()).on.load(Relaxed) && !self.detour(strip).is_empty();
-        let wrong = [Fader::Send(strip), Fader::Return(strip)].into_iter().any(|e| self.end_problem(e).is_some());
-        let (colours, more) = match () {
-            _ if self.layout.channels(strip) > 2 => ((BUTTON, OFF), ", only with 2 channels"),
-            _ if on && wrong => (SOLOED, ", on, needs a look"),
-            _ if on => (LIT, ", on"),
-            _ => ((BUTTON, SECONDARY), ""),
-        };
-        let press = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
-            this.open_menu(List::Insert(strip), window, cx)
-        };
-        let label = format!("{name}: insert{more}");
-        Some(
-            self.panel_button(format!("insert-{}", fader.key()), "Insert", label, colours, press, cx)
-                .into_any_element(),
-        )
+    /// Whether a strip's insert is on, and goes somewhere
+    pub fn has_insert(&self, strip: Strip) -> bool {
+        strip.detour(self.controls()).on.load(Relaxed) && !self.detour(strip).is_empty()
     }
 
     /// From a list of an insert back to its panel. False if none is open.
@@ -201,11 +185,12 @@ impl Mixer {
     }
 
     pub fn insert_panel(&self, strip: Strip, name: &str, focus: &FocusHandle, cx: &mut Context<Self>) -> AnyElement {
-        let title = format!("Insert of {name}");
+        let title = name.to_owned();
+        let tabs = self.options_head(strip, List::Insert(strip), cx);
         if self.layout.channels(strip) > 2 {
             let words = "An insert works on strips with 2 channels, and this one has more. It rests until then.";
             let words = text(11., SECONDARY).w(px(WIDTH)).px(px(15.)).pb(px(14.)).line_height(px(13.)).child(words);
-            return self.channel_frame("insert", title, focus, None, vec![words.into_any_element()], cx);
+            return self.channel_frame("insert", title, focus, None, vec![tabs, words.into_any_element()], cx);
         }
         let controls = strip.detour(self.controls());
         let (place, on, silent) = (self.detour(strip), controls.on.load(Relaxed), controls.silent.load(Relaxed));
@@ -213,7 +198,8 @@ impl Mixer {
             strip.detour(this.controls()).on.store(!on, Relaxed);
             cx.notify();
         };
-        let switch = drawn_switch(self.pressable("insert-on".into(), Role::Switch, title.clone(), turn, cx), on);
+        let switch =
+            drawn_switch(self.pressable("insert-on".into(), Role::Switch, format!("Insert of {name}"), turn, cx), on);
         let through = move |this: &mut Self, daw: bool| {
             let place = DetourPlace { daw, ..this.session.layout().detour(strip).cloned().unwrap_or_default() };
             this.problem = this.session.set_detour(strip, place).err();
@@ -259,7 +245,7 @@ impl Mixer {
             title,
             focus,
             Some(switch.into_any_element()),
-            vec![content.into_any_element()],
+            vec![tabs, content.into_any_element()],
             cx,
         )
     }

@@ -10,8 +10,8 @@ use busmix_io::engine::{Cell, Matrix};
 use busmix_io::{From, Goes, SlotStatus, Strip};
 use gpui::{
     AccessibleAction, AnyElement, Background, ClickEvent, Context, Div, FocusHandle, KeyDownEvent, MouseButton,
-    MouseDownEvent, Role, SharedString, Stateful, Toggled, Window, anchored, deferred, div, linear_color_stop,
-    linear_gradient, prelude::*, px, rgb,
+    MouseDownEvent, Role, SharedString, Toggled, Window, anchored, deferred, div, linear_color_stop, linear_gradient,
+    prelude::*, px, rgb,
 };
 
 /// A crossing's width, which is also the length of its volume
@@ -76,53 +76,6 @@ impl Mixer {
         let buses = self.matrix_buses(from);
         let chosen = buses.iter().find(|b| Some(b.0) == self.matrix_to);
         chosen.or(buses.first()).map(|b| b.0)
-    }
-
-    pub fn matrix_button(&self, fader: Fader, name: &str, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let controls = self.controls();
-        let routes = fader.routes(controls);
-        let changed = routes.is_some_and(|r| self.layout.buses.iter().any(|b| r.grid(b.index).is_some()));
-        let label = format!("{name}: which channels go where{}", if changed { ", changed" } else { "" });
-        let press = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
-            this.matrix_to = None;
-            this.open_menu(List::Matrix(fader), window, cx)
-        };
-        self.panel_button(
-            format!("matrix-{}", fader.key()),
-            "Matrix",
-            label,
-            if changed { LIT } else { (BUTTON, SECONDARY) },
-            press,
-            cx,
-        )
-    }
-
-    /// One that opens a panel. Three share the width of a strip.
-    pub fn panel_button(
-        &self,
-        id: String,
-        text: impl Into<SharedString>,
-        label: String,
-        (back, front): (u32, u32),
-        press: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        self.pressable(id, Role::Button, label, press, cx)
-            .flex_1()
-            .min_w_0()
-            .h(px(24.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(4.))
-            .border_1()
-            .border_color(rgb(back))
-            .focus_visible(|s| s.border_color(rgb(TEXT)))
-            .hover(|s| s.opacity(0.85))
-            .bg(rgb(back))
-            .text_color(rgb(front))
-            .text_size(px(11.))
-            .child(text.into())
     }
 
     pub fn open_matrix(&mut self, from: Fader, to: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -321,11 +274,13 @@ impl Mixer {
     }
 
     pub fn matrix_panel(&self, from: Fader, name: &str, focus: &FocusHandle, cx: &mut Context<Self>) -> AnyElement {
-        let title = format!("Channels of {name}");
+        let title = name.to_owned();
+        let tabs_of = |cx: &mut Context<Self>| from.strip().map(|s| self.options_head(s, List::Matrix(from), cx));
         let (Some(to), Some(routes)) = (self.matrix_bus(from), from.routes(self.controls())) else {
             let text = "It goes to no bus yet. Turn one on beside its fader first.";
             let text = div().px(px(15.)).pb(px(14.)).w(px(260.)).text_size(px(11.)).line_height(px(13.)).child(text);
-            let content = vec![text.text_color(rgb(SECONDARY)).into_any_element()];
+            let mut content: Vec<_> = tabs_of(cx).into_iter().collect();
+            content.push(text.text_color(rgb(SECONDARY)).into_any_element());
             return self.channel_frame("matrix", title, focus, None, content, cx);
         };
         let changed = routes.grid(to).is_some();
@@ -390,7 +345,7 @@ impl Mixer {
             .collect();
         let bus = bus.map_or(String::new(), |b| b.1.clone());
         let width = (SIDE + columns as f32 * STEP.0 + 12.).max(200.);
-        let content = vec![
+        let content = [
             div()
                 .px(px(15.))
                 .pb(px(12.))
@@ -417,6 +372,7 @@ impl Mixer {
                 .children(lines)
                 .into_any_element(),
         ];
+        let content = tabs_of(cx).into_iter().chain(content).collect();
         self.channel_frame("matrix", title, focus, Some(reset.into_any_element()), content, cx)
     }
 

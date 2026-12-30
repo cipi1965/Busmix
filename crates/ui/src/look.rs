@@ -31,7 +31,7 @@ pub const KNOB: u32 = 0xd5d8dd;
 pub const STRIP_WIDTH: f32 = 156.0;
 pub const STRIP_HEIGHT: f32 = 540.0;
 /// The length of a fader's path
-pub const TRAVEL: f32 = 239.0;
+pub const TRAVEL: f32 = 267.0;
 pub const KNOB_HEIGHT: f32 = 24.0;
 /// What can't be chosen now
 pub const OFF: u32 = 0x6b707b;
@@ -39,6 +39,6 @@ pub const OFF: u32 = 0x6b707b;
 pub const LIT: (u32, u32) = (0xd5d8dd, 0x17181b);
 
 /// The width of a route's button, which is also the length of its volume
-pub const ROUTE_WIDTH: f32 = 76.0;
+pub const ROUTE_WIDTH: f32 = 72.0;
 /// The length of a source's volume
 pub const VOLUME: f32 = 44.0;

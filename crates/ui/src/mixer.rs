@@ -1,7 +1,7 @@
 //! The window: what it knows and does. How it looks is in `strips`.
 
 use crate::choices::Act;
-use crate::effects::{Band, Dial, Reach, Shown};
+use crate::effects::{Band, Dial, MOST, Reach, Shown};
 use crate::field::{Ended, Field};
 use crate::login::{self, Login};
 use crate::look::ROUTE_WIDTH;
@@ -207,6 +207,8 @@ pub struct Mixer {
     pub problem: Option<String>,
     /// Shown on each meter, in dB
     pub meters: Vec<[f32; CHANNELS]>,
+    /// How much the compressors turn down, in dB, inputs first
+    pub reductions: Vec<f32>,
     pub drag: Option<Drag>,
     /// Whether the mouse moved a route's level since it was pressed. Then letting go is no click.
     pub dragged: bool,
@@ -325,6 +327,7 @@ impl Mixer {
             save_problem: None,
             problem: None,
             meters: vec![[Level::MIN_DB; CHANNELS]; INPUTS + BUSES],
+            reductions: vec![0.0; INPUTS + BUSES],
             drag: None,
             dragged: false,
             shown: Shown::default(),
@@ -738,6 +741,10 @@ impl Mixer {
             let peak = controls.sources[source].take_peaks().into_iter().fold(0.0, f32::max);
             self.ends[0] = (20.0 * peak.log10()).max(self.ends[0] - fall).clamp(Level::MIN_DB, Level::MAX_DB);
         }
+        let effects = controls.inputs.iter().map(|s| &s.effects).chain(controls.buses.iter().map(|b| &b.effects));
+        for (shown, effects) in self.reductions.iter_mut().zip(effects) {
+            *shown = effects.compressor.take_reduction().max(*shown - fall).clamp(0.0, MOST);
+        }
         let levels = controls.inputs.iter().map(|s| &s.level).chain(controls.buses.iter().map(|b| &b.level));
         for (shown, level) in self.meters.iter_mut().zip(levels) {
             for (shown, peak) in shown.iter_mut().zip(level.take_peaks()) {
@@ -752,6 +759,13 @@ impl Mixer {
             return Some(40);
         }
         self.session.device_volume(bus)
+    }
+    /// How much a strip's compressor turns down, in dB
+    pub fn reduction(&self, strip: Strip) -> f32 {
+        match strip {
+            Strip::Input(i) => self.reductions[i],
+            Strip::Bus(b) => self.reductions[INPUTS + b],
+        }
     }
     pub fn meter(&self, fader: Fader) -> [f32; CHANNELS] {
         match fader {
@@ -876,7 +890,7 @@ impl Mixer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use busmix_io::Crossing;
+    use busmix_io::{Crossing, DetourPlace};
     use gpui::{Modifiers, TestAppContext, VisualTestContext, point, size};
 
     /// Buses that need no device: `a` and `b` are virtual, and `out`'s device doesn't exist.
@@ -918,6 +932,11 @@ mod tests {
         let bounds = cx.debug_bounds(name).unwrap_or_else(|| panic!("no {name}"));
         cx.simulate_click(bounds.center(), Modifiers::none());
         cx.run_until_parked();
+    }
+    /// Opens a strip's panel at one of its tabs.
+    fn tab(cx: &mut VisualTestContext, options: &'static str, tab: &'static str) {
+        click(cx, options);
+        click(cx, tab);
     }
     fn read<T>(view: &Entity<Mixer>, cx: &mut VisualTestContext, f: impl FnOnce(&Mixer) -> T) -> T {
         view.read_with(cx, |m, _| f(m))
@@ -1051,8 +1070,8 @@ mod tests {
         let detour = |cx: &mut VisualTestContext| config(&view, cx).inputs[0].detour.clone();
         let list = |cx: &mut VisualTestContext| read(&view, cx, |m| m.menu.as_ref().map(|m| m.list));
         let strip = Strip::Input(0);
-        assert!(cx.debug_bounds("insert-bus-1").is_some(), "buses have one too");
-        click(cx, "insert-input-0");
+        assert!(cx.debug_bounds("options-bus-1").is_some(), "buses have one too");
+        tab(cx, "options-input-0", "tab-insert");
         assert_eq!(list(cx), Some(List::Insert(strip)));
         click(cx, "insert-daw");
         click(cx, "insert-silent");
@@ -1099,7 +1118,7 @@ mod tests {
         // with more channels it only says why it rests
         view.update(cx, |m, _| m.session.set_channels(strip, 4)).unwrap();
         cx.run_until_parked();
-        click(cx, "insert-input-0");
+        tab(cx, "options-input-0", "tab-insert");
         cx.run_until_parked();
         assert!(cx.debug_bounds("insert-daw").is_none());
     }
@@ -1350,6 +1369,69 @@ mod tests {
 
     #[gpui::test]
     #[cfg_attr(not(debug_assertions), ignore = "GPUI knows where things are only in debug builds")]
+    fn badges_say_what_is_in_use_and_open_it(cx: &mut TestAppContext) {
+        let (view, cx) = open(None, cx);
+        let shown = |cx: &mut VisualTestContext| read(&view, cx, |m| m.menu.as_ref().map(|m| m.list));
+        let strip = Strip::Input(0);
+        read(&view, cx, |m| {
+            let effects = strip.effects(m.controls());
+            let mine = [&effects.noise.on, &effects.gate.on, &effects.equalizer.on];
+            mine.iter().chain(&[&effects.compressor.on, &effects.ducking.on]).for_each(|on| on.store(true, Relaxed));
+            let place = DetourPlace { output: Some("nothing".into()), ..Default::default() };
+            m.session.set_detour(strip, place).unwrap();
+            strip.detour(m.controls()).on.store(true, Relaxed);
+        });
+        view.update(cx, |m, cx| {
+            m.set_cell(Fader::Input(0), End::Bus(1), (0, 1), Cell { on: true, db: -6.0 });
+            m.update();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        // all of an input fit below the button, but for plugins, which there are none of
+        let line = cx.debug_bounds("options-input-0").unwrap();
+        let names =
+            ["badge-noise-input-0", "badge-gate-input-0", "badge-equalizer-input-0", "badge-compressor-input-0"];
+        let more = ["badge-insert-input-0", "badge-ducking-input-0", "badge-matrix-input-0"];
+        for name in names.into_iter().chain(more) {
+            let badge = cx.debug_bounds(name).unwrap_or_else(|| panic!("no {name}"));
+            assert!(badge.top() > line.bottom() && badge.bottom() <= line.bottom() + px(35.), "{name}: {badge:?}");
+            assert!(badge.left() >= line.left() && badge.right() <= line.right(), "{name}: {badge:?}");
+        }
+        assert!(cx.debug_bounds("badge-plugins-input-0").is_none() && cx.debug_bounds("badge-limiter-bus-0").is_none());
+        click(cx, "badge-gate-input-0");
+        assert_eq!(shown(cx), Some(List::Effects(strip)));
+        for (name, list) in [
+            ("tab-matrix", List::Matrix(Fader::Input(0))),
+            ("tab-plugins", List::Plugins(Fader::Input(0))),
+            ("tab-insert", List::Insert(strip)),
+            ("tab-effects", List::Effects(strip)),
+        ] {
+            click(cx, name);
+            assert_eq!(shown(cx), Some(list));
+        }
+        cx.simulate_keystrokes("escape");
+        assert_eq!(shown(cx), None);
+        click(cx, "badge-matrix-input-0");
+        assert_eq!(shown(cx), Some(List::Matrix(Fader::Input(0))));
+        cx.simulate_keystrokes("escape");
+        // that device isn't there, which takes a moment to find out, so the insert is what Options opens
+        for _ in 0..100 {
+            std::thread::sleep(Duration::from_millis(50));
+            let found = view.update(cx, |m, cx| {
+                m.update();
+                cx.notify();
+                m.end_problem(Fader::Send(strip)).is_some()
+            });
+            if found {
+                break;
+            }
+        }
+        click(cx, "options-input-0");
+        assert_eq!(shown(cx), Some(List::Insert(strip)));
+    }
+
+    #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "GPUI knows where things are only in debug builds")]
     fn effects_are_set_in_their_panel(cx: &mut TestAppContext) {
         let (view, cx) = open(None, cx);
         let drag = |cx: &mut VisualTestContext, name: &'static str, x: f32, y: f32| {
@@ -1361,8 +1443,8 @@ mod tests {
             cx.run_until_parked();
         };
         let input = |cx: &mut VisualTestContext| config(&view, cx).inputs.swap_remove(0);
-        assert!(cx.debug_bounds("effects-gate-0").is_some());
-        click(cx, "effects-gate-0");
+        assert!(cx.debug_bounds("badge-gate-input-0").is_none());
+        click(cx, "options-input-0");
         assert!(!input(cx).gate.on, "opening the panel changes nothing");
         ["switch-gate", "switch-equalizer", "switch-compressor"].into_iter().for_each(|s| click(cx, s));
         let now = input(cx);
@@ -1474,14 +1556,13 @@ mod tests {
         cx.simulate_keystrokes("escape");
         assert!(read(&view, cx, |m| m.menu.is_none()));
         // the panel is gone, and its places are free again
-        click(cx, "effects-equalizer-0");
+        click(cx, "options-input-0");
         click(cx, "effects-close");
         assert!(read(&view, cx, |m| m.menu.is_none()));
 
         // a bus has a limiter instead of the gate
         let bus = |cx: &mut VisualTestContext| config(&view, cx).buses.swap_remove(0);
-        assert!(cx.debug_bounds("effects-gate-bus-0").is_none());
-        click(cx, "effects-limiter-bus-0");
+        click(cx, "options-bus-0");
         assert!(cx.debug_bounds("switch-gate").is_none() && cx.debug_bounds("switch-noise").is_none());
         assert!(cx.debug_bounds("ducking-listens").is_some() && cx.debug_bounds("ducking-acts").is_none());
         ["switch-equalizer", "switch-compressor", "switch-limiter"].into_iter().for_each(|s| click(cx, s));
@@ -1578,7 +1659,11 @@ mod tests {
         let list = |cx: &mut VisualTestContext| read(&view, cx, |m| m.menu.as_ref().map(|m| m.list));
         let (ours, picker) = (Some(List::Plugins(Fader::Input(0))), Some(List::Picker(Fader::Input(0))));
         for name in ["one", "two", "three"] {
-            click(cx, if name == "one" { "plugins-input-0" } else { "add-plugin" });
+            if name == "one" {
+                tab(cx, "options-input-0", "tab-plugins");
+            } else {
+                click(cx, "add-plugin");
+            }
             if name == "one" {
                 click(cx, "add-plugin");
             }
@@ -1624,7 +1709,7 @@ mod tests {
         cx.simulate_keystrokes("escape");
         assert_eq!(list(cx), None);
         // buses have them too, and a click beside closes all
-        click(cx, "plugins-bus-1");
+        tab(cx, "options-bus-1", "tab-plugins");
         click(cx, "add-plugin");
         click(cx, "mute-input-0");
         assert_eq!(list(cx), None);
@@ -1644,12 +1729,12 @@ mod tests {
         assert_eq!((config(&view, cx).inputs[0].channels, list(cx)), (6, Some(List::Strip(tone))));
         cx.simulate_keystrokes("escape");
         // plugins don't work there, and it says so instead of offering them
-        click(cx, "plugins-input-0");
+        tab(cx, "options-input-0", "tab-plugins");
         assert!(cx.debug_bounds("add-plugin").is_none());
         click(cx, "plugins-close");
 
         // the panel shows the bus it goes to, with the surround fold as nothing was changed
-        click(cx, "matrix-input-0");
+        tab(cx, "options-input-0", "tab-matrix");
         assert_eq!(list(cx), Some(List::Matrix(tone)));
         assert!(cx.debug_bounds("cell-6-2").is_some());
         assert!(cx.debug_bounds("cell-7-1").is_none() && cx.debug_bounds("cell-1-3").is_none());
@@ -1698,7 +1783,7 @@ mod tests {
         click(cx, "matrix-to-1");
         click(cx, "matrix-close");
         // one that goes nowhere has nothing to show
-        click(cx, "matrix-bus-2");
+        tab(cx, "options-bus-2", "tab-matrix");
         assert!(cx.debug_bounds("cell-1-1").is_none());
         cx.simulate_keystrokes("escape");
         // a grid that no longer fits is as at first

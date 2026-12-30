@@ -6,6 +6,13 @@ to = ["mic", "rec"]
 levels = { rec = -6.0 }
 source = [{ from = { device = "UMC202 HD" }, channels = [1] }]
 gate = { on = true }
+noise = { on = true }
+equalizer = { on = true }
+compressor = { on = true }
+ducking = { on = true }
+plugin = [{ kind = "vst3", id = "00", name = "Far away" }]
+insert = { output = "UMC404 HD", input = "UMC404 HD" }
+grids = { rec = [[1, 1, -6.0]] }
 [[input]]
 id = "i2"
 name = "Guitar"

@@ -33,7 +33,7 @@ A virtual audio mixer for macOS and Windows. Inputs and buses are added, renamed
 | `crates/remote` | Remote control over WebSocket, for Bitfocus Companion and others. `PROTOCOL.md` describes it. |
 | `crates/sendspin` | The Sendspin protocol: a device that servers find in the network, pair with, and play to or record. |
 | `crates/cli` | `busmix`, which runs a mixer from a file. See `examples/`. |
-| `crates/ui` | `busmix-ui`, the window, with GPUI. The design is `Busmix.figcraft`, pages "Version 2 - dynamic", "Mac app", "Effects", "Sound settings", "Plugins", "Route volumes", "Remote control", "Channels and ASIO", "Output matrix", "Insert", "Sendspin", "Open at login", "Device volume" and "Ducking and noise removal". `app` has what makes it a Mac app. |
+| `crates/ui` | `busmix-ui`, the window, with GPUI. The design is `Busmix.figcraft`, pages "Version 2 - dynamic", "Mac app", "Effects", "Sound settings", "Plugins", "Route volumes", "Remote control", "Channels and ASIO", "Output matrix", "Insert", "Sendspin", "Open at login", "Device volume", "Ducking and noise removal" and "Simpler strips". `app` has what makes it a Mac app. |
 
 The main output is the clock: its audio callback runs the engine. It's the chosen physical bus or, without a choice or
 while that one isn't connected, the first with a connected device. Every other device is joined by a `link`,

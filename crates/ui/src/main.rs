@@ -20,6 +20,7 @@ mod login;
 mod look;
 mod menubar;
 mod mixer;
+mod options;
 #[cfg(feature = "pictures")]
 mod pictures;
 mod plugins;

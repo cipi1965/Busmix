@@ -16,8 +16,8 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 const SIDE: f32 = 180.0;
 const GRAPH: [f32; 2] = [340.0, 140.0];
 pub const CROSS: &[&[(f32, f32)]] = &[&[(0.0, 0.0), (1.0, 1.0)], &[(1.0, 0.0), (0.0, 1.0)]];
-/// The reduction that fills the compressor's meter, in dB
-const MOST: f32 = 24.0;
+/// The reduction that fills the compressor's meters, in dB
+pub const MOST: f32 = 24.0;
 
 /// A setting with a slider.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -304,8 +304,6 @@ impl Band {
 /// What the panel's meters show, in dB.
 pub struct Shown {
     level: f32,
-    /// By the compressor
-    reduction: f32,
     /// By the limiter
     limited: f32,
     /// Of the inputs that ducking listens to
@@ -313,7 +311,7 @@ pub struct Shown {
 }
 impl Default for Shown {
     fn default() -> Self {
-        Self { level: -80.0, reduction: 0.0, limited: 0.0, heard: -80.0 }
+        Self { level: -80.0, limited: 0.0, heard: -80.0 }
     }
 }
 impl Shown {
@@ -321,13 +319,12 @@ impl Shown {
         let level = |peak: f32, before: f32| (20.0 * peak.log10()).max(before - fall).clamp(-80.0, 0.0);
         self.level = level(e.take_peak(), self.level);
         self.heard = level(e.ducking.take_level(), self.heard);
-        self.reduction = e.compressor.take_reduction().max(self.reduction - fall).clamp(0.0, MOST);
         self.limited = e.limiter.take_reduction().max(self.limited - fall).clamp(0.0, MOST);
     }
 }
 
 #[derive(Clone, Copy)]
-enum Effect {
+pub enum Effect {
     Noise,
     Gate,
     Equalizer,
@@ -336,17 +333,15 @@ enum Effect {
     Limiter,
 }
 impl Effect {
-    /// The rows of buttons on a strip, in the order the sound goes through them
-    fn rows(strip: Strip) -> [&'static [Effect]; 2] {
+    /// Those of a strip, in the order the sound goes through them
+    pub fn all(strip: Strip) -> &'static [Effect] {
         match strip {
-            Strip::Input(_) => {
-                [&[Effect::Noise, Effect::Gate, Effect::Equalizer], &[Effect::Compressor, Effect::Ducking]]
-            }
-            Strip::Bus(_) => [&[Effect::Equalizer, Effect::Compressor], &[Effect::Ducking, Effect::Limiter]],
+            Strip::Input(_) => &[Effect::Noise, Effect::Gate, Effect::Equalizer, Effect::Compressor, Effect::Ducking],
+            Strip::Bus(_) => &[Effect::Equalizer, Effect::Compressor, Effect::Ducking, Effect::Limiter],
         }
     }
     /// For element IDs, on a button, and in full
-    fn names(self) -> (&'static str, &'static str, &'static str) {
+    pub fn names(self) -> (&'static str, &'static str, &'static str) {
         match self {
             Effect::Noise => ("noise", "Noise", "Noise removal"),
             Effect::Gate => ("gate", "Gate", "Gate"),
@@ -356,7 +351,7 @@ impl Effect {
             Effect::Limiter => ("limiter", "Limit", "Limiter"),
         }
     }
-    fn on(self, e: &Effects) -> &AtomicBool {
+    pub fn on(self, e: &Effects) -> &AtomicBool {
         match self {
             Effect::Noise => &e.noise.on,
             Effect::Gate => &e.gate.on,
@@ -427,40 +422,6 @@ pub fn drawn_switch(what: Stateful<Div>, on: bool) -> Stateful<Div> {
 impl Mixer {
     fn effects(&self, strip: Strip) -> &Effects {
         strip.effects(self.controls())
-    }
-
-    /// The buttons on a strip. They show what's on, and open the panel.
-    pub fn effect_buttons(&self, strip: Strip, name: &str, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let place = match strip {
-            Strip::Input(i) => i.to_string(),
-            Strip::Bus(b) => format!("bus-{b}"),
-        };
-        let mut button = |effect: Effect| {
-            let (id, short, long) = effect.names();
-            let on = effect.on(self.effects(strip)).load(Relaxed);
-            let (back, front) = if on { LIT } else { (BUTTON, SECONDARY) };
-            let label = format!("{name}: {long}, {}. Opens the effects", if on { "on" } else { "off" });
-            let press = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
-                this.open_menu(List::Effects(strip), window, cx)
-            };
-            self.pressable(format!("effects-{id}-{place}"), Role::Button, label, press, cx)
-                .flex_1()
-                .h(px(24.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(4.))
-                .border_1()
-                .border_color(rgb(back))
-                .focus_visible(|s| s.border_color(rgb(TEXT)))
-                .hover(|s| s.opacity(0.85))
-                .bg(rgb(back))
-                .text_color(rgb(front))
-                .text_size(px(11.))
-                .child(short)
-        };
-        let rows = Effect::rows(strip).map(|row| div().flex().gap(px(5.)).children(row.iter().map(|e| button(*e))));
-        div().flex().flex_col().flex_none().gap(px(5.)).children(rows)
     }
 
     fn change(&mut self, strip: Strip, cx: &mut Context<Self>, change: impl FnOnce(&Effects)) {
@@ -967,20 +928,14 @@ impl Mixer {
             .items_center()
             .gap(px(12.))
             .text_size(px(13.))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(format!("Effects of {name}")),
-            )
+            .child(div().flex_1().min_w_0().truncate().font_weight(gpui::FontWeight::SEMIBOLD).child(name.to_owned()))
             .child(link(self.pressable("effects-reset".into(), Role::Button, "Reset".into(), reset, cx)).child("Reset"))
             .child(
                 link(self.pressable("effects-close".into(), Role::Button, "Close".into(), Self::close_menu, cx))
                     .p(px(3.))
                     .child(icon(9., SECONDARY, CROSS)),
             );
+        let tabs = self.option_tabs(strip, List::Effects(strip), cx);
         let bands = Band::ALL.map(|band| self.band_button(strip, band, cx));
         let dials = self.band.dials();
         let gap = 17.0;
@@ -997,7 +952,7 @@ impl Mixer {
             .child(div().mt(px(10.)).child(self.band_head(strip, cx)))
             .child(div().mt(px(10.)).flex().gap(px(gap)).children(dials));
         let compressor = [Dial::Threshold, Dial::Ratio, Dial::Attack, Dial::Release, Dial::Makeup];
-        let compressor = side(Effect::Compressor, reduction(self.shown.reduction), None, &compressor, cx);
+        let compressor = side(Effect::Compressor, reduction(self.reduction(strip)), None, &compressor, cx);
         let reaches: &[Reach] = match strip {
             Strip::Input(_) => &[Reach::Listens, Reach::Acts],
             Strip::Bus(_) => &[Reach::Listens],
@@ -1039,7 +994,7 @@ impl Mixer {
             .tab_stop(true)
             .occlude()
             .w(px((986.0f32).min(self.room - 16.0)))
-            .h(px(if matches!(strip, Strip::Input(_)) { 348. } else { 334. }))
+            .h(px(if matches!(strip, Strip::Input(_)) { 382. } else { 368. }))
             .p(px(16.))
             .pt(px(12.))
             .flex()
@@ -1051,7 +1006,7 @@ impl Mixer {
             .shadow_lg()
             .bg(rgb(POPUP))
             .text_color(rgb(TEXT))
-            .child(title)
+            .child(div().flex_none().flex().flex_col().gap(px(12.)).child(title).child(tabs))
             .child(columns);
         deferred(anchored().snap_to_window_with_margin(px(8.)).child(panel)).with_priority(2).into_any_element()
     }
