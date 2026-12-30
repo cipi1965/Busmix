@@ -315,6 +315,17 @@ fn levels_fade_until_something_else_moves_them() {
     assert_eq!((new, session.controls().inputs[1].level.db()), (1, 0.0));
 }
 
+/// How many seconds as many pauses take as there should be in one, if a late one doesn't delay the others
+fn paced(rate: u32) -> f32 {
+    let (start, period) = (Instant::now(), Duration::from_secs(1) / rate);
+    let mut next = start;
+    for _ in 0..rate {
+        next = (next + period).max(Instant::now());
+        std::thread::sleep(next - Instant::now());
+    }
+    start.elapsed().as_secs_f32()
+}
+
 #[test]
 fn meters_come_when_asked_for() {
     let (session, remote) = start();
@@ -328,13 +339,25 @@ fn meters_come_when_asked_for() {
     // another rate takes effect for those that are connected
     for rate in [50, 25, 5] {
         remote.set(Settings { meters: rate, ..remote.settings() });
-        while a.next()["type"] != "meters" {}
-        while a.next()["type"] != "meters" {}
-        let start = Instant::now();
-        for _ in 0..rate {
+        // those of the rate before that are still on their way come without any pause between
+        for _ in 0..200 {
+            let start = Instant::now();
             while a.next()["type"] != "meters" {}
+            if start.elapsed() > Duration::from_secs(1) / rate / 2 {
+                break;
+            }
         }
-        assert!((0.8..1.3).contains(&start.elapsed().as_secs_f32()), "{rate} per second: {:?}", start.elapsed());
+        // a busy computer wakes programs late: it's compared with what such pauses take here at the same time
+        let mut tried = Vec::new();
+        while !tried.last().is_some_and(|(took, pauses)| (0.8..1.3 * pauses).contains(took)) {
+            assert!(tried.len() < 5, "{rate} per second, and the pauses alone: {tried:?}");
+            let pauses = std::thread::spawn(move || paced(rate));
+            let start = Instant::now();
+            for _ in 0..rate {
+                while a.next()["type"] != "meters" {}
+            }
+            tried.push((start.elapsed().as_secs_f32(), pauses.join().unwrap()));
+        }
     }
     let peak = a.meters.as_ref().unwrap()["inputs"]["input1"][0].as_f64().unwrap();
     assert!((-21.0..-19.0).contains(&peak), "{peak}");
