@@ -273,15 +273,12 @@ impl Mixer {
         div().w(px(SIDE - 15.)).h(px(STEP.1)).flex_none().flex().items_center().gap(px(6.)).child(number).child(level)
     }
 
-    pub fn matrix_panel(&self, from: Fader, name: &str, focus: &FocusHandle, cx: &mut Context<Self>) -> AnyElement {
-        let title = name.to_owned();
-        let tabs_of = |cx: &mut Context<Self>| from.strip().map(|s| self.options_head(s, List::Matrix(from), cx));
+    /// The tab, and what's beside its name
+    pub fn matrix_panel(&self, from: Fader, cx: &mut Context<Self>) -> (Option<AnyElement>, AnyElement) {
         let (Some(to), Some(routes)) = (self.matrix_bus(from), from.routes(self.controls())) else {
             let text = "It goes to no bus yet. Turn one on beside its fader first.";
             let text = div().px(px(15.)).pb(px(14.)).w(px(260.)).text_size(px(11.)).line_height(px(13.)).child(text);
-            let mut content: Vec<_> = tabs_of(cx).into_iter().collect();
-            content.push(text.text_color(rgb(SECONDARY)).into_any_element());
-            return self.channel_frame("matrix", title, focus, None, content, cx);
+            return (None, text.text_color(rgb(SECONDARY)).into_any_element());
         };
         let changed = routes.grid(to).is_some();
         let reset = self
@@ -372,8 +369,7 @@ impl Mixer {
                 .children(lines)
                 .into_any_element(),
         ];
-        let content = tabs_of(cx).into_iter().chain(content).collect();
-        self.channel_frame("matrix", title, focus, Some(reset.into_any_element()), content, cx)
+        (Some(reset.into_any_element()), div().children(content).into_any_element())
     }
 
     /// The status of what has a device, if it's one whose channels can be chosen.
@@ -456,7 +452,10 @@ impl Mixer {
             let text = small("It isn't connected now.").px(px(15.)).pb(px(14.)).w(px(300.));
             content.push(text.into_any_element());
         }
-        let mut rows = div().id("channel-rows").w(px(300.)).max_h(px(340.)).overflow_y_scroll().px(px(11.)).pb(px(12.));
+        // the window with an insert can be low
+        let low = matches!(fader, Fader::Send(_) | Fader::Return(_));
+        let most = if low { (f32::from(self.options_size.height) - 100.0).min(340.0) } else { 340.0 };
+        let mut rows = div().id("channel-rows").w(px(300.)).max_h(px(most)).overflow_y_scroll().px(px(11.)).pb(px(12.));
         for (title, all) in offers {
             let chips = all.into_iter().map(|channels| {
                 let (text, on) = (names(&channels), channels == using);

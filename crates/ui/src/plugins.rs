@@ -160,17 +160,16 @@ impl Mixer {
         fader.strip().is_some_and(|s| self.layout.channels(s) > 2)
     }
 
-    /// The frame both panels have.
+    /// The frame of the list to choose from.
     fn plugin_frame(
         &self,
         title: String,
         focus: &FocusHandle,
-        close: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
         content: Vec<AnyElement>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let cross = self
-            .pressable("plugins-close".into(), Role::Button, "Close".into(), close, cx)
+            .pressable("plugins-close".into(), Role::Button, "Close".into(), Self::leave_options, cx)
             .p(px(3.))
             .rounded(px(3.))
             .hover(|s| s.bg(rgb(HIGHLIGHT)))
@@ -207,10 +206,10 @@ impl Mixer {
         deferred(anchored().snap_to_window_with_margin(px(8.)).child(panel)).with_priority(2).into_any_element()
     }
 
-    pub fn plugin_panel(&self, fader: Fader, name: &str, focus: &FocusHandle, cx: &mut Context<Self>) -> AnyElement {
+    pub fn plugin_panel(&self, fader: Fader, name: &str, cx: &mut Context<Self>) -> AnyElement {
         let all = self.plugins_of(fader);
-        let tabs = fader.strip().map(|s| self.options_head(s, List::Plugins(fader), cx));
-        let mut content: Vec<AnyElement> = tabs.into_iter().collect();
+        let panel = div().w(px(WIDTH)).flex().flex_col();
+        let mut content: Vec<AnyElement> = vec![];
         if self.is_wide(fader) {
             let rest = match all.len() {
                 0 => String::new(),
@@ -220,7 +219,7 @@ impl Mixer {
             let text = format!("Plugins work on strips with 2 channels, and this one has more.{rest}");
             let text = div().px(px(15.)).pb(px(14.)).text_size(px(11.)).line_height(px(13.)).child(text);
             content.push(text.text_color(rgb(SECONDARY)).into_any_element());
-            return self.plugin_frame(name.to_owned(), focus, Self::close_menu, content, cx);
+            return panel.children(content).into_any_element();
         }
         if all.is_empty() {
             let after = if matches!(fader, Fader::Input(_)) { "after Gate, EQ and Comp, and " } else { "" };
@@ -229,11 +228,11 @@ impl Mixer {
                 div().px(px(15.)).pb(px(14.)).max_w(px(270.)).text_size(px(11.)).line_height(px(13.)).child(text);
             content.push(text.text_color(rgb(SECONDARY)).into_any_element());
         } else {
-            let rows = div().id("plugin-rows").px(px(5.)).pb(px(5.)).max_h(px(ROW * 8.0)).overflow_y_scroll();
+            let rows = div().id("plugin-rows").px(px(5.)).pb(px(5.));
             content
                 .push(rows.children(all.iter().enumerate().map(|(at, p)| self.plugin(at, p, cx))).into_any_element());
         }
-        content.push(line().into_any_element());
+        content.push(line().mx(px(15.)).into_any_element());
         let open = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
             this.open_menu(List::Picker(fader), window, cx)
         };
@@ -254,7 +253,7 @@ impl Mixer {
         let note = div().min_w_0().truncate().text_size(px(11.)).text_color(rgb(SECONDARY)).child(note);
         let foot = div().flex_none().h(px(41.)).pl(px(11.)).pr(px(15.)).flex().items_center().justify_between();
         content.push(foot.gap(px(12.)).child(add.flex_none()).child(note).into_any_element());
-        self.plugin_frame(name.to_owned(), focus, Self::close_menu, content, cx)
+        panel.children(content).into_any_element()
     }
 
     fn plugin(&self, at: usize, plugin: &PluginPlace, cx: &mut Context<Self>) -> AnyElement {
@@ -371,16 +370,11 @@ impl Mixer {
 
     /// Adds a plugin and goes back to the strip's list.
     pub fn pick(&mut self, plugin: &FoundPlugin, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(List::Picker(fader)) = self.menu.as_ref().map(|m| m.list) else { return };
+        let Some(List::Picker(fader)) = self.options.as_ref().map(|m| m.list) else { return };
         let Some(strip) = fader.strip() else { return };
         let added = self.session.add_plugin(strip, &Plugin::new(plugin));
         self.open_menu(List::Plugins(fader), window, cx);
         self.problem = added.err();
-    }
-    fn leave_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(List::Picker(fader)) = self.menu.as_ref().map(|m| m.list) {
-            self.open_menu(List::Plugins(fader), window, cx);
-        }
     }
 
     /// Keys while a plugin is chosen. False if it's for others.
@@ -393,7 +387,7 @@ impl Mixer {
         let usable = all.iter().filter(|c| matches!(c, Choice::Plugin(_))).count();
         let Some(picker) = &mut self.picker else { return false };
         match key {
-            "escape" => self.leave_picker(window, cx),
+            "escape" => self.leave_options(window, cx),
             // on a button, it's for that
             "enter" if searching => {
                 if let Some(Choice::Plugin(plugin)) = all.get(picker.marked) {
@@ -442,7 +436,8 @@ impl Mixer {
                 text.into_any_element()
             }
             None => {
-                let height = (choices.len() as f32 * CHOICE).min(CHOICE * 9.5);
+                let height =
+                    (choices.len() as f32 * CHOICE).min(CHOICE * 9.5).min(f32::from(self.options_size.height) - 175.0);
                 let (many, marked) = (choices.len(), picker.marked);
                 let rows = cx.processor(move |this: &mut Self, range: std::ops::Range<usize>, _, cx| {
                     let rows = range.filter_map(|i| Some((i, choices.get(i)?)));
@@ -472,7 +467,7 @@ impl Mixer {
             .child(div().text_size(px(11.)).text_color(rgb(SECONDARY)).child(state))
             .child(small(again, "Look again").when(found.looking.is_some(), |d| d.opacity(0.4)));
         let content = vec![field.into_any_element(), list, line().into_any_element(), foot.into_any_element()];
-        self.plugin_frame(format!("Add a plugin to {name}"), focus, Self::leave_picker, content, cx)
+        self.plugin_frame(format!("Add a plugin to {name}"), focus, content, cx)
     }
 
     fn choice(&self, choice: &Choice, marked: bool, cx: &mut Context<Self>) -> AnyElement {

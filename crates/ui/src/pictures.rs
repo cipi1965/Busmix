@@ -5,7 +5,7 @@ use crate::login;
 use crate::mixer::{End, Fader, List, Mixer};
 use busmix_io::engine::Cell;
 use busmix_io::{Config, DetourPlace, Paired, Session, Strip};
-use gpui::{AppContext, HeadlessAppContext, px, size};
+use gpui::{AppContext, Bounds, HeadlessAppContext, Point, WindowBounds, px, size};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
@@ -44,12 +44,15 @@ pub fn draw(folder: &Path) -> busmix_io::Result<()> {
         ("ducking-listens", Some(List::Effects(Strip::Input(1)))),
         ("ducking-acts", Some(List::Effects(Strip::Input(1)))),
         ("analyzer", Some(List::Analyzer(Strip::Input(1)))),
+        ("insert-list", Some(List::End(Fader::Return(Strip::Input(1))))),
         ("bus-effects", Some(List::Effects(Strip::Bus(0)))),
         ("plugins", Some(List::Plugins(Fader::Input(2)))),
         ("insert-missing", Some(List::Insert(Strip::Input(1)))),
         ("insert", Some(List::Insert(Strip::Input(1)))),
         ("insert-daw", Some(List::Insert(Strip::Input(1)))),
         ("insert-bus", Some(List::Insert(Strip::Bus(0)))),
+        ("analyzer-large", Some(List::Analyzer(Strip::Input(1)))),
+        ("effects-large", Some(List::Effects(Strip::Input(1)))),
         ("sendspin-code", Some(List::Sendspin(Strip::Input(4)))),
         ("sendspin", Some(List::Sendspin(Strip::Input(4)))),
         ("sendspin-bus", Some(List::Sendspin(Strip::Bus(0)))),
@@ -61,14 +64,28 @@ pub fn draw(folder: &Path) -> busmix_io::Result<()> {
         ("vban-menu", Some(List::Strip(Fader::Bus(1)))),
         ("vban-sources", Some(List::Sources(5))),
     ] {
+        let apart = list.is_some_and(|l| l.tab().is_some());
+        let resized = window.update(&mut cx, |mixer, _, cx| {
+            let room = size(px(1400.), px(760.));
+            let large = name.ends_with("-large").then(|| WindowBounds::Windowed(Bounds::new(Point::default(), room)));
+            if large != mixer.options_bounds {
+                mixer.close_options(cx);
+                mixer.options_bounds = large;
+            }
+        });
+        resized.map_err(|e| e.to_string())?;
+        cx.run_until_parked();
         // a list is where it belongs by the second frame
         for _ in 0..3 {
             let drawn = window.update(&mut cx, |mixer, window, cx| {
-                if mixer.menu.as_ref().map(|m| m.list) != list {
+                if !apart && mixer.menu.as_ref().map(|m| m.list) != list {
                     match list {
                         Some(list) => mixer.open_menu(list, window, cx),
                         None => mixer.close_menu(window, cx),
                     }
+                }
+                if apart && mixer.options.as_ref().map(|m| m.list) != list {
+                    list.into_iter().for_each(|list| mixer.open_menu(list, window, cx));
                 }
                 // devices that this computer doesn't have
                 mixer.pretend = match name {
@@ -128,7 +145,9 @@ pub fn draw(folder: &Path) -> busmix_io::Result<()> {
             drawn.map_err(|e| e.to_string())?;
             cx.run_until_parked();
         }
-        let picture = cx.capture_screenshot(window.into()).map_err(|e| e.to_string())?;
+        let options = window.update(&mut cx, |mixer, _, _| mixer.options_window).ok().flatten();
+        let shown = options.filter(|_| apart).unwrap_or(window.into());
+        let picture = cx.capture_screenshot(shown).map_err(|e| e.to_string())?;
         picture.save(folder.join(format!("{name}.png"))).map_err(|e| e.to_string())?;
     }
     Ok(())

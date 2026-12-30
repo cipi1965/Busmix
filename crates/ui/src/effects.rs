@@ -3,14 +3,14 @@
 
 use crate::analyzer::{paint_area, paint_line};
 use crate::look::*;
-use crate::mixer::{Held, List, Mixer};
+use crate::mixer::{Held, Mixer};
+use crate::options::{EDGE, link};
 use crate::strips::{DOWN, TICK, icon};
 use busmix_io::Strip;
 use busmix_io::engine::{Ducking, Effects, Equalizer, NoiseRemoval, Param, STEEPEST_SHELF};
 use gpui::{
-    AccessibleAction, AnyElement, Bounds, Context, Div, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, Rgba,
-    Role, ScrollEvent, SharedString, Stateful, Toggled, Window, anchored, canvas, deferred, div, point, prelude::*, px,
-    rgb,
+    AccessibleAction, AnyElement, Bounds, Context, Div, KeyDownEvent, MouseButton, MouseDownEvent, Rgba, Role,
+    ScrollEvent, SharedString, Stateful, Toggled, Window, anchored, canvas, deferred, div, point, prelude::*, px, rgb,
 };
 use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -19,6 +19,10 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 const OFF_POINT: u32 = 0x5b606b;
 const SIDE: f32 = 180.0;
 const GRAPH: [f32; 2] = [340.0, 140.0];
+/// What's below and over the graph
+const AROUND: f32 = 132.0;
+/// Between the columns
+const GAP: f32 = 24.0;
 /// The curve's points: two for each pixel, as the narrowest bells are only a few pixels wide
 const STEPS: usize = 680;
 pub const CROSS: &[&[(f32, f32)]] = &[&[(0.0, 0.0), (1.0, 1.0)], &[(1.0, 0.0), (0.0, 1.0)]];
@@ -680,7 +684,7 @@ impl Mixer {
     }
 
     fn graph(&self, strip: Strip, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let [width, height] = GRAPH;
+        let [width, height] = self.graph_size();
         let equalizer = &self.effects(strip).equalizer;
         let on = equalizer.on.load(Relaxed);
         let rate = self.layout.sound.rate as f32;
@@ -754,6 +758,7 @@ impl Mixer {
         let selector = id.clone();
         // larger than it looks, to be easy to take
         let side = 20.0;
+        let graph = self.graph_size();
         let point = div()
             .id(SharedString::from(id))
             .debug_selector(move || selector)
@@ -762,8 +767,8 @@ impl Mixer {
             .focusable()
             .tab_stop(true)
             .absolute()
-            .left(px(GRAPH[0] * x - side / 2.0))
-            .top(px(GRAPH[1] * (1.0 - y) - side / 2.0))
+            .left(px(graph[0] * x - side / 2.0))
+            .top(px(graph[1] * (1.0 - y) - side / 2.0))
             .size(px(side))
             .flex()
             .items_center()
@@ -781,7 +786,7 @@ impl Mixer {
                         return;
                     }
                     let place = band.place(&this.effects(strip).equalizer, this.layout.sound.rate);
-                    this.hold(Held::Point(strip, band), e.position, place, GRAPH);
+                    this.hold(Held::Point(strip, band), e.position, place, this.graph_size());
                     cx.notify();
                 }),
             )
@@ -925,7 +930,14 @@ impl Mixer {
             .child(drawn_switch(switch, on))
     }
 
-    pub fn panel(&self, strip: Strip, name: &str, focus: &FocusHandle, cx: &mut Context<Self>) -> AnyElement {
+    /// All the room that the other columns leave
+    pub fn graph_size(&self) -> [f32; 2] {
+        let [width, height] = self.options_room();
+        [(width - 3.0 * (SIDE + GAP)).max(GRAPH[0]), (height - AROUND).max(GRAPH[1])]
+    }
+
+    /// The tab, and what's beside its name
+    pub fn effects_panel(&self, strip: Strip, cx: &mut Context<Self>) -> (Option<AnyElement>, AnyElement) {
         let effects = self.effects(strip);
         // on the slider's scale, so that its knob is where the mark is
         let path = SIDE - 12.0;
@@ -961,35 +973,16 @@ impl Mixer {
         let reset = move |this: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
             this.change(strip, cx, Effects::reset);
         };
-        let link = |button: Stateful<Div>| {
-            button
-                .rounded(px(3.))
-                .text_size(px(11.))
-                .text_color(rgb(SECONDARY))
-                .hover(|s| s.text_color(rgb(TEXT)))
-                .focus_visible(|s| s.bg(rgb(HIGHLIGHT)))
-        };
-        let title = div()
-            .flex()
-            .items_center()
-            .gap(px(12.))
-            .text_size(px(13.))
-            .child(div().flex_1().min_w_0().truncate().font_weight(gpui::FontWeight::SEMIBOLD).child(name.to_owned()))
-            .child(link(self.pressable("effects-reset".into(), Role::Button, "Reset".into(), reset, cx)).child("Reset"))
-            .child(
-                link(self.pressable("effects-close".into(), Role::Button, "Close".into(), Self::close_menu, cx))
-                    .p(px(3.))
-                    .child(icon(9., SECONDARY, CROSS)),
-            );
-        let tabs = self.option_tabs(strip, List::Effects(strip), cx);
+        let reset = self.pressable("effects-reset".into(), Role::Button, "Reset".into(), reset, cx);
+        let reset = link(reset).child("Reset");
         let bands = Band::ALL.map(|band| self.band_button(strip, band, cx));
         let dials = self.band.dials();
         let gap = 17.0;
-        let width = (GRAPH[0] + gap) / dials.len() as f32 - gap;
+        let width = (self.graph_size()[0] + gap) / dials.len() as f32 - gap;
         let dials: Vec<_> = dials.into_iter().map(|d| self.dial(strip, d, width, cx).into_any_element()).collect();
         let equalizer = div()
             .flex_none()
-            .w(px(GRAPH[0]))
+            .w(px(self.graph_size()[0]))
             .flex()
             .flex_col()
             .child(self.switch(strip, Effect::Equalizer, cx))
@@ -1009,7 +1002,7 @@ impl Mixer {
         let heard = level(self.shown.heard, Dial::DuckThreshold);
         let ducking = side(Effect::Ducking, heard, Some(reaches), &ducking, cx);
         // in a narrow window they're scrolled sideways
-        let columns = div().id("effects-columns").flex_1().min_h_0().overflow_x_scroll().flex().gap(px(24.));
+        let columns = div().id("effects-columns").size_full().overflow_x_scroll().flex().gap(px(GAP));
         let noise = div()
             .w(px(SIDE))
             .flex()
@@ -1017,7 +1010,7 @@ impl Mixer {
             .gap(px(12.))
             .child(self.switch(strip, Effect::Noise, cx))
             .child(self.dial(strip, Dial::Noise, SIDE, cx));
-        let pile = || div().flex_none().flex().flex_col().gap(px(24.));
+        let pile = || div().flex_none().flex().flex_col().gap(px(GAP));
         // in the order the sound goes through them, but for a bus's noise removal, which is where there's room
         let columns = match strip {
             Strip::Input(_) => {
@@ -1035,29 +1028,8 @@ impl Mixer {
                 columns.child(equalizer).child(compressor).child(ducking).child(last)
             }
         };
-        let panel = div()
-            .id("effects")
-            .role(Role::Dialog)
-            .aria_label(format!("Effects of {name}"))
-            .track_focus(focus)
-            .tab_stop(true)
-            .occlude()
-            .w(px((986.0f32).min(self.room - 16.0)))
-            .h(px(if matches!(strip, Strip::Input(_)) { 382. } else { 368. }))
-            .p(px(16.))
-            .pt(px(12.))
-            .flex()
-            .flex_col()
-            .gap(px(14.))
-            .rounded(px(10.))
-            .border_1()
-            .border_color(rgb(POPUP_BORDER))
-            .shadow_lg()
-            .bg(rgb(POPUP))
-            .text_color(rgb(TEXT))
-            .child(div().flex_none().flex().flex_col().gap(px(12.)).child(title).child(tabs))
-            .child(columns);
-        deferred(anchored().snap_to_window_with_margin(px(8.)).child(panel)).with_priority(2).into_any_element()
+        let panel = div().id("effects").size_full().px(px(EDGE)).pb(px(EDGE)).child(columns);
+        (Some(reset.into_any_element()), panel.into_any_element())
     }
 }
 

@@ -6,7 +6,7 @@ use crate::mixer::{Fader, List, Mixer, position};
 use crate::plugins::{line, milliseconds, small};
 use busmix_io::engine::{Delay, Level};
 use busmix_io::{DetourPlace, SlotStatus, Strip};
-use gpui::{AnyElement, Context, Div, FocusHandle, Role, Toggled, Window, div, prelude::*, px, rgb};
+use gpui::{AnyElement, Context, Div, Role, Toggled, Window, div, prelude::*, px, rgb};
 use std::sync::atomic::Ordering::Relaxed;
 
 const WIDTH: f32 = 360.0;
@@ -38,17 +38,6 @@ impl Mixer {
     /// Whether a strip's insert is on, and goes somewhere
     pub fn has_insert(&self, strip: Strip) -> bool {
         strip.detour(self.controls()).on.load(Relaxed) && !self.detour(strip).is_empty()
-    }
-
-    /// From a list of an insert back to its panel. False if none is open.
-    pub fn leave_end(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(List::End(Fader::Send(s) | Fader::Return(s)) | List::Channels(Fader::Send(s) | Fader::Return(s))) =
-            self.menu.as_ref().map(|m| m.list)
-        else {
-            return false;
-        };
-        self.open_menu(List::Insert(s), window, cx);
-        true
     }
 
     /// Connects an end of an insert to a device, or to nothing.
@@ -184,13 +173,12 @@ impl Mixer {
             .into_any_element()
     }
 
-    pub fn insert_panel(&self, strip: Strip, name: &str, focus: &FocusHandle, cx: &mut Context<Self>) -> AnyElement {
-        let title = name.to_owned();
-        let tabs = self.options_head(strip, List::Insert(strip), cx);
+    /// The tab, and the switch beside its name
+    pub fn insert_panel(&self, strip: Strip, name: &str, cx: &mut Context<Self>) -> (Option<AnyElement>, AnyElement) {
         if self.layout.channels(strip) > 2 {
             let words = "An insert works on strips with 2 channels, and this one has more. It rests until then.";
             let words = text(11., SECONDARY).w(px(WIDTH)).px(px(15.)).pb(px(14.)).line_height(px(13.)).child(words);
-            return self.channel_frame("insert", title, focus, None, vec![tabs, words.into_any_element()], cx);
+            return (None, words.into_any_element());
         }
         let controls = strip.detour(self.controls());
         let (place, on, silent) = (self.detour(strip), controls.on.load(Relaxed), controls.silent.load(Relaxed));
@@ -236,17 +224,10 @@ impl Mixer {
             .child(div().px(px(15.)).pt(px(4.)).pb(px(12.)).child(ways))
             .child(self.end(Fader::Send(strip), strip, name, cx))
             .child(self.end(Fader::Return(strip), strip, name, cx))
-            .child(line())
+            .child(line().mx(px(15.)))
             .child(foot(41.).child(text(11., SECONDARY).child("If nothing comes back")).child(without))
-            .child(line())
+            .child(line().mx(px(15.)))
             .child(foot(45.).child(text(11., SECONDARY).child(delay)).child(measure.when(!able, |d| d.opacity(0.4))));
-        self.channel_frame(
-            "insert",
-            title,
-            focus,
-            Some(switch.into_any_element()),
-            vec![tabs, content.into_any_element()],
-            cx,
-        )
+        (Some(switch.into_any_element()), content.into_any_element())
     }
 }

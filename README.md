@@ -17,7 +17,8 @@ the result to speakers, recordings and calls, each with its own mix.
 - **Effects** on each input: noise removal for voices, a gate, an equalizer and a compressor. Buses have all but the gate, and
   a limiter.
 - **Ducking**: music goes down while somebody talks, in all buses or only in some.
-- **Meters** with the highest peak, the last seconds as a waveform on each strip, and an analyzer for its frequencies.
+- **Meters** with the highest peak, the last seconds as a waveform on each strip, and an analyzer with its frequencies
+  and a spectrogram.
 - **Plugins**: VST3, and Audio Units on the Mac. They run in a program of their own, so one that crashes doesn't take the
   mixer with it.
 - **Inserts** through outboard gear or a DAW.
@@ -53,8 +54,8 @@ macOS and Windows warn about installers that aren't signed. The notes of each re
 3. Press the bus's button on the input. Drag that button sideways to make only this route quieter.
 4. For a call, add a virtual bus that shows as a microphone, and choose it in the call's settings.
 
-"Options" on a strip has its effects, insert, plugins, matrix and analyzer. [How Busmix works](docs/guide.md) has the details,
-such as buffers and delay, and what's different on Windows.
+"Options" on a strip opens a window with its effects, insert, plugins, matrix and analyzer.
+[How Busmix works](docs/guide.md) has the details, such as buffers and delay, and what's different on Windows.
 
 There's also a command line, which runs a mixer from a file; [`examples`](examples) has two. Only one mixer can run at a time.
 

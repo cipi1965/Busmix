@@ -35,8 +35,8 @@ mod vban;
 use busmix_io::{Config, Session, files};
 use gpui::{
     ActivationPolicy, App, Bounds, Context, Entity, Global, KeyBinding, Menu, MenuItem, QuitMode, TitlebarOptions,
-    Window, WindowBounds, WindowHandle, WindowKind, WindowOptions, WindowingRequest, actions, div, point, prelude::*,
-    px, rgb, size,
+    Window, WindowBounds, WindowHandle, WindowId, WindowKind, WindowOptions, WindowingRequest, actions, div, point,
+    prelude::*, px, rgb, size,
 };
 use mixer::Mixer;
 use std::path::{Path, PathBuf};
@@ -136,7 +136,7 @@ fn start() -> busmix_io::Result<()> {
         cx.set_menus([
             Menu::new("Busmix").items([MenuItem::action("Close Window", Close), MenuItem::action("Quit Busmix", Quit)])
         ]);
-        cx.on_window_closed(|cx, _| window_closed(cx)).detach();
+        cx.on_window_closed(|cx, id| window_closed(id, cx)).detach();
         let Opened { session, file } = match opened {
             Ok(opened) => opened,
             Err(e) => {
@@ -253,16 +253,25 @@ fn show(cx: &mut App) {
     .detach();
 }
 
-/// Goes on without the window, or ends.
-fn window_closed(cx: &mut App) {
-    if !cx.windows().is_empty() {
+/// Goes on without the window, or ends. That with a strip's options closes with it, and changes nothing by itself.
+fn window_closed(closed: WindowId, cx: &mut App) {
+    if let Some(running) = cx.try_global::<Running>() {
+        if running.window.is_none_or(|w| w.window_id() != closed) {
+            return;
+        }
+        let mixer = running.mixer.clone();
+        cx.global_mut::<Running>().window = None;
+        mixer.update(cx, |mixer, cx| mixer.close_options(cx));
+        if !cx.global::<Running>().stays || !mixer.read(cx).login.choices.close_hides {
+            quit(cx);
+            return;
+        }
+    } else {
+        if cx.windows().is_empty() {
+            quit(cx);
+        }
         return;
     }
-    if !cx.try_global::<Running>().is_some_and(|r| r.stays && r.mixer.read(cx).login.choices.close_hides) {
-        quit(cx);
-        return;
-    }
-    cx.global_mut::<Running>().window = None;
     cx.set_activation_policy(ActivationPolicy::Accessory);
 }
 
@@ -319,7 +328,7 @@ mod tests {
         cx.update(|cx| {
             let session = Session::start(&Config::parse(SETUP).unwrap(), None).unwrap();
             let mixer = cx.new(|cx| Mixer::new(session, file, false, cx));
-            cx.on_window_closed(|cx, _| window_closed(cx)).detach();
+            cx.on_window_closed(|cx, id| window_closed(id, cx)).detach();
             cx.set_global(Running { icon: None, mixer, stays, timed: false, opening: false, window: None });
             // asked for twice, it's still one
             show(cx);
@@ -351,6 +360,23 @@ mod tests {
         assert_eq!(cx.windows().len(), 1);
         let layout = cx.update(|cx| cx.global::<Running>().mixer.read(cx).session.layout());
         assert_eq!((&*layout.inputs[0].name, &*layout.buses[0].name), ("Guitar", "Headphones"));
+        // the options go with the mixer's window, and nothing else happens when they're closed alone
+        let options = |cx: &mut TestAppContext| {
+            let window = cx.update(|cx| cx.global::<Running>().window.unwrap());
+            let open = |m: &mut Mixer, window: &mut Window, cx: &mut Context<Mixer>| {
+                m.open_options(mixer::List::Effects(busmix_io::Strip::Input(0)), window, cx);
+            };
+            window.update(cx, open).unwrap();
+            cx.run_until_parked();
+            assert_eq!(cx.windows().len(), 2);
+            cx.update(|cx| cx.global::<Running>().mixer.read(cx).options_window.unwrap())
+        };
+        let window = options(cx);
+        window.update(cx, |_, window, _| window.remove_window()).unwrap();
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 1);
+        options(cx);
+        close(cx);
         // on a busy computer it takes a while
         for _ in 0..50 {
             if !mixer::problems(&session).is_empty() {

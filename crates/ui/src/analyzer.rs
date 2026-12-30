@@ -1,16 +1,17 @@
 //! How a strip's sound looks: the waveform and the highest peaks on each strip, its frequencies behind the equalizer,
-//! and the tab with all of that, from the design (FigCraft, "Meters and analyzer").
+//! and the tab with all of that and the last seconds as a picture, from the design (FigCraft, "Meters and analyzer" and
+//! "Spectrogram").
 
-use crate::effects::{CROSS, across, frequency, hertz};
+use crate::effects::{across, frequency, hertz};
 use crate::look::*;
 use crate::mixer::{List, Mixer};
-use crate::options::fader;
-use crate::strips::icon;
+use crate::options::{EDGE, OPTIONS, fader, link};
 use busmix_io::Strip;
 use busmix_io::engine::{CHANNELS, Controls, Frame, Level, STRIPS, Spot};
 use gpui::{
-    AnyElement, Bounds, Context, DispatchPhase, FocusHandle, IntoElement, MouseMoveEvent, PathBuilder, Pixels, Rgba,
-    Role, Stateful, Toggled, Window, anchored, canvas, deferred, div, fill, point, prelude::*, px, relative, rgb, size,
+    AnyElement, App, Bounds, Context, Corners, DispatchPhase, Div, Image, ImageFormat, IntoElement, MouseExitEvent,
+    MouseMoveEvent, PathBuilder, Pixels, RenderImage, Rgba, Role, Stateful, Toggled, Window, canvas, div, fill,
+    linear_color_stop, linear_gradient, point, prelude::*, px, relative, rgb, size,
 };
 use realfft::{RealFftPlanner, RealToComplex, num_complex::Complex};
 use std::sync::Arc;
@@ -30,6 +31,21 @@ const FULL: f32 = -0.05;
 const QUIETEST: f32 = -80.0;
 /// The parts between the points of the spectrum's line
 const PARTS: usize = 280;
+/// The colours of the spectrogram, from the quietest to 0 dB
+const COLOURS: [(f32, u32); 5] = [(0.0, TRACK), (0.3, 0x14402f), (0.62, 0x3fb984), (0.84, 0xf2c14e), (1.0, 0xfff6dc)];
+/// Beside and below it, for its frequencies and times
+const GUTTER: (f32, f32) = (28.0, 16.0);
+/// The frequencies that are marked, and what they're called
+const MARKS: [(f32, &str); 8] = [
+    (50.0, "50"),
+    (100.0, "100"),
+    (200.0, "200"),
+    (500.0, "500"),
+    (1000.0, "1k"),
+    (2000.0, "2k"),
+    (5000.0, "5k"),
+    (10_000.0, "10k"),
+];
 /// Larger gaps between two frames are no drawing, such as while the window is closed, in seconds
 const AWAY: f32 = 0.25;
 
@@ -148,7 +164,110 @@ struct Told {
     loudest: Option<f32>,
 }
 
-/// The frequencies of the strip whose panel is open.
+/// All frequencies over the last seconds, with the waveform's columns.
+#[derive(Clone)]
+struct Past {
+    /// For each point of the spectrum, low ones first, a ring whose latest column is at `head`: 255 is 0 dB
+    levels: Vec<[u8; COLUMNS]>,
+    head: usize,
+    /// Since that column began, in seconds
+    since: f32,
+}
+
+impl Default for Past {
+    fn default() -> Self {
+        Self { levels: vec![[0; COLUMNS]; PARTS + 1], head: 0, since: 0.0 }
+    }
+}
+
+impl Past {
+    /// Goes on with what's heard now. Whether there's something new to see.
+    fn advance(&mut self, now: &[f32], seconds: f32) -> bool {
+        let tick = LENGTH / COLUMNS as f32;
+        self.since += seconds;
+        let ticks = (self.since / tick) as usize;
+        self.since -= ticks as f32 * tick;
+        for left in (0..ticks.min(COLUMNS)).rev() {
+            self.head = (self.head + 1) % COLUMNS;
+            // nobody looked, so what was heard isn't known
+            let unknown = seconds > AWAY && left > 0;
+            for (ring, db) in self.levels.iter_mut().zip(now) {
+                ring[self.head] = if unknown { 0 } else { ((1.0 - db / QUIETEST) * 255.0).round() as u8 };
+            }
+        }
+        ticks > 0
+    }
+    /// The level in dB at a frequency, 0 to 1, and so many seconds ago
+    fn level(&self, x: f32, ago: f32) -> f32 {
+        let back = ((ago / LENGTH * COLUMNS as f32) as usize).min(COLUMNS - 1);
+        let row = ((x * PARTS as f32).round() as usize).min(PARTS);
+        let level = self.levels[row][(self.head + COLUMNS - back) % COLUMNS];
+        (1.0 - level as f32 / 255.0) * QUIETEST
+    }
+    /// As a file: it's how GPUI takes a picture. This is the simplest kind, whose rows go upwards, as these do.
+    fn bitmap(&self) -> Vec<u8> {
+        const HEAD: usize = 54;
+        let colours: [[u8; 3]; 256] = std::array::from_fn(|i| {
+            let Rgba { r, g, b, .. } = colour(i as f32 / 255.0);
+            [b, g, r].map(|part| (part * 255.0).round() as u8)
+        });
+        // each row fills whole words
+        let row = (COLUMNS * 3).next_multiple_of(4);
+        let all = HEAD + row * (PARTS + 1);
+        let mut file = Vec::with_capacity(all);
+        file.extend(b"BM");
+        [all as u32, 0, HEAD as u32, 40, COLUMNS as u32, PARTS as u32 + 1]
+            .iter()
+            .for_each(|n| file.extend(n.to_le_bytes()));
+        // one plane of 24 bits, not compressed
+        [1u16, 24].iter().for_each(|n| file.extend(n.to_le_bytes()));
+        file.resize(HEAD, 0);
+        for (i, ring) in self.levels.iter().enumerate() {
+            let (new, old) = ring.split_at(self.head + 1);
+            old.iter().chain(new).for_each(|level| file.extend(colours[*level as usize]));
+            file.resize(HEAD + row * (i + 1), 0);
+        }
+        file
+    }
+}
+
+/// Of a level in the spectrogram, 0 to 1
+fn colour(level: f32) -> Rgba {
+    let above = COLOURS.iter().position(|(at, _)| *at >= level).unwrap_or(COLOURS.len() - 1).max(1);
+    let [(low, from), (high, to)] = [COLOURS[above - 1], COLOURS[above]].map(|(at, colour)| (at, rgb(colour)));
+    let part = (level - low) / (high - low);
+    let mix = |from: f32, to: f32| from + (to - from) * part;
+    Rgba { r: mix(from.r, to.r), g: mix(from.g, to.g), b: mix(from.b, to.b), a: 1.0 }
+}
+
+/// What the analyzer shows.
+#[derive(Clone)]
+struct View {
+    /// The line and the highest it was, in dB, evenly over the octaves
+    shown: Vec<f32>,
+    highest: Vec<f32>,
+    loudest: Option<f32>,
+    told: Told,
+    past: Past,
+}
+
+impl Default for View {
+    fn default() -> Self {
+        let quiet = || vec![QUIETEST; PARTS + 1];
+        Self { shown: quiet(), highest: quiet(), loudest: None, told: Told::default(), past: Past::default() }
+    }
+}
+
+/// Where the mouse is.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Pointer {
+    /// The frequency, 0 to 1
+    x: f32,
+    /// Over the spectrogram, how many seconds ago that was
+    ago: Option<f32>,
+}
+
+/// The frequencies of the strip whose options are open.
 pub struct Spectrum {
     watched: Option<(Strip, Spot)>,
     fft: Option<Arc<dyn RealToComplex<f32>>>,
@@ -158,20 +277,20 @@ pub struct Spectrum {
     output: Vec<Complex<f32>>,
     /// Of each of the transform's frequencies, 1 being a tone at full scale
     powers: Vec<f32>,
-    /// The line and the highest it was, in dB, evenly over the octaves
-    shown: Vec<f32>,
-    highest: Vec<f32>,
+    /// Heard now, in dB, evenly over the octaves
+    heard: Vec<f32>,
+    view: View,
     written: u64,
     /// For how long nothing arrived, in seconds
     still: f32,
     average: f32,
-    loudest: Option<f32>,
-    told: Told,
     told_since: f32,
-    /// The waveform as it was when the picture was stopped
-    frozen: Option<Vec<f32>>,
-    /// Where the mouse is over the frequencies, 0 to 1
-    pointer: Option<f32>,
+    /// All as it was when the picture was stopped, with the waveform
+    frozen: Option<Box<(View, Vec<f32>)>>,
+    pointer: Option<Pointer>,
+    /// The spectrogram, and whether it's not the latest
+    picture: Option<Arc<RenderImage>>,
+    is_old: bool,
 }
 
 impl Default for Spectrum {
@@ -184,16 +303,16 @@ impl Default for Spectrum {
             input: vec![],
             output: vec![],
             powers: vec![],
-            shown: vec![QUIETEST; PARTS + 1],
-            highest: vec![QUIETEST; PARTS + 1],
+            heard: vec![QUIETEST; PARTS + 1],
+            view: View::default(),
             written: 0,
             still: 0.0,
             average: 0.0,
-            loudest: None,
-            told: Told::default(),
             told_since: f32::INFINITY,
             frozen: None,
             pointer: None,
+            picture: None,
+            is_old: true,
         }
     }
 }
@@ -208,12 +327,12 @@ impl Spectrum {
         };
         if watched != self.watched {
             controls.scope.watch(watched.map(|(strip, spot)| (strip.place(), spot)));
-            // what's needed for the calculation stays
+            // what's needed for the calculation stays, and the picture until there's another one
             let old = std::mem::take(self);
-            let Spectrum { fft, window, frames, input, output, powers, .. } = old;
-            *self = Self { watched, fft, window, frames, input, output, powers, ..Self::default() };
+            let Spectrum { fft, window, frames, input, output, powers, picture, .. } = old;
+            *self = Self { watched, fft, window, frames, input, output, powers, picture, ..Self::default() };
         }
-        if watched.is_none() || self.frozen.is_some() {
+        if watched.is_none() {
             return;
         }
         let seconds = time.as_secs_f32();
@@ -228,6 +347,11 @@ impl Spectrum {
         }
         self.written = written;
         self.draw(rate, fall);
+        if let Some((_, Spot::Level)) = watched
+            && self.view.past.advance(&self.heard, seconds)
+        {
+            self.is_old |= self.frozen.is_none();
+        }
         let sum = self.frames.iter().fold([0.0; 2], |s, f| [s[0] + f[0] * f[0], s[1] + f[1] * f[1]]);
         let power = sum[0].max(sum[1]) / self.frames.len() as f32;
         self.average += (power - self.average) * (1.0 - (-seconds).exp());
@@ -275,7 +399,8 @@ impl Spectrum {
         let db = |i: usize| 10.0 * self.powers[i.min(last)].max(1e-12).log10();
         // to the middle between two points
         let half = frequency(0.5 / PARTS as f32) / frequency(0.0);
-        for (i, (shown, highest)) in self.shown.iter_mut().zip(&mut self.highest).enumerate() {
+        let lines = self.view.shown.iter_mut().zip(&mut self.view.highest).zip(&mut self.heard);
+        for (i, ((shown, highest), heard)) in lines.enumerate() {
             let at = frequency(i as f32 / PARTS as f32) / bin;
             let (low, high) = ((at / half).ceil() as usize, (at * half).floor() as usize);
             let level = if high > low {
@@ -284,12 +409,13 @@ impl Spectrum {
                 let (first, part) = (at.floor(), at.fract());
                 db(first as usize) * (1.0 - part) + db(first as usize + 1) * part
             };
+            *heard = level.clamp(QUIETEST, 0.0);
             *shown = level.max(*shown - fall).clamp(QUIETEST, 0.0);
             *highest = highest.max(*shown);
         }
         let (from, to) = ((20.0 / bin) as usize, ((20_000.0 / bin) as usize).min(last - 1));
         let top = (from.max(1)..=to).max_by(|a, b| self.powers[*a].total_cmp(&self.powers[*b]));
-        self.loudest = top.filter(|top| db(*top) > QUIETEST).map(|top| {
+        self.view.loudest = top.filter(|top| db(*top) > QUIETEST).map(|top| {
             // between two of them, where a parabola through the three highest has its top
             let [a, b, c] = [db(top - 1), db(top), db(top + 1)];
             let aside = if a + c < 2.0 * b { (a - c) / (2.0 * (a - 2.0 * b + c)) } else { 0.0 };
@@ -299,29 +425,56 @@ impl Spectrum {
 
     /// What the numbers say. They change four times a second.
     pub fn tell(&mut self, highest: &Highest) {
-        if self.frozen.is_none() && self.told_since > 0.25 {
+        if self.told_since > 0.25 {
             let average = Some(10.0 * self.average.log10()).filter(|db| *db > QUIETEST);
-            self.told = Told { peak: highest.told(), average, loudest: self.loudest };
+            self.view.told = Told { peak: highest.told(), average, loudest: self.view.loudest };
             self.told_since = 0.0;
+        }
+    }
+
+    /// What's to be seen: how it is, or was when it was stopped
+    fn view(&self) -> &View {
+        self.frozen.as_ref().map_or(&self.view, |f| &f.0)
+    }
+    /// Stops the pictures, or goes on. The calculation always does, so that nothing is missing afterwards.
+    fn freeze(&mut self, wave: impl FnOnce() -> Vec<f32>) {
+        self.frozen = if self.frozen.is_some() { None } else { Some(Box::new((self.view.clone(), wave()))) };
+        self.is_old = true;
+    }
+    /// Makes the spectrogram's picture, if there's something new.
+    pub fn paint_past(&mut self, window: &mut Window, cx: &App) {
+        if !std::mem::take(&mut self.is_old) {
+            return;
+        }
+        let file = Image::from_bytes(ImageFormat::Bmp, self.view().past.bitmap());
+        let picture = file.to_image_data(cx.svg_renderer()).ok();
+        if let Some(old) = std::mem::replace(&mut self.picture, picture) {
+            let _ = window.drop_image(old);
         }
     }
 
     #[cfg(test)]
     pub fn loudest(&self) -> Option<f32> {
-        self.loudest
+        self.view().loudest
     }
     #[cfg(test)]
-    pub fn pointer(&self) -> Option<f32> {
-        self.pointer
+    pub fn pointer(&self) -> Option<(f32, Option<f32>)> {
+        self.pointer.map(|p| (p.x, p.ago))
+    }
+    /// The loudest frequency so many seconds ago, 0 to 1, and its level in dB
+    #[cfg(test)]
+    pub fn past(&self, ago: f32) -> (f32, f32) {
+        let all = (0..=PARTS).map(|i| i as f32 / PARTS as f32).map(|x| (x, self.view().past.level(x, ago)));
+        all.max_by(|a, b| a.1.total_cmp(&b.1)).unwrap()
     }
 
-    /// The level at a place on the picture, 0 to 1
+    /// The level at a place on the line, 0 to 1
     fn level(&self, x: f32) -> f32 {
-        self.shown[((x * PARTS as f32).round() as usize).min(PARTS)]
+        self.view().shown[((x * PARTS as f32).round() as usize).min(PARTS)]
     }
 
     pub fn shape(&self) -> Vec<f32> {
-        heights(&self.shown)
+        heights(&self.view().shown)
     }
 
     /// Something to look at without sound
@@ -332,11 +485,32 @@ impl Spectrum {
             let x = i as f32 / PARTS as f32;
             let rough = ((i * 7919 % 101) as f32 / 101.0 - 0.5) * 7.0;
             let smooth = -62.0 + 42.0 * hill(x, 0.23, 0.13) + 24.0 * hill(x, 0.5, 0.17) + 14.0 * hill(x, 0.75, 0.1);
-            self.shown[i] = (smooth + rough).max(QUIETEST);
-            self.highest[i] = smooth + 6.0;
+            self.view.shown[i] = (smooth + rough).max(QUIETEST);
+            self.view.highest[i] = smooth + 6.0;
         }
-        self.told = Told { peak: Some(("-9.4".into(), false)), average: Some(-21.3), loudest: Some(105.0) };
-        (self.told_since, self.pointer) = (0.0, Some(0.62));
+        // a melody over a beat
+        self.view.past = Past::default();
+        for column in 0..COLUMNS {
+            let seconds = column as f32 / COLUMNS as f32 * LENGTH;
+            let beat = (-5.0 * (seconds * 2.0).fract()).exp();
+            let note = [0.42, 0.46, 0.49, 0.44, 0.52, 0.47, 0.42][(seconds / LENGTH * 7.0) as usize];
+            let held = (seconds / LENGTH * 7.0).fract();
+            let now: Vec<f32> = (0..=PARTS)
+                .map(|i| {
+                    let x = i as f32 / PARTS as f32;
+                    let rough = ((i * 7919 + column * 104_729) % 101) as f32 / 101.0 * 8.0;
+                    let tones =
+                        (0..4).map(|n| (58.0 - 9.0 * n as f32 - 14.0 * held) * hill(x, note + 0.09 * n as f32, 0.008));
+                    let sounds = [(30.0 + 18.0 * beat) * hill(x, 0.24, 0.09), 26.0 * beat * hill(x, 0.95, 0.2)];
+                    let loud = tones.chain(sounds).fold(12.0 * hill(x, 0.4, 0.4), f32::max);
+                    (QUIETEST + loud + rough).clamp(QUIETEST, 0.0)
+                })
+                .collect();
+            self.view.past.advance(&now, LENGTH / COLUMNS as f32 * 1.0001);
+        }
+        self.is_old = true;
+        self.view.told = Told { peak: Some(("-9.4".into(), false)), average: Some(-21.3), loudest: Some(105.0) };
+        (self.told_since, self.pointer) = (0.0, Some(Pointer { x: 0.62, ago: Some(3.2) }));
     }
 }
 
@@ -452,19 +626,12 @@ impl Mixer {
         Some(if full { peak.px(px(5.)).bg(rgb(MUTED.0)).text_color(rgb(MUTED.1)) } else { peak })
     }
 
-    pub fn analyzer_panel(&self, strip: Strip, name: &str, focus: &FocusHandle, cx: &mut Context<Self>) -> AnyElement {
-        let link = |button: Stateful<gpui::Div>| {
-            button
-                .rounded(px(3.))
-                .text_size(px(11.))
-                .text_color(rgb(SECONDARY))
-                .hover(|s| s.text_color(rgb(TEXT)))
-                .focus_visible(|s| s.bg(rgb(HIGHLIGHT)))
-        };
+    /// The tab, and what's beside its name
+    pub fn analyzer_panel(&self, strip: Strip, cx: &mut Context<Self>) -> (Option<AnyElement>, AnyElement) {
         let frozen = self.spectrum.frozen.is_some();
         let freeze = move |this: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
-            let columns = this.history.last(strip.place(), COLUMNS);
-            this.spectrum.frozen = if this.spectrum.frozen.is_some() { None } else { Some(columns) };
+            let history = &this.history;
+            this.spectrum.freeze(|| history.last(strip.place(), COLUMNS));
             cx.notify();
         };
         let freeze = self
@@ -472,16 +639,7 @@ impl Mixer {
             .aria_toggled(if frozen { Toggled::True } else { Toggled::False });
         let freeze =
             link(freeze).when(frozen, |b| b.text_color(rgb(TEXT))).child(if frozen { "Go on" } else { "Freeze" });
-        let close = self.pressable("analyzer-close".into(), Role::Button, "Close".into(), Self::close_menu, cx);
-        let title = div()
-            .flex()
-            .items_center()
-            .gap(px(12.))
-            .text_size(px(13.))
-            .child(div().flex_1().min_w_0().truncate().font_weight(gpui::FontWeight::SEMIBOLD).child(name.to_owned()))
-            .child(freeze)
-            .child(link(close).p(px(3.)).child(icon(9., SECONDARY, CROSS)));
-        let told = &self.spectrum.told;
+        let told = &self.spectrum.view().told;
         let none = || "-".to_owned();
         let numbers = [
             ("Peak", told.peak.as_ref().map_or_else(none, |(text, _)| format!("{text} dB"))),
@@ -495,10 +653,16 @@ impl Mixer {
             div().flex().flex_col().gap(px(1.)).child(div().text_color(rgb(SECONDARY)).child(what)).child(value)
         });
         let numbers = div().flex_none().w(px(92.)).flex().flex_col().gap(px(16.)).text_size(px(11.)).children(numbers);
-        let columns = self.spectrum.frozen.clone().unwrap_or_else(|| self.history.last(strip.place(), COLUMNS));
-        let wave =
-            div().flex_none().h(px(48.)).rounded(px(6.)).overflow_hidden().bg(rgb(TRACK)).child(waveform(columns));
+        let columns = match &self.spectrum.frozen {
+            Some(frozen) => frozen.1.clone(),
+            None => self.history.last(strip.place(), COLUMNS),
+        };
+        // in a higher window it gets some of the room
+        let more = (f32::from(self.options_size.height) - OPTIONS.1).max(0.0) * 0.13;
+        let wave = div().flex_none().h(px(48.0 + more)).rounded(px(6.)).overflow_hidden().bg(rgb(TRACK));
         let times = div()
+            .flex_none()
+            .h(px(16.))
             .flex()
             .justify_between()
             .mt(px(-5.))
@@ -506,50 +670,37 @@ impl Mixer {
             .text_color(rgb(SECONDARY))
             .child(format!("{LENGTH:.0} seconds ago"))
             .child(if frozen { "When it was frozen" } else { "Now" });
+        let pictures = div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .gap(px(20.))
+            .child(self.frequencies(cx))
+            .child(self.spectrogram(cx))
+            .child(numbers.child(scale()));
         let panel = div()
             .id("analyzer")
-            .role(Role::Dialog)
-            .aria_label(format!("Analyzer of {name}"))
-            .track_focus(focus)
-            .tab_stop(true)
-            .occlude()
-            .w(px((986.0f32).min(self.room - 16.0)))
-            .h(px(382.))
-            .p(px(16.))
-            .pt(px(12.))
+            .size_full()
+            .px(px(EDGE))
+            .pb(px(20.))
             .flex()
             .flex_col()
             .gap(px(12.))
-            .rounded(px(10.))
-            .border_1()
-            .border_color(rgb(POPUP_BORDER))
-            .shadow_lg()
-            .bg(rgb(POPUP))
-            .text_color(rgb(TEXT))
-            .child(title)
-            .child(self.option_tabs(strip, List::Analyzer(strip), cx))
-            .child(div().flex().gap(px(20.)).child(self.frequencies(cx)).child(numbers))
-            .child(wave)
+            .child(pictures)
+            .child(wave.child(waveform(columns)))
             .child(times);
-        deferred(anchored().snap_to_window_with_margin(px(8.)).child(panel)).with_priority(2).into_any_element()
+        (Some(freeze.into_any_element()), panel.into_any_element())
     }
 
     fn frequencies(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let (shown, highest) = (self.spectrum.shape(), heights(&self.spectrum.highest));
-        let mixer = cx.entity().downgrade();
-        let draw = move |bounds: Bounds<Pixels>, (), window: &mut Window, _: &mut gpui::App| {
+        let (shown, highest) = (self.spectrum.shape(), heights(&self.spectrum.view().highest));
+        let point = self.follow_pointer(false, cx);
+        let draw = move |bounds: Bounds<Pixels>, (), window: &mut Window, _: &mut App| {
             paint_area(bounds, &shown, 0.0, rgba(METER[0], 0.35), window);
             paint_line(bounds, &highest, 1.0, rgb(SECONDARY), window);
             paint_line(bounds, &shown, 1.5, rgb(METER[0]), window);
-            window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
-                if phase == DispatchPhase::Capture {
-                    let x = (e.position.x - bounds.left()) / bounds.size.width;
-                    let inside = bounds.contains(&e.position).then_some(x);
-                    let _ = mixer.update(cx, |this, _| this.spectrum.pointer = inside);
-                }
-            });
+            point(bounds, window);
         };
-        let line = |colour: u32| div().absolute().bg(rgb(colour));
         let levels = [(-20.0, true), (-40.0, true), (-60.0, false)].map(|(db, named)| {
             let text = div().pl(px(4.)).pt(px(2.)).text_size(px(9.)).text_color(rgb(SECONDARY));
             let y = relative(db / QUIETEST);
@@ -561,26 +712,15 @@ impl Mixer {
                 .border_color(rgb(BUTTON))
                 .children(named.then(|| text.child(format!("{db:.0}"))))
         });
-        let marks = [
-            (50.0, "50"),
-            (100.0, "100"),
-            (200.0, "200"),
-            (500.0, "500"),
-            (1000.0, "1k"),
-            (2000.0, "2k"),
-            (5000.0, "5k"),
-            (10_000.0, "10k"),
-        ];
-        let marks = marks.map(|(hz, text)| {
-            // each tenfold stands out a little
-            let main = hz == 100.0 || hz == 1000.0 || hz == 10_000.0;
+        let marks = MARKS.map(|(hz, text)| {
             div()
                 .absolute()
                 .top_0()
                 .h_full()
                 .left(relative(across(hz)))
                 .border_l_1()
-                .border_color(rgb(if main { BUTTON } else { STRIP }))
+                // each tenfold stands out a little
+                .border_color(rgb(if is_main(hz) { BUTTON } else { STRIP }))
                 .pl(px(3.))
                 .flex()
                 .items_end()
@@ -588,40 +728,163 @@ impl Mixer {
                 .text_color(rgb(SECONDARY))
                 .child(text)
         });
-        let under = self.spectrum.pointer.map(|x| {
-            let level = self.spectrum.level(x);
-            let quiet = if level <= QUIETEST { "below " } else { "" };
-            let text = format!("{}   {quiet}{level:.0} dB", hertz(frequency(x)));
-            let tip = div()
-                .absolute()
-                .top(px(10.))
-                .h(px(20.))
-                .px(px(8.))
-                .flex()
-                .items_center()
-                .whitespace_nowrap()
-                .rounded(px(4.))
-                .bg(rgb(HIGHLIGHT))
-                .text_size(px(11.))
-                .child(text);
+        let under = self.spectrum.pointer.map(|Pointer { x, .. }| {
+            let tip = tip(x, self.spectrum.level(x), None).top(px(10.));
             // on the side where there's room
-            let tip = if x < 0.8 { tip.left(px(8.)) } else { tip.right(px(8.)) };
-            line(TEXT).top_0().h_full().w(px(1.)).left(relative(x)).child(tip)
+            let tip = if x < 0.7 { tip.left(px(8.)) } else { tip.right(px(8.)) };
+            div().absolute().bg(rgb(TEXT)).top_0().h_full().w(px(1.)).left(relative(x)).child(tip)
         });
-        div()
+        picture()
             .debug_selector(|| "analyzer-frequencies".into())
-            .relative()
-            .flex_1()
-            .min_w_0()
-            .h(px(196.))
-            .rounded(px(6.))
-            .overflow_hidden()
-            .bg(rgb(TRACK))
             .children(marks)
             .children(levels)
             .child(canvas(|_, _, _| (), draw).absolute().size_full())
             .children(under)
     }
+
+    /// The last seconds: low notes at the bottom, and now at the right
+    fn spectrogram(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let (past, point) = (self.spectrum.picture.clone(), self.follow_pointer(true, cx));
+        let draw = move |bounds: Bounds<Pixels>, (), window: &mut Window, _: &mut App| {
+            if let Some(past) = &past {
+                let _ = window.paint_image(bounds, bounds, Corners::default(), past.clone(), 0, false);
+            }
+            point(bounds, window);
+        };
+        let small =
+            || div().absolute().text_size(px(9.)).line_height(px(12.)).whitespace_nowrap().text_color(rgb(SECONDARY));
+        let marks = MARKS.map(|(hz, text)| {
+            let main = is_main(hz);
+            let long = if main { 4.0 } else { 2.0 };
+            let tick = div().absolute().top_0().left(px(GUTTER.0 - long)).w(px(long)).h(px(1.)).bg(rgb(0x5b606b));
+            div()
+                .absolute()
+                .left_0()
+                .top(relative(1.0 - across(hz)))
+                .children(main.then(|| small().left(px(5.)).top(px(-6.)).child(text)))
+                .child(tick)
+        });
+        let times = div()
+            .absolute()
+            .left(px(GUTTER.0))
+            .right_0()
+            .bottom_0()
+            .h(px(GUTTER.1))
+            .child(small().left(px(2.)).top(px(2.)).child(format!("{LENGTH:.0} s ago")))
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .w_full()
+                    .flex()
+                    .justify_center()
+                    .child(small().relative().top(px(2.)).child(format!("{:.0} s", LENGTH / 2.0))),
+            )
+            .child(small().right(px(5.)).top(px(2.)).child("Now"));
+        let pointed = self.spectrum.pointer.map(|Pointer { x, ago }| {
+            let line = || div().absolute().bg(rgb(TEXT));
+            let across = line().left_0().w_full().h(px(1.)).top(relative(1.0 - x));
+            let up = ago.map(|ago| {
+                let tip = tip(x, self.spectrum.view().past.level(x, ago), Some(ago));
+                // over the line, or under it at the top, and on the side where there's room
+                let tip = if x < 0.8 { tip.top(px(-28.)) } else { tip.top(px(8.)) };
+                let tip = if ago < LENGTH / 2.0 { tip.right(px(8.)) } else { tip.left(px(8.)) };
+                let corner = div().absolute().left(relative(1.0 - ago / LENGTH)).top(relative(1.0 - x));
+                let up = line().top_0().h_full().w(px(1.)).left(relative(1.0 - ago / LENGTH));
+                div().absolute().top_0().left_0().size_full().child(up).child(corner.child(tip))
+            });
+            div().absolute().top_0().left_0().size_full().child(across).children(up)
+        });
+        let inside = || div().absolute().top_0().left(px(GUTTER.0)).right_0().bottom(px(GUTTER.1));
+        picture()
+            .child(
+                inside()
+                    .debug_selector(|| "analyzer-spectrogram".into())
+                    .child(canvas(|_, _, _| (), draw).absolute().size_full())
+                    .children(pointed),
+            )
+            .child(div().absolute().top_0().left_0().w(px(GUTTER.0)).bottom(px(GUTTER.1)).children(marks))
+            .child(times)
+    }
+
+    /// Follows the mouse over one of the two pictures. Each leaves the other's alone.
+    fn follow_pointer(&self, past: bool, cx: &mut Context<Self>) -> impl Fn(Bounds<Pixels>, &mut Window) + 'static {
+        let mixer = cx.entity().downgrade();
+        move |bounds, window| {
+            let set = {
+                let mixer = mixer.clone();
+                move |pointer: Option<Pointer>, cx: &mut App| {
+                    let _ = mixer.update(cx, |this, _| {
+                        let now = &mut this.spectrum.pointer;
+                        if pointer.is_some() || now.is_some_and(|p| p.ago.is_some() == past) {
+                            *now = pointer;
+                        }
+                    });
+                }
+            };
+            let left = set.clone();
+            window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
+                if phase == DispatchPhase::Capture {
+                    let x = (e.position.x - bounds.left()) / bounds.size.width;
+                    let y = (e.position.y - bounds.top()) / bounds.size.height;
+                    let there = if past {
+                        Pointer { x: 1.0 - y, ago: Some((1.0 - x) * LENGTH) }
+                    } else {
+                        Pointer { x, ago: None }
+                    };
+                    set(bounds.contains(&e.position).then_some(there), cx);
+                }
+            });
+            window.on_mouse_event(move |_: &MouseExitEvent, phase, _, cx| {
+                if phase == DispatchPhase::Capture {
+                    left(None, cx);
+                }
+            });
+        }
+    }
+}
+
+fn is_main(hz: f32) -> bool {
+    hz == 100.0 || hz == 1000.0 || hz == 10_000.0
+}
+
+/// The frame of a picture
+fn picture() -> Div {
+    div().relative().flex_1().min_w_0().h_full().rounded(px(6.)).overflow_hidden().bg(rgb(TRACK))
+}
+
+/// What's under the mouse
+fn tip(x: f32, level: f32, ago: Option<f32>) -> Div {
+    let quiet = if level <= QUIETEST { "below " } else { "" };
+    let ago = ago.map_or(String::new(), |ago| format!("   {ago:.1} s ago"));
+    div()
+        .absolute()
+        .h(px(20.))
+        .px(px(8.))
+        .flex()
+        .items_center()
+        .whitespace_nowrap()
+        .rounded(px(4.))
+        .bg(rgb(HIGHLIGHT))
+        .text_size(px(11.))
+        .child(format!("{}   {quiet}{level:.0} dB{ago}", hertz(frequency(x))))
+}
+
+/// What the spectrogram's colours mean
+fn scale() -> impl IntoElement {
+    let parts = COLOURS.windows(2).map(|pair| {
+        let [(low, from), (high, to)] = [pair[0], pair[1]];
+        let part = div().h_full().w(relative(high - low));
+        part.bg(linear_gradient(90., linear_color_stop(rgb(from), 0.), linear_color_stop(rgb(to), 1.)))
+    });
+    let ends = div().flex().justify_between().text_size(px(9.)).line_height(px(12.)).text_color(rgb(SECONDARY));
+    div()
+        .mt(px(11.))
+        .flex()
+        .flex_col()
+        .gap(px(5.))
+        .child(div().w_full().h(px(6.)).rounded(px(3.)).overflow_hidden().flex().children(parts))
+        .child(ends.child(format!("{QUIETEST:.0} dB")).child("0 dB"))
 }
 
 #[cfg(test)]
@@ -707,9 +970,9 @@ mod tests {
                 }
                 s.transform();
                 s.draw(rate, 0.0);
-                let found = s.loudest.unwrap() as f64;
+                let found = s.view.loudest.unwrap() as f64;
                 assert!((found / hz - 1.0).abs() < 0.01, "{hz} Hz at {rate}: {found}");
-                let (wanted, top) = (decibels(level), s.shown.iter().copied().fold(QUIETEST, f32::max));
+                let (wanted, top) = (decibels(level), s.view.shown.iter().copied().fold(QUIETEST, f32::max));
                 // Hann's window shows a tone between two of its frequencies up to 1.4 dB too quiet
                 assert!((-1.6..0.1).contains(&(top - wanted)), "{hz} Hz at {rate}: {top} instead of {wanted}");
                 let at = s.level(across(hz as f32));
@@ -718,5 +981,29 @@ mod tests {
                 assert!(s.level(across(hz as f32 / 8.0).max(0.0)) < wanted - 50.0 || hz < 100.0);
             }
         }
+    }
+
+    #[test]
+    fn the_spectrogram_keeps_the_last_seconds() {
+        let mut past = Past::default();
+        let mut now = vec![QUIETEST; PARTS + 1];
+        now[PARTS] = 0.0;
+        assert!(!past.advance(&now, TICK * 0.5) && past.advance(&now, TICK * 0.6));
+        now[PARTS] = QUIETEST;
+        now[0] = -40.0;
+        past.advance(&now, TICK);
+        assert_eq!((past.level(1.0, 0.0), past.level(1.0, TICK * 1.5)), (QUIETEST, 0.0));
+        assert!((past.level(0.0, 0.0) + 40.0).abs() < 0.2);
+        // the picture has the latest at the right, and high notes at the top, which is its end
+        let file = past.bitmap();
+        let row = COLUMNS * 3;
+        assert_eq!(file.len(), 54 + row * (PARTS + 1));
+        let at = |x: usize, y: usize| &file[54 + y * row + x * 3..][..3];
+        assert_eq!(at(COLUMNS - 2, PARTS), [0xdc, 0xf6, 0xff]);
+        assert_eq!(at(COLUMNS - 1, PARTS), [0x12, 0x10, 0x0f]);
+        assert_ne!(at(COLUMNS - 1, 0), at(COLUMNS - 2, 0));
+        // what was missed isn't known
+        past.advance(&now, 3.0);
+        assert_eq!((past.level(0.0, 1.0), past.level(1.0, 1.0)), (QUIETEST, QUIETEST));
     }
 }

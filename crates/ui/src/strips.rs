@@ -423,11 +423,6 @@ impl Mixer {
         strip == what || matches!(strip, Fader::Input(i) if source(i))
     }
 
-    /// Whether something is an end of a strip's insert.
-    fn has_end(&self, strip: Fader, what: Fader) -> bool {
-        matches!(what, Fader::Send(s) | Fader::Return(s) if Some(s) == strip.strip())
-    }
-
     fn strip(&self, fader: Fader, name: &str, cx: &mut Context<Self>) -> AnyElement {
         let level = fader.level(self.controls());
         let (db, muted) = (level.db(), level.mute.load(Relaxed));
@@ -581,21 +576,6 @@ impl Mixer {
             Some(menu) if menu.list == List::Strip(fader) => Some((6., 48., self.list(menu, cx))),
             Some(menu) if Some(menu.list) == under => Some((6., 132., self.list(menu, cx))),
             // beside it, so that its fader and buttons stay visible
-            Some(Menu { list: List::Effects(s), focus, .. }) if Some(*s) == fader.strip() => {
-                Some((STRIP_WIDTH + 4., 180., self.panel(*s, name, focus, cx)))
-            }
-            Some(Menu { list: List::Analyzer(s), focus, .. }) if Some(*s) == fader.strip() => {
-                Some((STRIP_WIDTH + 4., 180., self.analyzer_panel(*s, name, focus, cx)))
-            }
-            Some(Menu { list: List::Plugins(f), focus, .. }) if *f == fader => {
-                Some((STRIP_WIDTH + 4., 180., self.plugin_panel(fader, name, focus, cx)))
-            }
-            Some(Menu { list: List::Matrix(f), focus, .. }) if *f == fader => {
-                Some((STRIP_WIDTH + 4., 180., self.matrix_panel(fader, name, focus, cx)))
-            }
-            Some(Menu { list: List::Insert(s), focus, .. }) if Some(*s) == fader.strip() => {
-                Some((STRIP_WIDTH + 4., 180., self.insert_panel(*s, name, focus, cx)))
-            }
             Some(Menu { list: List::Sendspin(s), focus, .. }) if Some(*s) == fader.strip() => {
                 Some((STRIP_WIDTH + 4., 180., self.sendspin_panel(*s, name, focus, cx)))
             }
@@ -608,17 +588,8 @@ impl Mixer {
             Some(Menu { list: List::Sent(b), focus, .. }) if fader == Fader::Bus(*b) => {
                 self.sent_panel(*b, name, focus, cx).map(|panel| (STRIP_WIDTH + 4., 180., panel))
             }
-            Some(Menu { list: List::Channels(f), focus, .. }) if self.has_end(fader, *f) => {
-                Some((STRIP_WIDTH + 4., 180., self.channel_panel(*f, focus, cx)))
-            }
-            Some(menu @ Menu { list: List::End(f), .. }) if self.has_end(fader, *f) => {
-                Some((STRIP_WIDTH + 4., 180., self.list(menu, cx)))
-            }
             Some(Menu { list: List::Channels(f), focus, .. }) if self.has(fader, *f) => {
                 Some((6., 180., self.channel_panel(*f, focus, cx)))
-            }
-            Some(Menu { list: List::Picker(f), focus, .. }) if *f == fader => {
-                Some((STRIP_WIDTH + 4., 100., self.picker_panel(fader, name, focus, cx)))
             }
             _ => None,
         };
@@ -708,7 +679,7 @@ impl Mixer {
             .into_any_element()
     }
 
-    fn list(&self, menu: &Menu, cx: &mut Context<Self>) -> AnyElement {
+    pub fn list(&self, menu: &Menu, cx: &mut Context<Self>) -> AnyElement {
         let label = |s: &SourcePlace| self.label(s);
         let found = menu.found.as_ref();
         let (title, rows, width) = match menu.list {
@@ -767,6 +738,9 @@ impl Mixer {
             }
         };
         let below = items.split_off(items.len() - below);
+        // the window with an insert can be low
+        let low = menu.list.tab().is_some();
+        let most = if low { (f32::from(self.options_size.height) - 80.0).min(400.0) } else { 400.0 };
         let list = div()
             .id("list")
             .role(Role::Menu)
@@ -785,7 +759,7 @@ impl Mixer {
             .bg(rgb(POPUP))
             .text_color(rgb(TEXT))
             .text_size(px(13.))
-            .child(div().id("rows").max_h(px(400.)).min_h_0().overflow_y_scroll().flex().flex_col().children(items))
+            .child(div().id("rows").max_h(px(most)).min_h_0().overflow_y_scroll().flex().flex_col().children(items))
             .children(below);
         // at the bottom of the window it opens upwards
         let corner = if matches!(menu.list, List::Sound | List::Main) { Anchor::BottomLeft } else { Anchor::TopLeft };
@@ -997,7 +971,7 @@ impl Mixer {
     }
 
     /// While a fader or a route is held, the mouse may be anywhere, even outside the window.
-    fn follow(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub fn follow(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mixer = cx.entity().downgrade();
         let listen = move |_: Bounds<gpui::Pixels>, (), window: &mut Window, _: &mut gpui::App| {
             let moved = mixer.clone();
@@ -1042,7 +1016,6 @@ fn title_bar() -> impl IntoElement {
 impl Render for Mixer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.update();
-        self.room = f32::from(window.viewport_size().width);
         window.request_animation_frame();
         let layout = self.layout.clone();
         let mut inputs: Vec<_> = layout.inputs.iter().map(|i| self.strip(Fader::Input(i.index), &i.name, cx)).collect();

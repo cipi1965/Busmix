@@ -6,6 +6,7 @@ use crate::effects::{Band, Dial, MOST, Reach, Shown};
 use crate::field::{Ended, Field};
 use crate::login::{self, Login};
 use crate::look::ROUTE_WIDTH;
+use crate::options::OPTIONS;
 use crate::plugins::Picker;
 use crate::remote::Control;
 use crate::timing::Timing;
@@ -16,8 +17,8 @@ use busmix_io::{
     SourcePlace, Status, Strip, files, new_id, platform,
 };
 use gpui::{
-    AppContext, Context, Entity, FocusHandle, KeyDownEvent, MouseButton, MouseMoveEvent, Pixels, Point, ScrollHandle,
-    Window, WindowBounds, px,
+    AnyWindowHandle, AppContext, Context, Entity, FocusHandle, KeyDownEvent, MouseButton, MouseMoveEvent, Pixels,
+    Point, ScrollHandle, Size, Window, WindowBounds, px, size,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -178,6 +179,21 @@ pub enum List {
     Channels(Fader),
 }
 
+impl List {
+    /// The strip and the tab of its options that this is, or that it opens from
+    pub fn tab(self) -> Option<(Strip, List)> {
+        match self {
+            List::Effects(s) | List::Insert(s) | List::Analyzer(s) => Some((s, self)),
+            List::Plugins(f) | List::Matrix(f) => Some((f.strip()?, self)),
+            List::Picker(f) => Some((f.strip()?, List::Plugins(f))),
+            List::End(Fader::Send(s) | Fader::Return(s)) | List::Channels(Fader::Send(s) | Fader::Return(s)) => {
+                Some((s, List::Insert(s)))
+            }
+            _ => None,
+        }
+    }
+}
+
 pub struct Menu {
     pub list: List,
     /// None until they're known
@@ -188,7 +204,7 @@ pub struct Menu {
     pub volume: Option<String>,
     pub focus: FocusHandle,
     /// What had the keyboard before
-    before: Option<FocusHandle>,
+    pub before: Option<FocusHandle>,
 }
 
 pub struct Mixer {
@@ -205,6 +221,18 @@ pub struct Mixer {
     /// How many servers a strip was paired with when another one was wanted, while its panel is open
     pub pairing: Option<usize>,
     pub menu: Option<Menu>,
+    /// What the window with a strip's options shows
+    pub options: Option<Menu>,
+    pub options_window: Option<AnyWindowHandle>,
+    /// It's on its way
+    pub options_opening: bool,
+    /// What has the keyboard there, unless something in it does
+    pub options_focus: FocusHandle,
+    /// How large it is inside, and where it is or was
+    pub options_size: Size<Pixels>,
+    pub options_bounds: Option<WindowBounds>,
+    /// The mixer's window read the audio side since the other one drew
+    is_read: bool,
     /// While its list is open
     pub picker: Option<Picker>,
     /// What's getting another name
@@ -238,8 +266,6 @@ pub struct Mixer {
     pub shown: Shown,
     /// The list that's open in that panel
     pub reach: Option<Reach>,
-    /// How wide the window is inside
-    pub room: f32,
     /// The levels in the open panel of an insert: out and back, in dB
     pub ends: [f32; 2],
     /// The band whose settings are shown there
@@ -351,6 +377,13 @@ impl Mixer {
             saved: Config::default(),
             session,
             menu: None,
+            options: None,
+            options_window: None,
+            options_opening: false,
+            options_focus: cx.focus_handle(),
+            options_size: size(px(OPTIONS.0), px(OPTIONS.1)),
+            options_bounds: None,
+            is_read: false,
             picker: None,
             renaming: None,
             matrix_to: None,
@@ -369,7 +402,6 @@ impl Mixer {
             dragged: false,
             shown: Shown::default(),
             reach: None,
-            room: f32::INFINITY,
             ends: [Level::MIN_DB; 2],
             band: Band::HighMid,
             scrolled: 0.0,
@@ -390,7 +422,6 @@ impl Mixer {
     /// Shows it in a new window. The one before is closed.
     pub fn show_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         (self.menu, self.renaming, self.fresh, self.drag, self.problem) = (None, None, None, None, None);
-        self.picker = None;
         self.session.watch_vban(false);
         // what had the keyboard is gone, such as a removed bus: keys must still work
         cx.on_focus_lost(window, |this, window, cx| {
@@ -421,11 +452,15 @@ impl Mixer {
     }
 
     pub fn open_menu(&mut self, list: List, window: &mut Window, cx: &mut Context<Self>) {
+        if list.tab().is_some() {
+            self.show_options(list, window, cx);
+            return;
+        }
         // from one to the next, it stays what had the keyboard before the first
         let before = self.menu.take().map_or_else(|| window.focused(cx), |m| m.before);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        (self.picker, self.pairing, self.reach) = (None, None, None);
+        self.pairing = None;
         if list == List::Remote {
             self.remote.look();
         }
@@ -444,11 +479,7 @@ impl Mixer {
         };
         self.menu = Some(Menu { list, found: None, device: None, volume, focus, before });
         self.problem = None;
-        if let List::Picker(_) = list {
-            self.picker = Some(Picker::new(window, cx));
-            self.session.look_for_plugins(false);
-        }
-        if let List::Insert(_) | List::Sendspin(_) = list {
+        if let List::Sendspin(_) = list {
             self.ends = [Level::MIN_DB; 2];
         }
         if matches!(
@@ -457,11 +488,6 @@ impl Mixer {
                 | List::Main
                 | List::Remote
                 | List::Login
-                | List::Plugins(_)
-                | List::Picker(_)
-                | List::Matrix(_)
-                | List::Analyzer(_)
-                | List::Insert(_)
                 | List::Sendspin(_)
                 | List::Streams(_)
                 | List::Stream(_)
@@ -471,12 +497,12 @@ impl Mixer {
             cx.notify();
             return;
         }
-        if let List::Effects(strip) = list {
-            self.shown = Shown::default();
-            self.shown.update(strip.effects(self.session.controls()), 0.0);
-            cx.notify();
-            return;
-        }
+        self.find_devices(list, cx);
+        cx.notify();
+    }
+
+    /// Finds what an open list offers.
+    pub fn find_devices(&self, list: List, cx: &mut Context<Self>) {
         let find = || (platform::devices().unwrap_or_default(), platform::apps().unwrap_or_default());
         cx.spawn(async move |this, cx| {
             platform::try_devices();
@@ -484,7 +510,7 @@ impl Mixer {
                 let found = cx.background_executor().spawn(async move { find() }).await;
                 let more = found.0.iter().any(|d| d.is_tried());
                 let open = this.update(cx, |this, cx| {
-                    let menu = this.menu.as_mut().filter(|m| m.list == list);
+                    let menu = [&mut this.menu, &mut this.options].into_iter().flatten().find(|m| m.list == list);
                     let open = menu.map(|menu| menu.found = Some(found)).is_some();
                     cx.notify();
                     open
@@ -497,11 +523,10 @@ impl Mixer {
             }
         })
         .detach();
-        cx.notify();
     }
 
     pub fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        (self.fresh, self.picker, self.reach) = (None, None, None);
+        self.fresh = None;
         self.remote.finish(cx);
         self.vban.finish(cx);
         self.session.watch_vban(false);
@@ -511,18 +536,15 @@ impl Mixer {
         }
     }
 
-    /// One step back: to the panel a list belongs to, if it does.
+    /// One step back, in whichever window it is.
     pub fn leave_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.reach.take().is_some() {
-            cx.notify();
-        } else if !self.leave_end(window, cx) {
-            self.close_menu(window, cx);
-        }
+        if self.has_options(window) { self.leave_options(window, cx) } else { self.close_menu(window, cx) }
     }
 
     pub fn key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let menu = self.menu.is_some();
-        if self.pick_with(e.keystroke.key.as_str(), window, cx) {
+        let options = self.has_options(window);
+        let menu = options || self.menu.is_some();
+        if options && self.pick_with(e.keystroke.key.as_str(), window, cx) {
             cx.stop_propagation();
             return;
         }
@@ -644,6 +666,12 @@ impl Mixer {
 
     /// Does what was chosen in the open list.
     pub fn act(&mut self, act: Act, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let (Act::End(device), Some(List::End(end))) = (&act, self.options.as_ref().map(|m| m.list)) {
+            let connected = self.connect_end(end, device.clone());
+            self.leave_options(window, cx);
+            self.problem = connected.err();
+            return;
+        }
         let Some(list) = self.menu.as_ref().map(|m| m.list) else { return };
         if let (Act::Source(from), List::Sources(input)) = (&act, list) {
             // several can be chosen, so the list stays open
@@ -656,12 +684,6 @@ impl Mixer {
         }
         if let (Act::Streams, List::Sources(input)) = (&act, list) {
             self.open_menu(List::Streams(input), window, cx);
-            return;
-        }
-        if let (Act::End(device), List::End(end)) = (&act, list) {
-            let connected = self.connect_end(end, device.clone());
-            self.leave_end(window, cx);
-            self.problem = connected.err();
             return;
         }
         if let Act::Sound(sound) = act {
@@ -760,8 +782,21 @@ impl Mixer {
         cx.notify();
     }
 
+    /// Reads the audio side for the window with a strip's options, unless the mixer's just did. That one doesn't draw
+    /// while it's covered.
+    pub fn update_options(&mut self) {
+        if self.is_read {
+            // what was pressed a moment ago has to be seen
+            self.layout = self.session.layout();
+        } else {
+            self.update();
+        }
+        self.is_read = false;
+    }
+
     /// Reads the audio side.
     pub fn update(&mut self) {
+        self.is_read = true;
         let time = self.timing.frame();
         let fall = time.as_secs_f32() * FALL;
         self.status = self.session.status();
@@ -789,11 +824,12 @@ impl Mixer {
         }
         self.update_vban();
         self.remote.update();
-        if let Some(List::Effects(strip)) = self.menu.as_ref().map(|m| m.list) {
+        let options = self.options.as_ref().and_then(|m| m.list.tab()).map(|(_, tab)| tab);
+        if let Some(List::Effects(strip)) = options {
             self.shown.update(strip.effects(self.session.controls()), fall);
         }
         let controls = self.session.controls();
-        if let Some(List::Insert(strip)) = self.menu.as_ref().map(|m| m.list) {
+        if let Some(List::Insert(strip)) = options {
             let detour = strip.detour(controls);
             for (shown, level) in self.ends.iter_mut().zip([&detour.send, &detour.back]) {
                 let peak = level.take_peaks().into_iter().fold(0.0, f32::max);
@@ -810,7 +846,7 @@ impl Mixer {
         for (shown, effects) in self.reductions.iter_mut().zip(effects) {
             *shown = effects.compressor.take_reduction().max(*shown - fall).clamp(0.0, MOST);
         }
-        let opens = self.timing.frame().as_secs_f32() * OPENS;
+        let opens = time.as_secs_f32() * OPENS;
         for (shown, input) in self.gates.iter_mut().zip(&controls.inputs) {
             *shown = input.effects.gate.take_reduction().max(*shown - opens).max(0.0);
         }
@@ -834,9 +870,8 @@ impl Mixer {
             }
         }
         self.history.advance(time.as_secs_f32());
-        let open = self.menu.as_ref().map(|m| m.list);
-        self.spectrum.update(controls, open, self.layout.sound.rate, time, fall);
-        if let Some(List::Analyzer(strip)) = open {
+        self.spectrum.update(controls, options, self.layout.sound.rate, time, fall);
+        if let Some(List::Analyzer(strip)) = options {
             self.spectrum.tell(&self.highest[strip.place()]);
         }
     }
@@ -1029,10 +1064,31 @@ mod tests {
         cx.simulate_click(bounds.center(), Modifiers::none());
         cx.run_until_parked();
     }
-    /// Opens a strip's panel at one of its tabs.
-    fn tab(cx: &mut VisualTestContext, options: &'static str, tab: &'static str) {
-        click(cx, options);
-        click(cx, tab);
+    /// The window with a strip's options
+    fn options(view: &Entity<Mixer>, cx: &mut VisualTestContext) -> VisualTestContext {
+        cx.run_until_parked();
+        let window = read(view, cx, |m| m.options_window).expect("no options");
+        let mut cx = VisualTestContext::from_window(window, cx);
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        cx
+    }
+    /// Opens it at one of its tabs.
+    fn tab(
+        view: &Entity<Mixer>,
+        cx: &mut VisualTestContext,
+        button: &'static str,
+        tab: &'static str,
+    ) -> VisualTestContext {
+        click(cx, button);
+        let mut options = options(view, cx);
+        click(&mut options, tab);
+        options
+    }
+    /// What it shows
+    fn shown(view: &Entity<Mixer>, cx: &mut VisualTestContext) -> Option<List> {
+        cx.run_until_parked();
+        read(view, cx, |m| m.options.as_ref().map(|m| m.list))
     }
     fn read<T>(view: &Entity<Mixer>, cx: &mut VisualTestContext, f: impl FnOnce(&Mixer) -> T) -> T {
         view.read_with(cx, |m, _| f(m))
@@ -1164,10 +1220,11 @@ mod tests {
     fn an_insert_is_set_in_its_panel(cx: &mut TestAppContext) {
         let (view, cx) = open(None, cx);
         let detour = |cx: &mut VisualTestContext| config(&view, cx).inputs[0].detour.clone();
-        let list = |cx: &mut VisualTestContext| read(&view, cx, |m| m.menu.as_ref().map(|m| m.list));
+        let list = |cx: &mut VisualTestContext| shown(&view, cx);
         let strip = Strip::Input(0);
         assert!(cx.debug_bounds("options-bus-1").is_some(), "buses have one too");
-        tab(cx, "options-input-0", "tab-insert");
+        let main = cx;
+        let cx = &mut tab(&view, main, "options-input-0", "tab-insert");
         assert_eq!(list(cx), Some(List::Insert(strip)));
         click(cx, "insert-daw");
         click(cx, "insert-silent");
@@ -1214,8 +1271,7 @@ mod tests {
         // with more channels it only says why it rests
         view.update(cx, |m, _| m.session.set_channels(strip, 4)).unwrap();
         cx.run_until_parked();
-        tab(cx, "options-input-0", "tab-insert");
-        cx.run_until_parked();
+        let cx = &mut tab(&view, main, "options-input-0", "tab-insert");
         assert!(cx.debug_bounds("insert-daw").is_none());
     }
 
@@ -1577,6 +1633,13 @@ mod tests {
             assert_eq!(m.gate(strip), Some(1.0));
             m.controls().buses[0].effects.gate.on.store(true, Relaxed);
             assert_eq!(m.gate(Strip::Bus(0)), None, "buses have none");
+            // the light comes on again in a moment
+            m.gates[0] = 40.0;
+            m.update();
+            let before = m.gates[0];
+            std::thread::sleep(Duration::from_millis(50));
+            m.update();
+            assert!(m.gates[0] <= before - 9.9, "{before} dB, then {}", m.gates[0]);
         });
     }
 
@@ -1584,7 +1647,7 @@ mod tests {
     #[cfg_attr(not(debug_assertions), ignore = "GPUI knows where things are only in debug builds")]
     fn badges_say_what_is_in_use_and_open_it(cx: &mut TestAppContext) {
         let (view, cx) = open(None, cx);
-        let shown = |cx: &mut VisualTestContext| read(&view, cx, |m| m.menu.as_ref().map(|m| m.list));
+        let shown = |cx: &mut VisualTestContext| shown(&view, cx);
         let strip = Strip::Input(0);
         read(&view, cx, |m| {
             let effects = strip.effects(m.controls());
@@ -1620,14 +1683,14 @@ mod tests {
             ("tab-analyzer", List::Analyzer(strip)),
             ("tab-effects", List::Effects(strip)),
         ] {
-            click(cx, name);
+            click(&mut options(&view, cx), name);
             assert_eq!(shown(cx), Some(list));
         }
-        cx.simulate_keystrokes("escape");
+        options(&view, cx).simulate_keystrokes("escape");
         assert_eq!(shown(cx), None);
         click(cx, "badge-matrix-input-0");
         assert_eq!(shown(cx), Some(List::Matrix(Fader::Input(0))));
-        cx.simulate_keystrokes("escape");
+        options(&view, cx).simulate_keystrokes("escape");
         // that device isn't there, which takes a moment to find out, so the insert is what Options opens
         for _ in 0..100 {
             std::thread::sleep(Duration::from_millis(50));
@@ -1663,7 +1726,7 @@ mod tests {
             }
             panic!("no {what}");
         };
-        let list = |cx: &mut VisualTestContext| read(&view, cx, |m| m.menu.as_ref().map(|m| m.list));
+        let list = |cx: &mut VisualTestContext| shown(&view, cx);
         assert!(cx.debug_bounds("peak-bus-0").is_none(), "nothing goes there");
         wait(cx, "peak", &|m| m.highest[0].lines()[0] > -30.0);
         assert!(cx.debug_bounds("peak-input-0").is_some());
@@ -1675,10 +1738,22 @@ mod tests {
 
         click(cx, "wave-input-0");
         assert_eq!(list(cx), Some(List::Analyzer(Strip::Input(0))));
+        let main = cx;
+        let cx = &mut options(&view, main);
         wait(cx, "tone", &|m| m.spectrum.loudest().is_some_and(|hz| (hz - 440.0).abs() < 2.0));
+        // and it stays in the past
+        wait(cx, "second", &|m| m.spectrum.past(1.0).1 > -30.0);
+        assert!((read(&view, cx, |m| m.spectrum.past(1.0).0) - crate::effects::across(440.0)).abs() < 0.01);
+        assert!(read(&view, cx, |m| m.spectrum.past(9.9).1) <= -80.0, "nothing is known from before it was opened");
+        let past = cx.debug_bounds("analyzer-spectrogram").unwrap();
+        let at = past.origin + point(past.size.width * 0.75, past.size.height * 0.25);
+        cx.simulate_mouse_move(at, None, Modifiers::none());
+        let (x, ago) = read(&view, cx, |m| m.spectrum.pointer().unwrap());
+        assert!((x - 0.75).abs() < 0.01 && (ago.unwrap() - 2.5).abs() < 0.05, "{x} {ago:?}");
         let graph = cx.debug_bounds("analyzer-frequencies").unwrap();
         cx.simulate_mouse_move(graph.center(), None, Modifiers::none());
-        assert!((read(&view, cx, |m| m.spectrum.pointer().unwrap()) - 0.5).abs() < 0.01);
+        let (x, ago) = read(&view, cx, |m| m.spectrum.pointer().unwrap());
+        assert!((x - 0.5).abs() < 0.01 && ago.is_none());
         cx.simulate_mouse_move(graph.origin - point(px(5.), px(5.)), None, Modifiers::none());
         assert_eq!(read(&view, cx, |m| m.spectrum.pointer()), None);
         // a stopped picture stays, and goes on
@@ -1691,8 +1766,55 @@ mod tests {
         // before the fader it's still there
         click(cx, "tab-effects");
         wait(cx, "tone", &|m| m.spectrum.loudest().is_some_and(|hz| (hz - 440.0).abs() < 2.0));
-        click(cx, "effects-close");
-        wait(cx, "end", &|m| m.spectrum.loudest().is_none());
+        cx.simulate_keystrokes("escape");
+        wait(main, "end", &|m| m.spectrum.loudest().is_none());
+    }
+
+    #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "GPUI knows where things are only in debug builds")]
+    fn options_have_their_own_window(cx: &mut TestAppContext) {
+        let (view, cx) = open(None, cx);
+        let windows = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.windows().len()
+        };
+        // asked for twice before it's there, it's still one
+        view.update_in(cx, |m, window, cx| {
+            m.open_options(List::Matrix(Fader::Input(0)), window, cx);
+            m.open_options(List::Effects(Strip::Input(0)), window, cx);
+        });
+        assert_eq!((windows(cx), shown(&view, cx)), (2, Some(List::Effects(Strip::Input(0)))));
+        let first = read(&view, cx, |m| m.options_window);
+        assert_eq!(options(&view, cx).window_title().as_deref(), Some("Tone"));
+        // the mixer goes on beside it
+        click(cx, "mute-input-0");
+        click(cx, "sound");
+        assert!(config(&view, cx).inputs[0].mute && read(&view, cx, |m| m.menu.is_some()));
+        cx.simulate_keystrokes("escape");
+        assert!(read(&view, cx, |m| m.menu.is_none() && m.options.is_some()));
+        // another strip gets the same one
+        click(cx, "options-bus-1");
+        assert_eq!((windows(cx), read(&view, cx, |m| m.options_window)), (2, first));
+        assert_eq!(options(&view, cx).window_title().as_deref(), Some("First"));
+        read(&view, cx, |m| m.session.rename_bus(1, "Stage").unwrap());
+        view.update(cx, |_, cx| cx.notify());
+        assert_eq!(options(&view, cx).window_title().as_deref(), Some("Stage"));
+
+        // it comes back where it was, and as large
+        let mut there = options(&view, cx);
+        there.simulate_resize(size(px(1200.), px(500.)));
+        there.run_until_parked();
+        there.update(|window, _| window.remove_window());
+        assert_eq!((windows(cx), shown(&view, cx)), (1, None));
+        assert!(read(&view, cx, |m| m.options_window.is_none()));
+        click(cx, "options-bus-1");
+        let now = options(&view, cx).update(|window, _| window.viewport_size());
+        assert_eq!(now, size(px(1200.), px(500.)));
+
+        // without its strip there's nothing to show
+        read(&view, cx, |m| m.session.remove_bus(1));
+        view.update(cx, |_, cx| cx.notify());
+        assert_eq!((windows(cx), shown(&view, cx)), (1, None));
     }
 
     #[gpui::test]
@@ -1710,6 +1832,8 @@ mod tests {
         let input = |cx: &mut VisualTestContext| config(&view, cx).inputs.swap_remove(0);
         assert!(cx.debug_bounds("badge-gate-input-0").is_none());
         click(cx, "options-input-0");
+        let main = cx;
+        let cx = &mut options(&view, main);
         assert!(!input(cx).gate.on, "opening the panel changes nothing");
         ["switch-gate", "switch-equalizer", "switch-compressor"].into_iter().for_each(|s| click(cx, s));
         let now = input(cx);
@@ -1735,10 +1859,13 @@ mod tests {
         assert_eq!(input(cx).compressor.ratio, 3.0);
 
         // a point goes both ways: up by a sixth of the graph is 6 dB, right by a third is ten times the frequency
-        drag(cx, "point-Low", 340. / 3., -140. / 6.);
+        let graph = |cx: &mut VisualTestContext| read(&view, cx, |m| m.graph_size());
+        let [width, height] = graph(cx);
+        assert_eq!(width, 340., "with all columns beside it");
+        drag(cx, "point-Low", width / 3., -height / 6.);
         let now = input(cx).equalizer;
         assert!((now.low_gain - 6.0).abs() < 0.3 && now.low == 1000.0, "{now:?}");
-        drag(cx, "point-Cut", 340. / 6., -50.);
+        drag(cx, "point-Cut", width / 6., -50.);
         let now = input(cx).equalizer;
         assert!(now.cutting && (245.0..262.0).contains(&now.cut), "{now:?}");
         // moving it chose it, so its settings are below
@@ -1784,7 +1911,7 @@ mod tests {
         assert_eq!(input(cx).ducking.listens_to, [other]);
         // back to the panel, not out of it
         cx.simulate_keystrokes("escape");
-        assert!(read(&view, cx, |m| m.menu.is_some() && m.reach.is_none()));
+        assert!(read(&view, cx, |m| m.options.is_some() && m.reach.is_none()));
         click(cx, "ducking-acts");
         click(cx, "reach-0");
         assert_eq!(input(cx).ducking.acts_on, Some(vec![bus]));
@@ -1794,10 +1921,10 @@ mod tests {
         assert_eq!(input(cx).ducking.acts_on, None);
         cx.simulate_keystrokes("escape");
         // in the narrowest window there's less of the panel, and the rest is scrolled to
-        cx.simulate_resize(size(px(800.), px(720.)));
+        cx.simulate_resize(size(px(800.), px(388.)));
         cx.run_until_parked();
-        let close = cx.debug_bounds("effects-close").unwrap();
-        assert!(close.left() > px(0.) && close.right() < px(800.), "{close:?}");
+        let reset = cx.debug_bounds("effects-reset").unwrap();
+        assert!(reset.left() > px(0.) && reset.right() < px(800.), "{reset:?}");
         let column = |cx: &mut VisualTestContext| cx.debug_bounds("switch-ducking").unwrap();
         assert!(column(cx).right() > px(800.));
         // over a dial too
@@ -1809,41 +1936,45 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(column(cx).right() < px(800.), "{:?}", column(cx));
+        // in a larger one, the equalizer gets the rest, and its points still follow the mouse
         cx.simulate_resize(size(px(1500.), px(720.)));
         cx.run_until_parked();
+        let [width, height] = graph(cx);
+        assert!(width > 800. && height > 400. && column(cx).right() < px(1500.));
+        click(cx, "effects-reset");
+        drag(cx, "point-Low", width / 3., -height / 6.);
+        let now = input(cx).equalizer;
+        assert!((now.low_gain - 6.0).abs() < 0.3 && now.low == 1000.0, "{now:?}");
         // a click elsewhere closes only the list
         click(cx, "ducking-listens");
         click(cx, "switch-gate");
-        assert!(read(&view, cx, |m| m.menu.is_some() && m.reach.is_none()));
+        assert!(read(&view, cx, |m| m.options.is_some() && m.reach.is_none()));
 
         click(cx, "effects-reset");
         assert_eq!(input(cx), Config::parse(SETUP).unwrap().inputs[0]);
         cx.simulate_keystrokes("escape");
-        assert!(read(&view, cx, |m| m.menu.is_none()));
-        // the panel is gone, and its places are free again
-        click(cx, "options-input-0");
-        click(cx, "effects-close");
-        assert!(read(&view, cx, |m| m.menu.is_none()));
+        assert_eq!(shown(&view, main), None);
 
         // a bus has a limiter instead of the gate
         let bus = |cx: &mut VisualTestContext| config(&view, cx).buses.swap_remove(0);
-        click(cx, "options-bus-0");
+        click(main, "options-bus-0");
+        let cx = &mut options(&view, main);
+        let [_, height] = graph(cx);
         assert!(cx.debug_bounds("switch-gate").is_none());
         assert!(cx.debug_bounds("ducking-listens").is_some() && cx.debug_bounds("ducking-acts").is_none());
         ["switch-noise", "switch-equalizer", "switch-compressor", "switch-limiter"]
             .into_iter()
             .for_each(|s| click(cx, s));
         drag(cx, "dial-Ceiling", -900., 0.);
-        drag(cx, "point-Low", 0., -140. / 6.);
+        drag(cx, "point-Low", 0., -height / 6.);
         let now = bus(cx);
         assert!(now.noise.on && now.equalizer.on && now.compressor.on && now.limiter.on);
-        assert!(cx.debug_bounds("badge-noise-bus-0").is_some());
+        assert!(main.debug_bounds("badge-noise-bus-0").is_some());
         assert_eq!(now.limiter.ceiling, -24.0);
         assert!((now.equalizer.low_gain - 6.0).abs() < 0.3);
         assert_eq!(input(cx), Config::parse(SETUP).unwrap().inputs[0], "the input is as it was");
         click(cx, "effects-reset");
         assert_eq!(bus(cx), Config::parse(SETUP).unwrap().buses[0]);
-        click(cx, "effects-close");
     }
 
     #[gpui::test]
@@ -1924,17 +2055,12 @@ mod tests {
         let plugins = |cx: &mut VisualTestContext| -> Vec<(String, bool)> {
             config(&view, cx).inputs[0].plugins.iter().map(|p| (p.name.clone(), p.on)).collect()
         };
-        let list = |cx: &mut VisualTestContext| read(&view, cx, |m| m.menu.as_ref().map(|m| m.list));
+        let list = |cx: &mut VisualTestContext| shown(&view, cx);
         let (ours, picker) = (Some(List::Plugins(Fader::Input(0))), Some(List::Picker(Fader::Input(0))));
+        let main = cx;
+        let cx = &mut tab(&view, main, "options-input-0", "tab-plugins");
         for name in ["one", "two", "three"] {
-            if name == "one" {
-                tab(cx, "options-input-0", "tab-plugins");
-            } else {
-                click(cx, "add-plugin");
-            }
-            if name == "one" {
-                click(cx, "add-plugin");
-            }
+            click(cx, "add-plugin");
             assert_eq!(list(cx), picker);
             let plugin = busmix_io::FoundPlugin {
                 kind: busmix_io::Kind::Test,
@@ -1975,13 +2101,12 @@ mod tests {
         cx.simulate_keystrokes("escape");
         assert_eq!(list(cx), ours);
         cx.simulate_keystrokes("escape");
-        assert_eq!(list(cx), None);
-        // buses have them too, and a click beside closes all
-        tab(cx, "options-bus-1", "tab-plugins");
+        assert_eq!(list(main), None);
+        // buses have them too, and a click beside the list closes only that
+        let cx = &mut tab(&view, main, "options-bus-1", "tab-plugins");
         click(cx, "add-plugin");
-        click(cx, "mute-input-0");
-        assert_eq!(list(cx), None);
-        assert!(!config(&view, cx).inputs[0].mute);
+        cx.simulate_click(point(px(900.), px(380.)), Modifiers::none());
+        assert_eq!(list(cx), Some(List::Plugins(Fader::Bus(1))));
     }
 
     #[gpui::test]
@@ -1997,13 +2122,13 @@ mod tests {
         assert_eq!((config(&view, cx).inputs[0].channels, list(cx)), (6, Some(List::Strip(tone))));
         cx.simulate_keystrokes("escape");
         // plugins don't work there, and it says so instead of offering them
-        tab(cx, "options-input-0", "tab-plugins");
+        let main = cx;
+        let cx = &mut tab(&view, main, "options-input-0", "tab-plugins");
         assert!(cx.debug_bounds("add-plugin").is_none());
-        click(cx, "plugins-close");
 
         // the panel shows the bus it goes to, with the surround fold as nothing was changed
-        tab(cx, "options-input-0", "tab-matrix");
-        assert_eq!(list(cx), Some(List::Matrix(tone)));
+        click(cx, "tab-matrix");
+        assert_eq!(shown(&view, cx), Some(List::Matrix(tone)));
         assert!(cx.debug_bounds("cell-6-2").is_some());
         assert!(cx.debug_bounds("cell-7-1").is_none() && cx.debug_bounds("cell-1-3").is_none());
         assert!(cx.debug_bounds("matrix-to-1").is_some() && cx.debug_bounds("matrix-to-2").is_none());
@@ -2040,21 +2165,24 @@ mod tests {
         cx.simulate_keystrokes("escape");
 
         // a right click opens it for that bus, also where the strip doesn't go, and changes no route
+        let cx = main;
         cx.run_until_parked();
         let at = cx.debug_bounds("route-input-0-2").unwrap().center();
         cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
         cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
         cx.run_until_parked();
-        assert_eq!((list(cx), config(&view, cx).inputs[0].to.len()), (Some(List::Matrix(tone)), 1));
+        assert_eq!((shown(&view, cx), config(&view, cx).inputs[0].to.len()), (Some(List::Matrix(tone)), 1));
+        let main = cx;
+        let cx = &mut options(&view, main);
         click(cx, "cell-1-2");
         assert_eq!(config(&view, cx).inputs[0].grids.keys().collect::<Vec<_>>(), ["b"]);
         click(cx, "matrix-to-1");
-        click(cx, "matrix-close");
         // one that goes nowhere has nothing to show
-        tab(cx, "options-bus-2", "tab-matrix");
+        let cx = &mut tab(&view, main, "options-bus-2", "tab-matrix");
         assert!(cx.debug_bounds("cell-1-1").is_none());
         cx.simulate_keystrokes("escape");
         // a grid that no longer fits is as at first
+        let cx = main;
         click(cx, "menu-input-0");
         click(cx, "width-2");
         assert_eq!((config(&view, cx).inputs[0].channels, kept(cx)), (2, 0));
