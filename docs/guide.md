@@ -1,0 +1,116 @@
+# How Busmix works
+
+What the window doesn't say by itself, and how things are called in the setup file. The [README](../README.md) is about
+installing Busmix.
+
+## The setup
+
+The window keeps its setup in `~/Library/Application Support/Busmix` or `%APPDATA%\Busmix`. Only one mixer can run at a
+time. `busmix run` also reads files from before buses had names.
+
+Applications know a virtual device by the ID in the setup, so it can get another name while they use it.
+
+## Buffer, sample rate and main output
+
+The button at the bottom of the window sets the buffer and the sample rate (`[sound]` in the file: `rate = 48000`,
+`buffer = 480`). The buffer is in samples of that rate; a device that can't have it takes the nearest size it can. The
+virtual devices change their rate too, and real devices keep theirs and are converted.
+
+A device can have a buffer of its own, chosen in the same place (`[sound.devices]` in the file, with the devices' IDs:
+`"BuiltInSpeakerDevice" = 64`). An ASIO device has one for its inputs and outputs. The mixer works in the blocks of the
+main output, so that one's size counts for the delay of everything. Versions up to 0.10.1 can't read such a file.
+
+The other button there chooses the main output (`main = "<ID of a physical bus>"` in `[sound]`). It has the least delay,
+and so have the inputs of the same device if that runs at the mixer's rate. A chosen one that returns becomes the main
+output again, which stops the sound for a moment.
+
+The main output is the clock: its audio callback runs the engine. It's the chosen physical bus or, without a choice or
+while that one isn't connected, the first with a connected device. Every other device is joined by a `link`,
+which resamples very slightly faster or slower to keep a constant delay. Nothing on an audio thread locks, allocates or
+waits.
+
+## Faders and routes
+
+A strip's bus buttons are also small faders: drag one sideways to make that route quieter (`levels` in the file, in dB
+by bus ID). They go up to 0 dB; the strip's fader is for all its routes together.
+
+A physical bus's fader can also be its device's volume ("Fader sets the device's volume" in the bus's menu,
+`device_volume = true` in the file). Then 0 dB is the device's 100 %, what's above that is done by the mixer, and the
+system's volume and mute move the fader as well. When it's first asked, the device is turned down by 3 dB for a moment, as
+some, like NDI's on the Mac, only claim to have a volume. ASIO devices have none.
+
+## Noise removal and ducking
+
+Noise removal is RNNoise, a small neural network that knows voices, from the library `nnnoiseless`. It also takes music
+away. Ducking hears its inputs after their effects and before their faders; one that's muted, or silent because of others'
+solo, turns nothing down. In the file they are `noise` (`on`, `amount`) and `ducking` (`on`, `threshold`, `range`,
+`attack`, `hold`, `release`, `listens_to` with the IDs of inputs, and for an input `acts_on` with those of buses, if it's
+not all of them). Versions up to 0.10.1 can't read a file that has them, and 0.11.0 can't
+read one with noise removal on a bus.
+
+## Inserts
+
+An insert (`insert` of an input or a bus in the file) goes through devices (`output` and `input`, with `outputs` and
+`inputs` for the channels) or a DAW (`daw = true`). For a DAW on the Mac there are two virtual devices with the strip's
+name, "... send" to record from and "... return" to play to; on Windows they are channels of Busmix's ASIO device. A DAW
+that takes only one device needs both joined in Audio MIDI Setup. While the return's device is gone, or no program plays
+to it, the strip plays its own sound, or nothing with `silent = true`. The strip is later by the way out and back, which
+the panel can measure; others don't wait for it. It works on strips with 2 channels.
+
+## Sendspin
+
+Sendspin devices (`from = "sendspin"` as a source, `sendspin = true` on a bus) are one for each strip, with its name. They're
+found over mDNS (`_sendspin._tcp`), listen on TCP ports from 8928, and only do something for servers that were paired with
+the code in the strip's panel. The secrets are in `sendspin.toml`, next to the setup but not part of it; they go when the
+strip stops being a device. Sound is stereo at 48 kHz without compression. What a server plays is timed so that the main
+output plays it when it should: that counts the mixer's own buffers and what the device says about its delay, but not the
+delay of plugins and inserts, for which the server can set one. Buses on other devices are off by their difference.
+
+## Plugins
+
+Plugins are looked for in the usual VST3 folders, and in `BUSMIX_VST3` if that's set. Each one is first tried in a
+program of its own; `plugins.toml`, next to the setup, remembers how that went until the plugin changes.
+`busmix-plugins` has to be next to the program that uses it. Not supported: VST2, instruments, side chains, plugins
+that aren't stereo, and Intel plugins on Apple silicon.
+
+A strip with plugins hands each block to `busmix-plugins` and takes the result with the next one, so its sound comes one
+block later, plus what the plugins add. What isn't ready in time is heard without plugins. If the program ends or a
+plugin hangs, the mixer starts it again with the last settings; after three times within ten minutes, that plugin stays
+off until someone tries again.
+
+## Remote control
+
+Controllers such as Bitfocus Companion can connect over WebSocket once Remote is turned on at the bottom of the window, or
+with `busmix run --remote`; [PROTOCOL.md](../crates/remote/PROTOCOL.md) says what they send and get. Who may
+connect is in `remote.toml`, next to the setup: only this computer at first, and others with the password that's in it.
+
+## Opening at login
+
+The mixer has an icon in the Mac's menu bar or Windows' tray. "Open at login" at the bottom of the window also sets
+whether it then shows its window, and whether the close button hides it or quits; `window.toml`, next to the setup,
+remembers that. `--background` starts it without a window.
+
+## Applications on Windows
+
+Windows can't mute an application that is being recorded. So one that's a source plays to the virtual output of its input
+instead: the mixer chooses that for it, as Windows' volume mixer would. An input that doesn't show as an output gets one
+for its applications, which Windows lists too. As Windows mixes what they play, it also sets how loud each one is, and
+can't make it louder than it is: their faders end at 0 dB. An application returns to its earlier output when it's removed
+or the mixer ends. One that looks for its output only when it starts has to be started again, and one with an output
+chosen in its own settings stays there. Microsoft doesn't document how to do this: where it doesn't work, with "Also play
+directly", and in a second input, the application is recorded, and heard wherever it plays too.
+
+Windows makes a new output the default one. `default` in a configuration still means the last real one.
+
+## ASIO on Windows
+
+Devices with an ASIO driver are in the lists too, one at a time. Each driver is first tried by
+`busmix-plugins`, a program of its own; one that crashes there isn't used until Busmix is started again. If the main
+output is an ASIO device at the mixer's rate, its inputs are in the same block as its outputs, without any delay between.
+
+In DAWs, Busmix is an ASIO device itself (64 bits), with the channels of all inputs that have the source "Output in DAWs"
+and of all buses that show as a microphone in DAWs. Several can use it at once. What they play is in the mixer two
+of their buffers later, or a little more if theirs are smaller than the mixer's.
+The installer sets it up; by hand, as administrator and from a folder where it can stay:
+
+    regsvr32 busmix_asio.dll

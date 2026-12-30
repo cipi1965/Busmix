@@ -1,9 +1,7 @@
 //! Sessions with devices that come and go. Everything played is silent.
 
 use busmix_io::engine::{Cell, Grid, Matrix};
-use busmix_io::{
-    Bus, Config, Crossing, DetourPlace, From, Goes, Input, Session, SlotStatus, Sound, Source, Strip, new_id,
-};
+use busmix_io::{Bus, Config, Crossing, From, Goes, Input, Session, SlotStatus, Sound, Source, Strip, new_id};
 use std::time::{Duration, Instant};
 
 fn until(session: &Session, what: &str, ready: impl Fn(&Session) -> bool) {
@@ -319,6 +317,7 @@ fn a_missing_device_is_reported_and_harms_nothing() {
 #[cfg(target_os = "macos")]
 mod unplugging {
     use super::*;
+    use busmix_io::DetourPlace;
     use busmix_io::platform;
     use objc2_core_audio::*;
     use objc2_core_foundation::{CFArray, CFBoolean, CFDictionary, CFString, CFType};

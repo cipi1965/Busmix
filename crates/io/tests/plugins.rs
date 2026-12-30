@@ -1,8 +1,9 @@
 //! Plugins in their own program, also ones that go wrong. Build `busmix-plugin-host` first.
 
 use busmix_io::{Condition, Config, Kind, Plugin, Session, Sound, Strip};
-use std::sync::Once;
+use std::ops::Deref;
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Once, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 fn prepare() {
@@ -21,13 +22,37 @@ fn prepare() {
     });
 }
 
-fn start(input: &str, bus: &str) -> Session {
+/// Held by every session here, and alone by one that ends the plugins' programs: it would end those of the others too
+static PROGRAMS: RwLock<()> = RwLock::new(());
+
+/// A session, and its hold on [`PROGRAMS`], which goes after it
+struct Running<T>(Session, #[allow(dead_code)] T);
+impl<T> Deref for Running<T> {
+    type Target = Session;
+    fn deref(&self) -> &Session {
+        &self.0
+    }
+}
+
+fn start(input: &str, bus: &str) -> Running<RwLockReadGuard<'static, ()>> {
+    run(&setup(input, bus))
+}
+fn run(config: &Config) -> Running<RwLockReadGuard<'static, ()>> {
+    let hold = PROGRAMS.read().unwrap_or_else(PoisonError::into_inner);
     prepare();
+    Running(Session::start(config, None).unwrap(), hold)
+}
+fn start_alone() -> Running<RwLockWriteGuard<'static, ()>> {
+    let hold = PROGRAMS.write().unwrap_or_else(PoisonError::into_inner);
+    prepare();
+    Running(Session::start(&setup("", ""), None).unwrap(), hold)
+}
+fn setup(input: &str, bus: &str) -> Config {
     let text = format!(
         "[[input]]\nid = \"i\"\nname = \"Tone\"\nto = [\"b\"]\nsource = [{{ from = {{ tone = 440.0 }} }}]\n{input}\n\
          [[bus]]\nid = \"b\"\nname = \"Bus\"\n{bus}\n"
     );
-    Session::start(&Config::parse(&text).unwrap(), None).unwrap()
+    Config::parse(&text).unwrap()
 }
 fn test(id: &str) -> Plugin {
     Plugin { kind: Kind::Test, id: id.into(), name: id.into(), maker: String::new(), on: true, state: String::new() }
@@ -116,7 +141,7 @@ fn settings_are_kept_and_follow_a_copy() {
     until(&session, "the new rate", 5.0, delayed(Strip::Input(copy), 10.0 + 64.0 / 96.0));
     assert_eq!(session.plugin_status().crashes, 0);
     drop(session);
-    let session = Session::start(&config, None).unwrap();
+    let session = run(&config);
     until(&session, "after a restart", 5.0, hears(LEVEL / 4.0));
 }
 
@@ -175,7 +200,7 @@ fn a_slow_one_is_skipped_and_doesnt_hold_up_others() {
 #[cfg(unix)]
 #[test]
 fn ending_the_program_only_leaves_plugins_out_for_a_moment() {
-    let session = start("", "");
+    let session = start_alone();
     let key = session.add_plugin(INPUT, &test("gain")).unwrap();
     until(&session, "it works", 5.0, hears(LEVEL / 2.0));
     let ours = std::process::id().to_string();

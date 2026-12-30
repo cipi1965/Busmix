@@ -1,6 +1,7 @@
 #!/bin/sh
 # Makes target/packages/Busmix-<version>-setup.exe on the Mac, with NSIS. Installs nothing.
-#   SIGN_HOST=<ssh name of a Windows computer> packages/package-windows.sh      signed there: see windows/sign.ps1
+#   SIGN_HOST=<ssh name of a Windows computer> SIGN_SETTINGS=<file there> packages/package-windows.sh
+# signs there: see windows/sign.ps1. Without these, nothing is signed.
 set -eu
 . "$(dirname "$0")/common.sh"
 export REMAP="$REMAP -C link-arg=/PDBALTPATH:%_PDB%"

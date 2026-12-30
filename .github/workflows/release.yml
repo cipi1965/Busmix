@@ -1,0 +1,204 @@
+# A tag such as v1.2.3 tests everything, builds the packages and publishes them as a release. Started by hand, it does the
+# same without publishing. docs/development.md says how to make a release, and which secrets sign it.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST: 1.100.0
+
+jobs:
+  version:
+    name: Version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if ! grep -q "<key>CFBundleShortVersionString</key><string>$version</string>" crates/ui/app/Info.plist; then
+            echo "::error::crates/ui/app/Info.plist has another version than Cargo.toml ($version)"
+            exit 1
+          fi
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::The tag is $GITHUB_REF_NAME, and the version in Cargo.toml $version"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  tests:
+    name: Tests
+    needs: version
+    uses: ./.github/workflows/ci.yml
+
+  mac:
+    name: Mac packages
+    needs: version
+    runs-on: macos-15
+    timeout-minutes: 90
+    outputs:
+      notarized: ${{ steps.certificates.outputs.notarized }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: |
+          rustup toolchain install "$RUST" --profile minimal --target aarch64-apple-darwin,x86_64-apple-darwin
+          rustup default "$RUST"
+      - name: Certificates
+        id: certificates
+        env:
+          CERTIFICATES: ${{ secrets.MAC_CERTIFICATES }}
+          PASSWORD: ${{ secrets.MAC_CERTIFICATES_PASSWORD }}
+          NOTARY_KEY: ${{ secrets.NOTARY_KEY }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER: ${{ secrets.NOTARY_ISSUER }}
+        run: |
+          if [ -z "$CERTIFICATES" ]; then
+            echo "::warning::Without the secret MAC_CERTIFICATES the Mac packages aren't signed"
+            exit
+          fi
+          keychain="$RUNNER_TEMP/release.keychain-db"
+          secret=$(openssl rand -hex 24)
+          security create-keychain -p "$secret" "$keychain"
+          security set-keychain-settings -lut 7200 "$keychain"
+          security unlock-keychain -p "$secret" "$keychain"
+          security list-keychains -d user -s "$keychain" login.keychain-db
+          security default-keychain -d user -s "$keychain"
+          (umask 077 && printf %s "$CERTIFICATES" | base64 --decode > "$RUNNER_TEMP/certificates.p12")
+          security import "$RUNNER_TEMP/certificates.p12" -k "$keychain" -P "$PASSWORD" \
+            -T /usr/bin/codesign -T /usr/bin/productbuild -T /usr/bin/pkgbuild
+          rm "$RUNNER_TEMP/certificates.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$secret" "$keychain" > /dev/null
+          for kind in Application Installer; do
+            name=$(security find-identity -v "$keychain" | sed -n "s/.*\"\(Developer ID $kind: .*\)\"/\1/p" | head -1)
+            [ -n "$name" ] || { echo "::error::MAC_CERTIFICATES has no Developer ID $kind certificate"; exit 1; }
+            [ "$kind" = Application ] && echo "SIGN=$name" >> "$GITHUB_ENV" || echo "SIGN_PACKAGE=$name" >> "$GITHUB_ENV"
+          done
+          if [ -z "$NOTARY_KEY" ]; then
+            echo "::warning::Without the secret NOTARY_KEY Apple doesn't check the Mac packages"
+            exit
+          fi
+          (umask 077 && printf %s "$NOTARY_KEY" > "$RUNNER_TEMP/notary.p8")
+          xcrun notarytool store-credentials busmix --key "$RUNNER_TEMP/notary.p8" --key-id "$NOTARY_KEY_ID" \
+            --issuer "$NOTARY_ISSUER"
+          rm "$RUNNER_TEMP/notary.p8"
+          echo "NOTARY=busmix" >> "$GITHUB_ENV"
+          echo "notarized=yes" >> "$GITHUB_OUTPUT"
+      - run: packages/package-mac.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-mac
+          path: target/packages/*.pkg
+          if-no-files-found: error
+
+  shaders:
+    name: Windows shaders
+    needs: version
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - shell: bash
+        run: |
+          cargo fetch --locked --target x86_64-pc-windows-msvc
+          cp ~/.cargo/registry/src/*/gpui_renderer_d3d11-*/src/shaders.hlsl tools/
+      - shell: pwsh
+        run: tools/compile-shaders.ps1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: shaders
+          path: tools/shaders/*.cso
+          if-no-files-found: error
+
+  windows:
+    name: Windows installer
+    needs: shaders
+    # built on a Mac, as it is by hand
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      XWIN: 0.25.0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: |
+          rustup toolchain install "$RUST" --profile minimal --target x86_64-pc-windows-msvc
+          rustup default "$RUST"
+          brew install --quiet llvm lld makensis
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/cargo-xwin
+            ~/Library/Caches/cargo-xwin
+            ~/Library/Caches/busmix
+          key: windows-sdk-${{ env.XWIN }}
+      - name: Windows SDK
+        run: |
+          command -v cargo-xwin || cargo install --locked cargo-xwin --version "$XWIN"
+          cargo xwin cache xwin --xwin-arch x86_64
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: shaders
+          path: target/win/shaders
+      - run: packages/package-windows.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-windows
+          path: target/packages/*.exe
+          if-no-files-found: error
+
+  source:
+    name: Source archive
+    needs: version
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: BUILD="$RUNNER_TEMP/build" packages/package-source.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-source
+          path: target/packages/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish
+    if: github.ref_type == 'tag'
+    needs: [version, tests, mac, windows, source]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: package-*
+          path: packages
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.version.outputs.version }}
+          NOTARIZED: ${{ needs.mac.outputs.notarized }}
+        run: |
+          cd packages
+          sha256sum -- * > SHA256SUMS
+          {
+            echo "- **Mac** (14.2 or later): \`Busmix-$VERSION.pkg\`. The other package removes it."
+            echo "- **Windows** (10 2004 or later, 64 bits): \`Busmix-$VERSION-setup.exe\`"
+            echo
+            [ -n "$NOTARIZED" ] || echo "Apple hasn't checked this Mac package, so macOS blocks it at first: allow it in System Settings, Privacy & Security."
+            echo "The Windows installer isn't signed, so Windows warns about it."
+          } > ../notes.md
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "Busmix $VERSION" --notes-file ../notes.md --generate-notes ./*

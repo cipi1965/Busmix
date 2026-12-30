@@ -38,7 +38,7 @@ const SLOTS: usize = RETURNS + STRIPS;
 
 /// Whether a slot brings sound in.
 fn brings(slot: usize) -> bool {
-    slot < SOURCES || slot >= RETURNS
+    !(SOURCES..RETURNS).contains(&slot)
 }
 
 /// Music programs reach inserts through the mixer's own ASIO device, and elsewhere through two virtual ones.
