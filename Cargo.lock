@@ -608,7 +608,7 @@ checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 
 [[package]]
 name = "busmix"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "busmix-io",
  "busmix-remote",
@@ -617,7 +617,7 @@ dependencies = [
 
 [[package]]
 name = "busmix-asio"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "serde",
  "windows 0.58.0",
@@ -626,7 +626,7 @@ dependencies = [
 
 [[package]]
 name = "busmix-asio-driver"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "busmix-asio",
  "busmix-daw-link",
@@ -635,7 +635,7 @@ dependencies = [
 
 [[package]]
 name = "busmix-daw-link"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "busmix-engine",
  "busmix-plugin-link",
@@ -644,7 +644,7 @@ dependencies = [
 
 [[package]]
 name = "busmix-engine"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "nnnoiseless",
  "rtrb",
@@ -652,7 +652,7 @@ dependencies = [
 
 [[package]]
 name = "busmix-io"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "busmix-asio",
  "busmix-daw-link",
@@ -675,7 +675,7 @@ dependencies = [
 
 [[package]]
 name = "busmix-mac-driver"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "libc",
  "objc2-core-audio",
@@ -685,7 +685,7 @@ dependencies = [
 
 [[package]]
 name = "busmix-plugin-host"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "block2 0.6.2",
  "busmix-asio",
@@ -707,7 +707,7 @@ dependencies = [
 
 [[package]]
 name = "busmix-plugin-link"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "busmix-engine",
  "libc",
@@ -718,7 +718,7 @@ dependencies = [
 
 [[package]]
 name = "busmix-remote"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "busmix-io",
  "serde",
@@ -730,7 +730,7 @@ dependencies = [
 
 [[package]]
 name = "busmix-sendspin"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "busmix-engine",
  "mdns-sd",
@@ -743,7 +743,7 @@ dependencies = [
 
 [[package]]
 name = "busmix-ui"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "busmix-io",
  "busmix-remote",
