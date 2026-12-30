@@ -189,7 +189,6 @@ fn find(set: &Set, layout: &Layout) -> Result<Spot> {
             },
         },
         (None, None, Some(effect), None) => match (side, effect) {
-            (Side::Bus(_), Effect::Noise) => Err("only inputs have noise removal".into()),
             (Side::Bus(_), Effect::Gate) => Err("only inputs have a gate".into()),
             (Side::Input(_), Effect::Limiter) => Err("only buses have a limiter".into()),
             _ => Ok(Spot::Effect(side, effect)),

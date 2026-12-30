@@ -197,7 +197,7 @@ pub fn engine(rate: u32, controls: Arc<Controls>) -> (Engine, Patch) {
         outs: vec![None; STRIPS].into(),
         backs: vec![None; STRIPS].into(),
         returns: vec![0; FEEDS].into(),
-        effects: (0..STRIPS).map(|i| if i < INPUTS { Chain::of_input(rate, i) } else { Chain::new(rate) }).collect(),
+        effects: (0..STRIPS).map(|i| Chain::new(rate, i)).collect(),
         limiters: (0..BUSES).map(|_| Limiting::new(rate)).collect(),
         ducks: (0..STRIPS).map(|_| Ducked::new(rate)).collect(),
         heard: vec![[0.0; MAX_BLOCK / RAMP]; INPUTS].into(),
@@ -395,7 +395,7 @@ impl Engine {
             if live & 1 << i == 0 {
                 // jump: there is nothing to hear change
                 self.strips[i].reset();
-                self.effects[i].reset();
+                self.effects[i].rest(&strip.effects);
                 self.detours[i].rest(&strip.detour);
                 continue;
             }

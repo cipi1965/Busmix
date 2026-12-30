@@ -8,9 +8,9 @@ use busmix_io::engine::Level;
 use busmix_io::{From, Goes, SourcePlace, Strip};
 use gpui::{
     AccessibleAction, Anchor, AnyElement, Background, Bounds, ClickEvent, Context, DispatchPhase, Div, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Render, Role, ScrollEvent,
-    SharedString, Stateful, Toggled, Window, anchored, canvas, deferred, div, fill, linear_color_stop, linear_gradient,
-    point, prelude::*, px, rgb, size,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Render, Rgba, Role,
+    ScrollEvent, SharedString, Stateful, Toggled, Window, anchored, canvas, deferred, div, fill, linear_color_stop,
+    linear_gradient, point, prelude::*, px, rgb, size,
 };
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -182,6 +182,7 @@ impl Mixer {
         // how much the compressor turns down, from the top
         let compressor = fader.strip().filter(|s| s.effects(self.controls()).compressor.on.load(Relaxed));
         let less = compressor.map(|s| self.reduction(s) / MOST);
+        let gate = fader.strip().and_then(|s| self.gate(s));
         let draw = move |bounds: Bounds<gpui::Pixels>, (), window: &mut Window, _: &mut gpui::App| {
             // on the fader's scale, so that both can be compared
             let y = |db: f32| bounds.size.height * (1.0 - position(db));
@@ -199,16 +200,24 @@ impl Mixer {
                     }
                 }
             }
+            let mut bar = |top: gpui::Pixels, height: gpui::Pixels, colour: Rgba| {
+                let at = bounds.origin + point(px(17.), top);
+                window.paint_quad(fill(Bounds::new(at, size(px(3.), height)), colour));
+            };
+            // the gate's light is below the compressor's line, which leaves room for it on every strip
+            let light = px(14.);
+            let line = bounds.size.height - light - px(4.);
             if let Some(less) = less {
-                let mut bar = |height: gpui::Pixels, colour: u32| {
-                    let at = bounds.origin + point(px(17.), px(0.));
-                    window.paint_quad(fill(Bounds::new(at, size(px(3.), height)), rgb(colour)));
-                };
-                bar(bounds.size.height, TRACK);
-                bar(bounds.size.height * less, METER[1]);
+                bar(px(0.), line, rgb(TRACK));
+                bar(px(0.), line * less, rgb(METER[1]));
+            }
+            if let Some(open) = gate {
+                let top = bounds.size.height - light;
+                bar(top, light, rgb(TRACK));
+                bar(top, light, Rgba { a: open, ..rgb(METER[0]) });
             }
         };
-        // with room for the compressor's
+        // with room for the compressor's and the gate's
         canvas(|_, _, _| (), draw).w(px(16.)).h(px(TRAVEL)).flex_none()
     }
 

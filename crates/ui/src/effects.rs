@@ -1,5 +1,5 @@
 //! The panel with the effects of an input or a bus, from the design (FigCraft, "Effects", "Effects of
-//! buses", "Equalizer with six bands" and "Ducking and noise removal").
+//! buses", "Equalizer with six bands", "Ducking and noise removal" and "Noise removal on buses").
 
 use crate::look::*;
 use crate::mixer::{Held, List, Mixer};
@@ -337,7 +337,7 @@ impl Effect {
     pub fn all(strip: Strip) -> &'static [Effect] {
         match strip {
             Strip::Input(_) => &[Effect::Noise, Effect::Gate, Effect::Equalizer, Effect::Compressor, Effect::Ducking],
-            Strip::Bus(_) => &[Effect::Equalizer, Effect::Compressor, Effect::Ducking, Effect::Limiter],
+            Strip::Bus(_) => &[Effect::Noise, Effect::Equalizer, Effect::Compressor, Effect::Ducking, Effect::Limiter],
         }
     }
     /// For element IDs, on a button, and in full
@@ -964,26 +964,29 @@ impl Mixer {
         let ducking = side(Effect::Ducking, heard, Some(reaches), &ducking, cx);
         // in a narrow window they're scrolled sideways
         let columns = div().id("effects-columns").flex_1().min_h_0().overflow_x_scroll().flex().gap(px(24.));
-        // in the order the sound goes through them
+        let noise = div()
+            .w(px(SIDE))
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(self.switch(strip, Effect::Noise, cx))
+            .child(self.dial(strip, Dial::Noise, SIDE, cx));
+        let pile = || div().flex_none().flex().flex_col().gap(px(24.));
+        // in the order the sound goes through them, but for a bus's noise removal, which is where there's room
         let columns = match strip {
             Strip::Input(_) => {
                 let gate = [Dial::GateThreshold, Dial::GateRange, Dial::GateHold, Dial::GateRelease];
                 let level = level(self.shown.level, &effects.gate.threshold);
-                let noise = div()
-                    .w(px(SIDE))
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.))
-                    .child(self.switch(strip, Effect::Noise, cx))
-                    .child(self.dial(strip, Dial::Noise, SIDE, cx));
                 let gate = side(Effect::Gate, level, None, &gate, cx);
-                let first = div().flex_none().flex().flex_col().gap(px(24.)).child(noise).child(gate);
-                columns.child(first).child(equalizer).child(compressor).child(ducking)
+                columns.child(pile().child(noise).child(gate)).child(equalizer).child(compressor).child(ducking)
             }
             Strip::Bus(_) => {
                 let limiter = [Dial::Ceiling, Dial::LimiterRelease];
                 let limiter = side(Effect::Limiter, reduction(self.shown.limited), None, &limiter, cx);
-                columns.child(equalizer).child(compressor).child(ducking).child(limiter)
+                let note = "For buses with only voices: it takes music away too. It comes first, before the equalizer.";
+                let note = div().text_size(px(11.)).text_color(rgb(SECONDARY)).child(note);
+                let last = pile().child(limiter).child(noise.child(note));
+                columns.child(equalizer).child(compressor).child(ducking).child(last)
             }
         };
         let panel = div()

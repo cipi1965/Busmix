@@ -905,6 +905,7 @@ impl Session {
         effects.reset();
         bus.equalizer.apply(&effects.equalizer);
         bus.compressor.apply(&effects.compressor);
+        bus.noise.apply(&effects.noise);
         bus.ducking.apply(&effects.ducking);
         self.listen(Strip::Bus(index), &Ducking { acts_on: None, ..bus.ducking.clone() });
         bus.limiter.apply(&effects.limiter);
@@ -1257,6 +1258,7 @@ impl Session {
                 to: to(&|t| bus.routed(t)),
                 levels: levels(&bus.routes),
                 grids: grids(&bus.routes),
+                noise: NoiseRemoval::of(&bus.effects.noise),
                 equalizer: Equalizer::of(&bus.effects.equalizer),
                 compressor: Compressor::of(&bus.effects.compressor),
                 ducking: ducking(&bus.effects.ducking),

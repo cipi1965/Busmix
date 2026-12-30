@@ -88,6 +88,7 @@ pub fn draw(folder: &Path) -> busmix_io::Result<()> {
                 mixer.update();
                 mixer.ends = [-14.0, -20.0];
                 mixer.reductions[0] = 6.0;
+                mixer.gates[0] = 0.0;
                 if let Some(source) = mixer.sendspin_source(4) {
                     mixer.controls().sources[source].set_db(-3.7);
                 }

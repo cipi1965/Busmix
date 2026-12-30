@@ -24,6 +24,8 @@ use std::time::Duration;
 
 /// How fast meters fall, in dB per second
 const FALL: f32 = 26.0;
+/// How fast a gate's light comes on, in dB per second: slow enough to bridge the time between two large buffers
+const OPENS: f32 = 200.0;
 
 /// Something with a level, by its place in [`Controls`].
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -209,6 +211,8 @@ pub struct Mixer {
     pub meters: Vec<[f32; CHANNELS]>,
     /// How much the compressors turn down, in dB, inputs first
     pub reductions: Vec<f32>,
+    /// How much the inputs' gates turn down, in dB
+    pub gates: Vec<f32>,
     pub drag: Option<Drag>,
     /// Whether the mouse moved a route's level since it was pressed. Then letting go is no click.
     pub dragged: bool,
@@ -328,6 +332,7 @@ impl Mixer {
             problem: None,
             meters: vec![[Level::MIN_DB; CHANNELS]; INPUTS + BUSES],
             reductions: vec![0.0; INPUTS + BUSES],
+            gates: vec![0.0; INPUTS],
             drag: None,
             dragged: false,
             shown: Shown::default(),
@@ -745,6 +750,10 @@ impl Mixer {
         for (shown, effects) in self.reductions.iter_mut().zip(effects) {
             *shown = effects.compressor.take_reduction().max(*shown - fall).clamp(0.0, MOST);
         }
+        let opens = self.timing.frame().as_secs_f32() * OPENS;
+        for (shown, input) in self.gates.iter_mut().zip(&controls.inputs) {
+            *shown = input.effects.gate.take_reduction().max(*shown - opens).max(0.0);
+        }
         let levels = controls.inputs.iter().map(|s| &s.level).chain(controls.buses.iter().map(|b| &b.level));
         for (shown, level) in self.meters.iter_mut().zip(levels) {
             for (shown, peak) in shown.iter_mut().zip(level.take_peaks()) {
@@ -766,6 +775,13 @@ impl Mixer {
             Strip::Input(i) => self.reductions[i],
             Strip::Bus(b) => self.reductions[INPUTS + b],
         }
+    }
+    /// How far a strip's gate is open, from 0 to 1, if it's on
+    pub fn gate(&self, strip: Strip) -> Option<f32> {
+        let Strip::Input(i) = strip else { return None };
+        let gate = &self.controls().inputs[i].effects.gate;
+        let open = || 1.0 - (self.gates[i] / gate.range.get().max(1.0)).min(1.0);
+        gate.on.load(Relaxed).then(open)
     }
     pub fn meter(&self, fader: Fader) -> [f32; CHANNELS] {
         match fader {
@@ -1369,6 +1385,27 @@ mod tests {
 
     #[gpui::test]
     #[cfg_attr(not(debug_assertions), ignore = "GPUI knows where things are only in debug builds")]
+    fn a_gate_shows_how_far_it_is_open(cx: &mut TestAppContext) {
+        let (view, cx) = open(None, cx);
+        view.update(cx, |m, _| {
+            let strip = Strip::Input(0);
+            assert_eq!(m.gate(strip), None);
+            m.controls().inputs[0].effects.gate.on.store(true, Relaxed);
+            for (down, open) in [(0.0, 1.0), (10.0, 0.75), (40.0, 0.0), (60.0, 0.0)] {
+                m.gates[0] = down;
+                assert_eq!(m.gate(strip), Some(open), "{down} dB");
+            }
+            // one that turns nothing down is open
+            m.controls().inputs[0].effects.gate.range.set(0.0);
+            m.gates[0] = 0.0;
+            assert_eq!(m.gate(strip), Some(1.0));
+            m.controls().buses[0].effects.gate.on.store(true, Relaxed);
+            assert_eq!(m.gate(Strip::Bus(0)), None, "buses have none");
+        });
+    }
+
+    #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "GPUI knows where things are only in debug builds")]
     fn badges_say_what_is_in_use_and_open_it(cx: &mut TestAppContext) {
         let (view, cx) = open(None, cx);
         let shown = |cx: &mut VisualTestContext| read(&view, cx, |m| m.menu.as_ref().map(|m| m.list));
@@ -1563,13 +1600,16 @@ mod tests {
         // a bus has a limiter instead of the gate
         let bus = |cx: &mut VisualTestContext| config(&view, cx).buses.swap_remove(0);
         click(cx, "options-bus-0");
-        assert!(cx.debug_bounds("switch-gate").is_none() && cx.debug_bounds("switch-noise").is_none());
+        assert!(cx.debug_bounds("switch-gate").is_none());
         assert!(cx.debug_bounds("ducking-listens").is_some() && cx.debug_bounds("ducking-acts").is_none());
-        ["switch-equalizer", "switch-compressor", "switch-limiter"].into_iter().for_each(|s| click(cx, s));
+        ["switch-noise", "switch-equalizer", "switch-compressor", "switch-limiter"]
+            .into_iter()
+            .for_each(|s| click(cx, s));
         drag(cx, "dial-Ceiling", -900., 0.);
         drag(cx, "point-Low", 0., -140. / 6.);
         let now = bus(cx);
-        assert!(now.equalizer.on && now.compressor.on && now.limiter.on);
+        assert!(now.noise.on && now.equalizer.on && now.compressor.on && now.limiter.on);
+        assert!(cx.debug_bounds("badge-noise-bus-0").is_some());
         assert_eq!(now.limiter.ceiling, -24.0);
         assert!((now.equalizer.low_gain - 6.0).abs() < 0.3);
         assert_eq!(input(cx), Config::parse(SETUP).unwrap().inputs[0], "the input is as it was");

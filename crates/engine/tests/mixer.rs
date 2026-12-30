@@ -304,6 +304,37 @@ fn effects_come_before_the_fader() {
 }
 
 #[test]
+fn a_bus_without_noise_leaves_it_in_the_others() {
+    let mut r = Rig::new(&[0.0]);
+    (0..2).for_each(|b| r.controls.inputs[0].route(b, true));
+    r.controls.buses[0].effects.noise.on.store(true, Relaxed);
+    r.controls.buses[0].effects.noise.amount.set(60.0);
+    let mut state = 1u32;
+    let mut hiss = || {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        [(state as f32 / u32::MAX as f32 - 0.5) * 0.002; 2]
+    };
+    let mut out = vec![[0.0; 2]; BLOCK];
+    let mut peaks = [[0f32; 2]; 2];
+    // it takes a moment to know what's noise, and longer for a loud one without a voice
+    for n in 1..=300 {
+        r.inputs[0].0.push((0..BLOCK).map(|_| hiss()), n * 10_000_000);
+        r.engine.render(Some(1), &mut out, 1, n * 10_000_000);
+        for (peak, bus) in peaks.iter_mut().zip(&r.controls.buses) {
+            let now = bus.level.take_peaks();
+            if n > 200 {
+                *peak = [peak[0].max(now[0]), peak[1].max(now[1])];
+            }
+        }
+    }
+    let [clean, noisy] = peaks;
+    assert!(noisy.iter().all(|p| *p > 0.0009), "{noisy:?}");
+    assert!(clean.iter().all(|p| *p < 0.0001), "{clean:?}");
+}
+
+#[test]
 fn the_audio_thread_never_allocates() {
     let mut r = Rig::new(&[0.1; INPUTS]);
     (0..BUSES).for_each(|b| r.controls.open_bus(b));
@@ -320,6 +351,7 @@ fn the_audio_thread_never_allocates() {
         };
         // one of each width: it does the same for all, and takes long in a test
         controls.inputs[..4].iter().for_each(|s| s.effects.noise.on.store(on, Relaxed));
+        controls.buses[..8].iter().step_by(2).for_each(|b| b.effects.noise.on.store(on, Relaxed));
         for Effects { gate, equalizer, compressor, ducking, .. } in controls.inputs.iter().map(|s| &s.effects) {
             duck(ducking);
             [&gate.on, &equalizer.on, &equalizer.cutting, &compressor.on].iter().for_each(|s| s.store(on, Relaxed));

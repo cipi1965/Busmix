@@ -6,7 +6,7 @@ A virtual audio mixer for macOS and Windows. Inputs and buses are added, renamed
   itself, which can show as an output in their lists.
 - **Physical buses** play to a device. **Virtual buses** can show as a microphone in other applications.
 - Each input can have **noise removal** for voices, a **gate**, an **equalizer** (four bands, low cut and high cut) and a
-  **compressor**, before its fader. Buses have the last two, and a **limiter** after their fader. Only noise removal adds
+  **compressor**, before its fader. Buses have all but the gate, and a **limiter** after their fader. Only noise removal adds
   a delay: 20 ms at 48 kHz, to that input.
 - Inputs and buses can go down while chosen inputs are heard (**ducking**), such as music while somebody talks. An input
   does that in all buses or only in some.
@@ -33,7 +33,7 @@ A virtual audio mixer for macOS and Windows. Inputs and buses are added, renamed
 | `crates/remote` | Remote control over WebSocket, for Bitfocus Companion and others. `PROTOCOL.md` describes it. |
 | `crates/sendspin` | The Sendspin protocol: a device that servers find in the network, pair with, and play to or record. |
 | `crates/cli` | `busmix`, which runs a mixer from a file. See `examples/`. |
-| `crates/ui` | `busmix-ui`, the window, with GPUI. The design is `Busmix.figcraft`, pages "Version 2 - dynamic", "Mac app", "Effects", "Sound settings", "Plugins", "Route volumes", "Remote control", "Channels and ASIO", "Output matrix", "Insert", "Sendspin", "Open at login", "Device volume", "Ducking and noise removal" and "Simpler strips". `app` has what makes it a Mac app. |
+| `crates/ui` | `busmix-ui`, the window, with GPUI. The design is `Busmix.figcraft`, pages "Version 2 - dynamic", "Mac app", "Effects", "Sound settings", "Plugins", "Route volumes", "Remote control", "Channels and ASIO", "Output matrix", "Insert", "Sendspin", "Open at login", "Device volume", "Ducking and noise removal", "Simpler strips", "Gate light" and "Noise removal on buses". `app` has what makes it a Mac app. |
 
 The main output is the clock: its audio callback runs the engine. It's the chosen physical bus or, without a choice or
 while that one isn't connected, the first with a connected device. Every other device is joined by a `link`,
@@ -44,7 +44,8 @@ Noise removal is RNNoise, a small neural network that knows voices, from the lib
 away. Ducking hears its inputs after their effects and before their faders; one that's muted, or silent because of others'
 solo, turns nothing down. In the file they are `noise` (`on`, `amount`) and `ducking` (`on`, `threshold`, `range`,
 `attack`, `hold`, `release`, `listens_to` with the IDs of inputs, and for an input `acts_on` with those of buses, if it's
-not all of them). Versions up to 0.10.1 can't read a file that has them.
+not all of them). Versions up to 0.10.1 can't read a file that has them, and 0.11.0 can't
+read one with noise removal on a bus.
 
 An insert (`insert` of an input or a bus in the file) goes through devices (`output` and `input`, with `outputs` and
 `inputs` for the channels) or a DAW (`daw = true`). For a DAW on the Mac there are two virtual devices with the strip's

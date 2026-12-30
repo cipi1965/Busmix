@@ -341,6 +341,8 @@ pub struct Bus {
     pub grids: BTreeMap<String, Vec<Crossing>>,
     /// Its effects, in the order the sound goes through them. The limiter comes last, after the plugins and the fader.
     #[serde(default, skip_serializing_if = "is_default")]
+    pub noise: NoiseRemoval,
+    #[serde(default, skip_serializing_if = "is_default")]
     pub equalizer: Equalizer,
     #[serde(default, skip_serializing_if = "is_default")]
     pub compressor: Compressor,
@@ -375,6 +377,7 @@ impl Bus {
             to: vec![],
             levels: BTreeMap::new(),
             grids: BTreeMap::new(),
+            noise: NoiseRemoval::default(),
             equalizer: Equalizer::default(),
             compressor: Compressor::default(),
             ducking: Ducking::default(),

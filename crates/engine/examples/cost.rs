@@ -28,7 +28,9 @@ fn cost(inputs: usize, buses: usize, channels: usize, effects: bool, bands: bool
         controls.buses[b].width.set(channels);
         patch.bus(b, Some((b, Tap::to_device(channels, &all)))).unwrap();
         let own = &controls.buses[b].effects;
-        [&own.equalizer.on, &own.compressor.on, &own.limiter.on].iter().for_each(|on| on.store(effects, Relaxed));
+        [&own.noise.on, &own.equalizer.on, &own.compressor.on, &own.limiter.on]
+            .iter()
+            .for_each(|on| on.store(effects, Relaxed));
         own.equalizer.mid_gain.set(3.0);
         if bands {
             use_all(&own.equalizer);

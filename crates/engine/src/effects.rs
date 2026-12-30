@@ -1,5 +1,6 @@
-//! What each input goes through before its fader: noise removal, a gate, an equalizer and a compressor. A bus has the last
-//! two, and a limiter after its fader. Only noise removal adds a delay. Both can go down while others are heard, too.
+//! What each input goes through before its fader: noise removal, a gate, an equalizer and a compressor. A bus has all
+//! but the gate, and a limiter after its fader. Only noise removal adds a delay. Both can go down while others are
+//! heard, too.
 //!
 //! Switching one on or off and changing its settings never clicks: everything glides to its new value.
 
@@ -439,8 +440,7 @@ pub(crate) fn keep(seconds: f32, rate: f32) -> f32 {
 
 /// The state of the effects before a fader, on the audio thread.
 pub(crate) struct Chain {
-    /// Only of inputs
-    noise: Option<Denoising>,
+    noise: Denoising,
     gate: Gating,
     bands: [Band; STAGES],
     compressor: Compressing,
@@ -451,34 +451,39 @@ pub(crate) struct Chain {
 }
 
 impl Chain {
-    /// Of a bus
-    pub fn new(rate: u32) -> Self {
-        let rate = rate as f32;
-        Self {
-            noise: None,
-            gate: Gating { rate, gain: 1.0, envelope: 0.0, held: 0.0, open: true },
-            bands: std::array::from_fn(|_| Band::new(rate)),
-            compressor: Compressing { rate, held: 0.0, reduction: 0.0, makeup: 0.0 },
-            resting: true,
-            fresh: true,
-        }
+    /// `place` is another number for each strip: see [`Denoising::new`].
+    pub fn new(rate: u32, place: usize) -> Self {
+        let (gate, bands, compressor) = Self::usual(rate as f32);
+        Self { noise: Denoising::new(rate, place), gate, bands, compressor, resting: true, fresh: true }
     }
 
-    pub fn of_input(rate: u32, index: usize) -> Self {
-        Self { noise: Some(Denoising::new(rate, index)), ..Self::new(rate) }
+    fn usual(rate: f32) -> (Gating, [Band; STAGES], Compressing) {
+        (
+            Gating { rate, gain: 1.0, envelope: 0.0, held: 0.0, open: true },
+            std::array::from_fn(|_| Band::new(rate)),
+            Compressing { rate, held: 0.0, reduction: 0.0, makeup: 0.0 },
+        )
     }
 
     /// Makes this thread ready for noise removal.
     pub fn prepare(&mut self) {
-        self.noise.iter_mut().for_each(Denoising::prepare);
+        self.noise.prepare();
+    }
+
+    /// While nothing comes in. The gate is closed then, as it will be when something does.
+    pub fn rest(&mut self, effects: &Effects) {
+        self.reset();
+        if effects.gate.on.load(Relaxed) {
+            effects.gate.add_reduction(effects.gate.range.get());
+        }
     }
 
     /// Forgets what was heard.
     pub fn reset(&mut self) {
         if !self.fresh {
-            let mut noise = self.noise.take();
-            noise.iter_mut().for_each(Denoising::reset);
-            *self = Self { noise, ..Self::new(self.gate.rate as u32) };
+            self.noise.reset();
+            (self.gate, self.bands, self.compressor) = Self::usual(self.gate.rate);
+            (self.resting, self.fresh) = (true, true);
         }
     }
 
@@ -486,10 +491,8 @@ impl Chain {
     pub fn run(&mut self, effects: &Effects, audio: &mut [Box<[Frame]>], frames: usize) {
         let Effects { gate, equalizer: eq, compressor, .. } = effects;
         let fresh = std::mem::take(&mut self.fresh);
-        if let Some(noise) = &mut self.noise {
-            noise.run(&effects.noise, effects.noise.on.load(Relaxed), fresh, audio, frames);
-            audio.iter().for_each(|pair| effects.add_peak(peaks(&pair[..frames])));
-        }
+        self.noise.run(&effects.noise, effects.noise.on.load(Relaxed), fresh, audio, frames);
+        audio.iter().for_each(|pair| effects.add_peak(peaks(&pair[..frames])));
         let on = [&gate.on, &eq.on, &compressor.on].map(|on| on.load(Relaxed));
         if self.resting && on == [false; 3] {
             return;
@@ -803,7 +806,7 @@ mod tests {
         }
     }
     fn through(effects: &Effects, mut audio: Vec<Frame>) -> Vec<Frame> {
-        run(&mut Chain::new(RATE as u32), effects, &mut audio);
+        run(&mut Chain::new(RATE as u32, 0), effects, &mut audio);
         audio
     }
     /// The level of the last quarter, as a sine's peak in dB
@@ -1000,6 +1003,17 @@ mod tests {
     }
 
     #[test]
+    fn a_gate_without_sound_is_closed() {
+        let effects = Effects::default();
+        let mut chain = Chain::new(48_000, 0);
+        chain.rest(&effects);
+        assert_eq!(effects.gate.take_reduction(), 0.0);
+        effects.gate.on.store(true, Relaxed);
+        chain.rest(&effects);
+        assert_eq!(effects.gate.take_reduction(), 40.0);
+    }
+
+    #[test]
     fn the_gate_doesnt_flutter() {
         let effects = Effects::default();
         effects.gate.on.store(true, Relaxed);
@@ -1053,7 +1067,7 @@ mod tests {
             effects.equalizer.high_cut.set(1000.0);
             // closes on this tone, fully
             effects.gate.threshold.set(0.0);
-            let mut chain = Chain::new(RATE as u32);
+            let mut chain = Chain::new(RATE as u32, 0);
             let mut all = vec![];
             for i in 0..20 {
                 change(&effects, i % 2 == 0);
@@ -1076,7 +1090,7 @@ mod tests {
         e.on.store(true, Relaxed);
         e.low.set(1000.0);
         e.low_gain.set(12.0);
-        let mut chain = Chain::new(RATE as u32);
+        let mut chain = Chain::new(RATE as u32, 0);
         for bell in [false, true, false] {
             e.low_bell.store(bell, Relaxed);
             let mut audio = tone(100.0, 0.05, 2.0);
@@ -1093,7 +1107,7 @@ mod tests {
         effects.equalizer.cutting.store(true, Relaxed);
         effects.equalizer.low_gain.set(18.0);
         effects.equalizer.high_gain.set(18.0);
-        let mut chain = Chain::new(RATE as u32);
+        let mut chain = Chain::new(RATE as u32, 0);
         for bad in [f32::MAX, -f32::MAX, f32::MIN_POSITIVE, 1e-42, 1e20] {
             let mut audio = vec![[bad, -bad]; 480];
             run(&mut chain, &effects, &mut audio);
@@ -1115,7 +1129,7 @@ mod tests {
         on.iter().for_each(|on| on.store(true, Relaxed));
         effects.equalizer.mid_gain.set(6.0);
         effects.compressor.makeup.set(6.0);
-        let mut chain = Chain::new(RATE as u32);
+        let mut chain = Chain::new(RATE as u32, 0);
         run(&mut chain, &effects, &mut tone(300.0, 0.5, 0.5));
         assert!(!chain.resting);
         on.iter().for_each(|on| on.store(false, Relaxed));
@@ -1133,7 +1147,7 @@ mod tests {
         [&effects.equalizer.low_gain, &effects.equalizer.mid_gain, &effects.equalizer.high_gain]
             .iter()
             .for_each(|g| g.set(3.0));
-        let mut chain = Chain::new(RATE as u32);
+        let mut chain = Chain::new(RATE as u32, 0);
         for (what, level) in [("speech", 0.3), ("silence", 0.0)] {
             let mut audio = tone(300.0, level, 10.0);
             let start = std::time::Instant::now();

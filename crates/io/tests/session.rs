@@ -288,6 +288,7 @@ fn a_saved_setup_comes_back_the_same() {
     config.inputs[0].ducking.listens_to = vec!["i1".into()];
     let bus = &mut config.buses[2];
     (bus.ducking.on, bus.ducking.listens_to) = (true, vec!["i0".into(), "i1".into()]);
+    (bus.noise.on, bus.noise.amount) = (true, 30.0);
     (bus.equalizer.on, bus.equalizer.low_gain) = (true, 2.5);
     (bus.compressor.on, bus.compressor.threshold) = (true, -31.2);
     (bus.limiter.on, bus.limiter.ceiling, bus.limiter.release) = (true, -3.5, 80.0);

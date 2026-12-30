@@ -48,6 +48,14 @@ name = "Speakers"
 device_volume = true
 device = "DeckLink Duo 2"
 outputs = [3, 4]
+noise = { on = true }
+equalizer = { on = true }
+compressor = { on = true }
+ducking = { on = true }
+limiter = { on = true }
+plugin = [{ kind = "vst3", id = "00", name = "Far away" }]
+insert = { output = "UMC404 HD", input = "UMC404 HD" }
+grids = { rec = [[1, 1, -6.0]] }
 [[bus]]
 id = "rec"
 name = "Recording"
