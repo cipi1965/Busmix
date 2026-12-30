@@ -3,6 +3,7 @@
 use crate::effects::Reach;
 use crate::login;
 use crate::mixer::{End, Fader, List, Mixer};
+use crate::updates;
 use busmix_io::engine::Cell;
 use busmix_io::{Config, DetourPlace, Paired, Session, Strip};
 use gpui::{AppContext, Bounds, HeadlessAppContext, Point, WindowBounds, px, size};
@@ -36,7 +37,8 @@ pub fn draw(folder: &Path) -> busmix_io::Result<()> {
         ("many", Some(List::Channels(Fader::Bus(0)))),
         ("main", Some(List::Main)),
         ("sound", Some(List::Sound)),
-        ("login", Some(List::Login)),
+        ("settings", Some(List::Settings)),
+        ("update", Some(List::Settings)),
         ("device-volume", Some(List::Strip(Fader::Bus(0)))),
         ("buffer", Some(List::Sound)),
         ("effects", Some(List::Effects(Strip::Input(1)))),
@@ -104,10 +106,12 @@ pub fn draw(folder: &Path) -> busmix_io::Result<()> {
                 }
                 mixer.pretend_paired =
                     if name == "sendspin-code" { None } else { toml::from_str::<Paired>(&paired).ok() };
-                if name == "login" && login::state() == Some(login::State::Off) {
+                if name == "settings" && login::state() == Some(login::State::Off) {
                     login::toggle();
                     mixer.login.found(login::state());
                 }
+                updates::system::pretend((name == "update").then_some("0.14.0"));
+                mixer.updates = updates::state();
                 mixer.reach = match name {
                     "ducking-listens" => Some(Reach::Listens),
                     "ducking-acts" => Some(Reach::Acts),

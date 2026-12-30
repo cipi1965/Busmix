@@ -56,6 +56,14 @@ impl Controls {
             e.ducking.listens.fetch_and(!(1 << input), Relaxed);
         });
     }
+    /// How far up the faders of all inputs and buses go, in dB. Those above that come down to it.
+    pub fn set_most(&self, db: f32) {
+        let all = self.inputs.iter().map(|i| &i.level).chain(self.buses.iter().map(|b| &b.level));
+        all.for_each(|l| l.set_most(db));
+    }
+    pub fn most(&self) -> f32 {
+        self.inputs[0].level.most()
+    }
     pub fn is_open(&self, bus: usize) -> bool {
         self.open_buses() & 1 << bus != 0
     }
@@ -212,6 +220,8 @@ fn decibels(gain: f32) -> f32 {
 /// A fader with its mute button and meter.
 pub struct Level {
     gain: AtomicU32,
+    /// How far up it goes, in dB
+    most: AtomicU32,
     pub mute: AtomicBool,
     /// What the device after it does of the gain, up to 1
     device: AtomicU32,
@@ -224,6 +234,7 @@ impl Default for Level {
     fn default() -> Self {
         Self {
             gain: AtomicU32::new(1f32.to_bits()),
+            most: AtomicU32::new(Self::MAX_DB.to_bits()),
             mute: AtomicBool::new(false),
             device: AtomicU32::new(1f32.to_bits()),
             peaks: Default::default(),
@@ -233,13 +244,22 @@ impl Default for Level {
 }
 
 impl Level {
-    /// The loudest a fader goes: +12 dB, as on Voicemeeter.
+    /// How far up a fader goes if nothing else is chosen: +12 dB, as on Voicemeeter.
     pub const MAX_DB: f32 = 12.0;
     /// At or below this a fader is fully closed.
     pub const MIN_DB: f32 = -60.0;
 
     pub fn set_db(&self, db: f32) {
-        self.gain.store(gain(db, Self::MAX_DB).to_bits(), Relaxed);
+        self.gain.store(gain(db, self.most()).to_bits(), Relaxed);
+    }
+    pub fn most(&self) -> f32 {
+        f32::from_bits(self.most.load(Relaxed))
+    }
+    fn set_most(&self, db: f32) {
+        self.most.store(db.to_bits(), Relaxed);
+        if self.db() > db {
+            self.set_db(db);
+        }
     }
     pub fn db(&self) -> f32 {
         decibels(f32::from_bits(self.gain.load(Relaxed)))

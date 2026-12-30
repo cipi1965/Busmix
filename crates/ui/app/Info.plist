@@ -8,7 +8,8 @@
 	<key>CFBundleIconFile</key><string>Busmix</string>
 	<key>CFBundlePackageType</key><string>APPL</string>
 	<key>CFBundleShortVersionString</key><string>0.12.0</string>
-	<key>CFBundleVersion</key><string>1</string>
+	<!-- Updates go by this one, so it's the same -->
+	<key>CFBundleVersion</key><string>0.12.0</string>
 	<key>LSMinimumSystemVersion</key><string>14.2</string>
 	<key>LSApplicationCategoryType</key><string>public.app-category.music</string>
 	<!-- It appears in the Dock only while its window is open -->
@@ -18,5 +19,14 @@
 	<key>NSAudioCaptureUsageDescription</key><string>Busmix mixes the sound of the apps you choose.</string>
 	<key>NSLocalNetworkUsageDescription</key><string>Sendspin servers like Music Assistant play to your strips, or record them, over the network. VBAN streams come in and go out over it too.</string>
 	<key>NSBonjourServices</key><array><string>_sendspin._tcp</string></array>
+	<!-- Updates, by Sparkle. Only a list and packages signed with the key to this one are taken -->
+	<key>SUFeedURL</key><string>https://github.com/cipi1965/Busmix/releases/latest/download/appcast.xml</string>
+	<key>SUPublicEDKey</key><string>Se7kXl8j/R69eoyBnNJkXwLTA4iCQqdgoC4KBxCM0Ow=</string>
+	<key>SUVerifyUpdateBeforeExtraction</key><true/>
+	<key>SURequireSignedFeed</key><true/>
+	<key>SURequireFeedBundleIdentifier</key><true/>
+	<key>SUEnableAutomaticChecks</key><true/>
+	<!-- Never installed without being asked: that stops the sound -->
+	<key>SUAllowsAutomaticUpdates</key><false/>
 </dict>
 </plist>

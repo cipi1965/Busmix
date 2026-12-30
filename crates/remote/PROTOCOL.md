@@ -25,9 +25,9 @@ with an `Origin` header are refused, as those are from web pages.
 
 ## What Busmix tells
 
-After the login, and whenever strips are added, removed or moved, or the sound settings change, there's all of it:
+After the login, and whenever strips are added, removed or moved, or the settings of the sound or the faders change, there's all of it:
 
-    {"type": "state", "rate": 48000, "buffer": 480, "inputs": [...], "buses": [...]}
+    {"type": "state", "rate": 48000, "buffer": 480, "most": 12.0, "inputs": [...], "buses": [...]}
 
     an input: {"id": "input2", "name": "Music", "level": -10.0, "mute": false, "channels": 2, "solo": false,
                "sources": [{"id": "app:com.spotify.client", "name": "Spotify", "level": 0.0, "mute": false, "problem": null}],
@@ -36,6 +36,8 @@ After the login, and whenever strips are added, removed or moved, or the sound s
                "plugins": [{"id": "...", "name": "LoudMax", "on": true, "problem": null}], "problem": null}
     a bus:    the same without solo, sources and effects, but with "physical": whether it plays to a device, and
               "bus_effects": {"noise": false, "equalizer": false, "compressor": false, "ducking": false, "limiter": true}
+
+`most` is how far up the faders of inputs and buses go: 6 to 36, as set in Busmix. Older versions don't say; there it's 12.
 
 Inputs are `input1`, `input2` and so on, buses that play to a device `physical1`, and others `virtual1`. A strip keeps its
 ID, whatever its name or place, until it's removed; then the next new one can get it. A bus also gets another one when it
@@ -66,7 +68,8 @@ First say what, with `input` or `bus` and an ID. For something of that strip, ad
 
 Then say one or more of:
 
-- `"level"`: -60 to 12, or to 0 for a send and a crossing, which has steps of 0.5. More or less than that is taken as the nearest.
+- `"level"`: -60 to `most` for a strip, to 12 for a source, and to 0 for a send and a crossing, which has steps of 0.5. More
+  or less than that is taken as the nearest.
 - `"by"`: dB to add to the level instead, such as -3
 - `"fade"`: with either of these, the seconds to take, up to 3600. Something else that moves the level ends the fade.
 - `"mute"`: strips and sources; `"solo"`: inputs; `"on"`: sends, crossings, effects and plugins. `true`, `false` or `"toggle"`

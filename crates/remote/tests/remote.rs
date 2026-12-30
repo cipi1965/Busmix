@@ -222,6 +222,12 @@ fn every_command_works_and_others_hear_of_it() {
     // what the window does arrives too
     session.controls().inputs[1].level.set_db(-33.0);
     b.until("from elsewhere", |s| s["inputs"][1]["level"] == -33.0);
+    assert_eq!(b.state["most"], 12.0);
+    session.set_faders(busmix_io::Faders { most: 24.0 }).unwrap();
+    b.until("how far up faders go", |s| s["most"] == 24.0);
+    assert_eq!(b.set(json!({ "input": "input1", "level": 99 })), None);
+    assert_eq!(b.set(json!({ "input": "input1", "source": "tone:440", "level": 99 })), None);
+    b.until("that far", |s| s["inputs"][0]["level"] == 24.0 && s["inputs"][0]["sources"][0]["level"] == 12.0);
     session.rename_input(session.layout().inputs[1].index, "Songs").unwrap();
     b.until("a name", |s| s["inputs"][1]["name"] == "Songs");
     session.remove_input(session.layout().inputs[1].index);

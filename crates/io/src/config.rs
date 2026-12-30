@@ -439,6 +439,33 @@ impl Sound {
     }
 }
 
+/// The faders of inputs and buses
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Faders {
+    /// How far up they go, in dB
+    pub most: f32,
+}
+impl Default for Faders {
+    fn default() -> Self {
+        Self { most: Level::MAX_DB }
+    }
+}
+
+impl Faders {
+    /// What the window has to choose from
+    pub const MOST: [f32; 6] = [6.0, 12.0, 18.0, 24.0, 30.0, 36.0];
+
+    pub fn check(self) -> Result<()> {
+        let fits = 6.0..=36.0;
+        if fits.contains(&self.most) {
+            Ok(())
+        } else {
+            Err(format!("faders can go up to {fits:?} dB, not {}", self.most))
+        }
+    }
+}
+
 /// A mixer setup, as in the configuration file.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(from = "File", into = "File")]
@@ -453,6 +480,7 @@ pub struct Config {
     pub buses: Vec<Bus>,
     /// Where VBAN streams come in
     pub vban_port: VbanPort,
+    pub faders: Faders,
 }
 
 /// The UDP port of VBAN
@@ -475,6 +503,8 @@ struct File {
     sound: FileSound,
     #[serde(default, skip_serializing_if = "is_default")]
     vban: VbanPort,
+    #[serde(default, skip_serializing_if = "is_default")]
+    faders: Faders,
     #[serde(default, rename = "input", skip_serializing_if = "Vec::is_empty")]
     inputs: Vec<Input>,
     #[serde(default, rename = "bus", skip_serializing_if = "Vec::is_empty")]
@@ -499,13 +529,13 @@ impl Default for FileSound {
 }
 
 impl std::convert::From<File> for Config {
-    fn from(File { sound: FileSound { rate, buffer, main, devices }, vban, inputs, buses }: File) -> Self {
-        Self { sound: Sound { rate, buffer }, buffers: devices, main, inputs, buses, vban_port: vban }
+    fn from(File { sound: FileSound { rate, buffer, main, devices }, vban, faders, inputs, buses }: File) -> Self {
+        Self { sound: Sound { rate, buffer }, buffers: devices, main, inputs, buses, vban_port: vban, faders }
     }
 }
 impl std::convert::From<Config> for File {
-    fn from(Config { sound: Sound { rate, buffer }, buffers, main, inputs, buses, vban_port }: Config) -> Self {
-        Self { sound: FileSound { rate, buffer, main, devices: buffers }, vban: vban_port, inputs, buses }
+    fn from(Config { sound: Sound { rate, buffer }, buffers, main, inputs, buses, vban_port, faders }: Config) -> Self {
+        Self { sound: FileSound { rate, buffer, main, devices: buffers }, vban: vban_port, faders, inputs, buses }
     }
 }
 
@@ -559,6 +589,7 @@ impl Config {
     pub fn check(&self) -> Result<()> {
         self.sound.check()?;
         vban::check_port(self.vban_port.port)?;
+        self.faders.check()?;
         self.buffers.values().try_for_each(|b| Sound::check_buffer(*b))?;
         let sources: usize = self.inputs.iter().map(|i| i.sources.len()).sum();
         for (n, most, what) in

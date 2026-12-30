@@ -27,9 +27,11 @@ mod pictures;
 mod plugins;
 mod remote;
 mod sendspin;
+mod settings;
 mod strips;
 mod timing;
 mod tray;
+mod updates;
 mod vban;
 
 use busmix_io::{Config, Session, files};
@@ -151,6 +153,8 @@ fn start() -> busmix_io::Result<()> {
         let at_login = at_login || stays && login::started_it();
         background |= at_login && !cx.global::<Running>().mixer.read(cx).login.choices.login_shows;
         if stays {
+            #[cfg(all(target_os = "macos", not(any(test, feature = "pictures"))))]
+            updates::start();
             add_icon(cx);
         }
         if !background || !cx.global::<Running>().stays {

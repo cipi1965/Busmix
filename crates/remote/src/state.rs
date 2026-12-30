@@ -13,6 +13,8 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 pub struct State {
     pub rate: u32,
     pub buffer: u32,
+    /// How far up the faders of strips go, in dB
+    pub most: f32,
     pub inputs: Vec<Strip>,
     pub buses: Vec<Strip>,
 }
@@ -198,13 +200,19 @@ impl State {
                 ..Strip::new(bus_id(b), &b.name, &bus.level, b.channels, sends(&layout, controls, Of::Bus(b.index)))
             }
         });
-        Self { rate: layout.sound.rate, buffer: layout.sound.buffer, inputs: inputs.collect(), buses: buses.collect() }
+        Self {
+            rate: layout.sound.rate,
+            buffer: layout.sound.buffer,
+            most: controls.most(),
+            inputs: inputs.collect(),
+            buses: buses.collect(),
+        }
     }
 
     /// The strips that are different in `new`. None if there are others, or in another order.
     pub fn changes(&self, new: &Self) -> Option<Changes> {
         let ids = |s: &[Strip], n: &[Strip]| s.len() == n.len() && s.iter().zip(n).all(|(a, b)| a.id == b.id);
-        if (self.rate, self.buffer) != (new.rate, new.buffer)
+        if (self.rate, self.buffer, self.most) != (new.rate, new.buffer, new.most)
             || !ids(&self.inputs, &new.inputs)
             || !ids(&self.buses, &new.buses)
         {

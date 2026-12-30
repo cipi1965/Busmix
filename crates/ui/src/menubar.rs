@@ -4,16 +4,20 @@
 
 use crate::login::{self, State};
 use crate::mixer::problems;
+use crate::updates;
 use busmix_io::Session;
 use busmix_io::engine::{INPUTS, Level};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSControlStateValueOff, NSControlStateValueOn, NSImage, NSImageView, NSMenu, NSMenuDelegate, NSMenuItem,
-    NSStatusBar, NSStatusItem,
+    NSControlStateValueOff, NSControlStateValueOn, NSFont, NSFontAttributeName, NSFontWeightSemibold, NSImage,
+    NSImageView, NSMenu, NSMenuDelegate, NSMenuItem, NSStatusBar, NSStatusItem,
 };
-use objc2_foundation::{NSActivityOptions, NSData, NSPoint, NSProcessInfo, NSRect, NSSize, NSString, ns_string};
+use objc2_foundation::{
+    NSActivityOptions, NSAttributedString, NSData, NSDictionary, NSPoint, NSProcessInfo, NSRect, NSSize, NSString,
+    ns_string,
+};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -62,6 +66,10 @@ define_class!(
         #[unsafe(method(openAtLogin:))]
         fn open_at_login(&self, _: Option<&AnyObject>) {
             login::toggle();
+        }
+        #[unsafe(method(checkForUpdates:))]
+        fn check_for_updates(&self, _: Option<&AnyObject>) {
+            updates::check();
         }
     }
 );
@@ -114,6 +122,22 @@ impl Target {
         line();
         if let Some(state) = login::state() {
             item("Open at login", sel!(openAtLogin:), state == State::On, "");
+        }
+        match updates::state().map(|u| u.found) {
+            Some(Some(version)) => {
+                let title = format!("Update to {version}…");
+                let update = item(&title, sel!(checkForUpdates:), false, "");
+                // SAFETY: the attribute's value is a font
+                let bold = unsafe {
+                    let font = NSFont::menuFontOfSize(0.0);
+                    let font = NSFont::systemFontOfSize_weight(font.pointSize(), NSFontWeightSemibold);
+                    let with = NSDictionary::from_slices(&[NSFontAttributeName], &[font.as_ref() as &AnyObject]);
+                    NSAttributedString::new_with_attributes(&NSString::from_str(&title), &with)
+                };
+                update.setAttributedTitle(Some(&bold));
+            }
+            Some(None) => drop(item("Check for updates…", sel!(checkForUpdates:), false, "")),
+            None => {}
         }
         item("Quit and stop mixing", sel!(quitBusmix:), false, "q");
     }

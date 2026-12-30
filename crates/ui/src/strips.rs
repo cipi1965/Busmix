@@ -3,7 +3,7 @@
 use crate::choices::{self, Act, Row};
 use crate::effects::MOST;
 use crate::look::*;
-use crate::mixer::{Fader, Held, List, Menu, Mixer, is_waiting, position, route_position};
+use crate::mixer::{Fader, Held, List, Menu, Mixer, fader_position, is_waiting, position, route_position};
 use busmix_io::engine::Level;
 use busmix_io::{From, Goes, SourcePlace, Strip};
 use gpui::{
@@ -93,7 +93,8 @@ impl Mixer {
     }
 
     pub fn slider(&self, fader: Fader, name: &str, path: f32, up: bool, cx: &mut Context<Self>) -> Stateful<Div> {
-        let db = fader.level(self.controls()).db();
+        let level = fader.level(self.controls());
+        let (db, most) = (level.db(), level.most());
         let id = format!("fader-{}", fader.key());
         let selector = id.clone();
         let (more, less) = (cx.entity().downgrade(), cx.entity().downgrade());
@@ -104,7 +105,7 @@ impl Mixer {
             .aria_label(format!("{name} level"))
             .aria_numeric_value(db as f64)
             .aria_min_numeric_value(Level::MIN_DB as f64)
-            .aria_max_numeric_value(Level::MAX_DB as f64)
+            .aria_max_numeric_value(most as f64)
             .on_a11y_action(AccessibleAction::Increment, move |_, _, cx| {
                 let _ = more.update(cx, |this, cx| this.nudge(fader, 1.0, cx));
             })
@@ -136,8 +137,8 @@ impl Mixer {
         let level = fader.level(self.controls());
         let (db, muted) = (level.db(), level.mute.load(Relaxed));
         let path = TRAVEL - KNOB_HEIGHT;
-        let top = (1.0 - position(db)) * path;
-        let zero = (1.0 - position(0.0)) * path + KNOB_HEIGHT / 2.0;
+        let top = (1.0 - fader_position(db, level.most())) * path;
+        let zero = (1.0 - fader_position(0.0, level.most())) * path + KNOB_HEIGHT / 2.0;
         self.slider(fader, name, path, true, cx)
             .w(px(32.))
             .h(px(TRAVEL))
@@ -185,7 +186,7 @@ impl Mixer {
         let less = compressor.map(|s| self.reduction(s) / MOST);
         let gate = fader.strip().and_then(|s| self.gate(s));
         let draw = move |bounds: Bounds<gpui::Pixels>, (), window: &mut Window, _: &mut gpui::App| {
-            // on the fader's scale, so that both can be compared
+            // on the usual fader's scale, so that both can be compared, and its colours stay where they are
             let y = |db: f32| bounds.size.height * (1.0 - position(db));
             for (c, db) in shown.into_iter().take(channels).enumerate() {
                 let x = bounds.origin.x + px(left) + (width + px(gap)) * c as f32;
@@ -701,7 +702,7 @@ impl Mixer {
             }
             // drawn by their own panels
             List::Remote
-            | List::Login
+            | List::Settings
             | List::Effects(_)
             | List::Plugins(_)
             | List::Picker(_)
@@ -917,7 +918,7 @@ impl Mixer {
         };
         let shown = self.menu.as_ref().filter(|m| m.list == list).map(|menu| match list {
             List::Remote => self.remote_panel(&menu.focus, cx),
-            List::Login => self.login_panel(&menu.focus, cx),
+            List::Settings => self.settings_panel(&menu.focus, cx),
             _ => self.list(menu, cx),
         });
         let button = self
@@ -947,10 +948,8 @@ impl Mixer {
         let (remote, wrong) = self.remote.summary();
         let label = format!("{remote}. Opens the settings of remote control");
         let remote = self.foot_button("remote", remote, label, if wrong { PROBLEM } else { TEXT }, List::Remote, cx);
-        let login = self.login.state.map(|_| {
-            let label = format!("{}, and what the close button does", self.login.summary());
-            self.foot_button("login", self.login.summary().into(), label, TEXT, List::Login, cx)
-        });
+        let settings = self.foot_button("settings", "Settings".into(), "Settings".into(), TEXT, List::Settings, cx);
+        let update = self.update_button(cx);
         let (saving, wrong) = match (&self.problem, &self.save_problem, &self.file) {
             (Some(problem), _, _) => (problem.clone(), true),
             (_, Some(problem), _) => (format!("Changes aren't saved: {problem}"), true),
@@ -966,7 +965,17 @@ impl Mixer {
             .justify_between()
             .text_size(px(11.))
             .text_color(rgb(SECONDARY))
-            .child(div().flex().items_center().gap(px(12.)).child(main).child(sound).child(remote).children(login))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(main)
+                    .child(sound)
+                    .child(remote)
+                    .child(settings)
+                    .children(update),
+            )
             .child(div().when(wrong, |d| d.text_color(rgb(PROBLEM))).child(saving))
     }
 

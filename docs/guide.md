@@ -34,6 +34,10 @@ waits.
 A strip's bus buttons are also small faders: drag one sideways to make that route quieter (`levels` in the file, in dB
 by bus ID). They go up to 0 dB; the strip's fader is for all its routes together.
 
+Faders of inputs and buses go up to +12 dB. "Settings" at the bottom of the window changes that, from +6 to +36 (`most` under
+`[faders]` in the file); those above a lower maximum come down to it. A higher one leaves less of the fader for levels
+below 0 dB. Above that a bus can distort; its limiter, which comes after the fader, prevents it.
+
 A physical bus's fader can also be its device's volume ("Fader sets the device's volume" in the bus's menu,
 `device_volume = true` in the file). Then 0 dB is the device's 100 %, what's above that is done by the mixer, and the
 system's volume and mute move the fader as well. When it's first asked, the device is turned down by 3 dB for a moment, as
@@ -140,9 +144,17 @@ connect is in `remote.toml`, next to the setup: only this computer at first, and
 
 ## Opening at login
 
-The mixer has an icon in the Mac's menu bar or Windows' tray. "Open at login" at the bottom of the window also sets
+The mixer has an icon in the Mac's menu bar or Windows' tray. "Settings" at the bottom of the window has "Open at login",
 whether it then shows its window, and whether the close button hides it or quits; `window.toml`, next to the setup,
 remembers that. `--background` starts it without a window.
+
+## Updates on the Mac
+
+Busmix looks for a new version once a day, unless that's turned off in "Settings". It never interrupts: a button at the
+bottom of the window and a line in the menu bar's menu say that there's one. They open a window with what's new, where it
+can be installed or skipped. That asks for an administrator's password, as the virtual devices' driver may be new too, and
+stops the sound until Busmix has opened again. The list of versions comes from GitHub; nothing about the Mac or the
+setup is sent.
 
 ## Applications on Windows
 

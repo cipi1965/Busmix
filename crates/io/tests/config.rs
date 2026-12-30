@@ -253,6 +253,23 @@ fn inserts_are_kept() {
 }
 
 #[test]
+fn faders_have_a_maximum() {
+    let text = "[faders]\nmost = 24.0\n[[input]]\nid = \"a\"\nname = \"A\"\ngain = 20.0\n";
+    let config = Config::parse(text).unwrap();
+    assert_eq!((config.faders.most, again(&config)), (24.0, config.clone()));
+    // before the levels are set, or they'd be cut
+    let session = busmix_io::Session::start(&config, None).unwrap();
+    let kept = session.config();
+    assert_eq!((kept.faders, kept.inputs[0].gain), (config.faders, 20.0));
+    // the usual one isn't written
+    let usual = toml::to_string(&Config::parse(&text.replace("24", "12")).unwrap()).unwrap();
+    assert!(!usual.contains("faders"), "{usual}");
+    for bad in ["5.0", "36.5", "nan"] {
+        assert!(Config::parse(&text.replace("24.0", bad)).is_err(), "{bad}");
+    }
+}
+
+#[test]
 fn vban_streams_come_in_and_go_out() {
     let text = "[vban]\nport = 7000\n\
                 [[input]]\nid = \"a\"\nname = \"A\"\n\

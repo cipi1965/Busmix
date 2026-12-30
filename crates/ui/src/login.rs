@@ -1,13 +1,6 @@
-//! Opening with the computer, and what the close button does: the panel for both, from the design (FigCraft, "Open at
-//! login").
+//! Opening with the computer, and what the close button does.
 
-use crate::effects::drawn_switch;
-use crate::look::*;
-use crate::mixer::Mixer;
-use crate::plugins::line;
-use crate::remote::{foot_panel, part, small};
 use busmix_io::files;
-use gpui::{AnyElement, Context, FocusHandle, IntoElement, Role, Toggled, Window, div, prelude::*, px, rgb};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 pub use system::{set, state};
@@ -23,8 +16,6 @@ pub enum State {
 
 /// Next to the setup: it belongs to the computer
 const FILE: &str = "window.toml";
-/// Where it goes on without a window
-const PLACE: &str = if cfg!(windows) { "tray" } else { "menu bar" };
 
 /// What it was the last time someone looked
 pub struct Login {
@@ -32,7 +23,7 @@ pub struct Login {
     pub state: Option<State>,
     pub choices: Choices,
     file: Option<PathBuf>,
-    problem: Option<String>,
+    pub problem: Option<String>,
 }
 
 /// What's kept
@@ -63,17 +54,14 @@ impl Login {
     pub fn found(&mut self, state: Option<State>) -> bool {
         std::mem::replace(&mut self.state, state) != state
     }
-    fn turn(&mut self) {
+    pub fn turn(&mut self) {
         self.problem = set(self.state != Some(State::On)).err();
         self.state = state();
     }
-    fn choose(&mut self, choices: Choices) {
+    pub fn choose(&mut self, choices: Choices) {
         self.choices = choices;
         let save = |f: &PathBuf| files::write(f, &toml::to_string(&choices).map_err(|e| e.to_string())?);
         self.problem = self.file.as_ref().and_then(|f| save(f).err());
-    }
-    pub fn summary(&self) -> &'static str {
-        if self.state == Some(State::On) { "Open at login: on" } else { "Open at login: off" }
     }
 }
 
@@ -83,77 +71,6 @@ fn load(file: &Path) -> Result<Choices, String> {
         Ok(text) => toml::from_str(&text).map_err(|e| explain(e.to_string())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Choices::default()),
         Err(e) => Err(explain(e.to_string())),
-    }
-}
-
-impl Mixer {
-    /// One of two in a row
-    fn login_choice(
-        &self,
-        id: &str,
-        name: String,
-        choices: Choices,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let on = self.login.choices == choices;
-        let press = move |this: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
-            this.login.choose(choices);
-            cx.notify();
-        };
-        self.pressable(id.into(), Role::RadioButton, name.clone(), press, cx)
-            .aria_toggled(if on { Toggled::True } else { Toggled::False })
-            .flex_1()
-            .h(px(20.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(3.))
-            .text_size(px(11.))
-            .when(on, |d| d.bg(rgb(LIT.0)).text_color(rgb(LIT.1)).font_weight(gpui::FontWeight::SEMIBOLD))
-            .when(!on, |d| d.hover(|s| s.bg(rgb(HIGHLIGHT))))
-            .focus_visible(|s| s.border_1().border_color(rgb(PHYSICAL.0)))
-            .child(name)
-    }
-
-    pub fn login_panel(&self, focus: &FocusHandle, cx: &mut Context<Self>) -> AnyElement {
-        let title = |text| div().text_size(px(13.)).font_weight(gpui::FontWeight::SEMIBOLD).child(text);
-        let turn = |this: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
-            this.login.turn();
-            cx.notify();
-        };
-        let switch = self.pressable("login-on".into(), Role::Switch, "Open at login".into(), turn, cx);
-        let switch = drawn_switch(switch, self.login.state == Some(State::On));
-        let head = div().flex().items_center().justify_between().child(title("Open at login")).child(switch);
-        let when = if cfg!(windows) { "sign in to Windows" } else { "log in to your Mac" };
-        let about = format!("Starts mixing when you {when}.");
-        let barred =
-            (self.login.state == Some(State::Barred)).then_some("Allow Busmix in System Settings, Login Items");
-        let wrong = self.login.problem.clone().or(barred.map(Into::into));
-        let choice = || {
-            let row = div().p(px(1.)).flex().rounded(px(5.)).border_1();
-            row.border_color(rgb(POPUP_BORDER)).bg(rgb(WINDOW))
-        };
-        let now = self.login.choices;
-        let shows = |login_shows| Choices { login_shows, ..now };
-        let hides = |close_hides| Choices { close_hides, ..now };
-        let start = (self.login.state == Some(State::On)).then(|| {
-            choice()
-                .child(self.login_choice("login-hidden", format!("Start in the {PLACE}"), shows(false), cx))
-                .child(self.login_choice("login-window", "Show the window".into(), shows(true), cx))
-        });
-        let first = part().gap(px(8.)).child(head).child(small(about, SECONDARY)).children(start);
-        let first = first.children(wrong.map(|w| small(w, PROBLEM)));
-        let close = choice()
-            .child(self.login_choice("close-hides", format!("Hide to the {PLACE}"), hides(true), cx))
-            .child(self.login_choice("close-quits", "Quit Busmix".into(), hides(false), cx));
-        let then = match now.close_hides {
-            true if cfg!(windows) => "The mixer goes on. Open or quit it from its tray icon.",
-            true => "The mixer goes on. Open or quit it from the menu bar.",
-            false => "The mixer stops, and so does all its sound.",
-        };
-        let last = part().gap(px(8.)).child(title("The close button")).child(close).child(small(then, SECONDARY));
-        let parts = vec![first.into_any_element(), line().into_any_element(), last.into_any_element()];
-        foot_panel("login-panel", "Open at login", focus, parts)
     }
 }
 

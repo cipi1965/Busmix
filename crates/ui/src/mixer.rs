@@ -10,6 +10,7 @@ use crate::options::OPTIONS;
 use crate::plugins::Picker;
 use crate::remote::Control;
 use crate::timing::Timing;
+use crate::updates;
 use crate::vban::Panels;
 use busmix_io::engine::{BUSES, CHANNELS, Cell, Controls, INPUTS, Level, Routes};
 use busmix_io::{
@@ -152,7 +153,7 @@ pub enum List {
     /// Who may set the mixer from elsewhere
     Remote,
     /// Opening with the computer, and closing
-    Login,
+    Settings,
     /// Not a list, but it opens and closes like one
     Effects(Strip),
     /// The plugins of an input or a bus
@@ -211,6 +212,8 @@ pub struct Mixer {
     /// Before the session, which it has to let go of first
     pub remote: Control,
     pub login: Login,
+    /// None if this program can't update itself
+    pub updates: Option<updates::State>,
     pub session: Arc<Session>,
     pub layout: Layout,
     pub status: Status,
@@ -291,13 +294,17 @@ pub struct Mixer {
     pub bounds: Option<WindowBounds>,
 }
 
-/// Where a level is on the fader, 0 to 1. Most of the path is for the levels used most.
-pub fn position(db: f32) -> f32 {
-    let x = ((db - Level::MIN_DB) / (Level::MAX_DB - Level::MIN_DB)).clamp(0.0, 1.0);
+/// Where a level is on a fader that goes up to `most`, 0 to 1. Most of the path is for the levels used most.
+pub fn fader_position(db: f32, most: f32) -> f32 {
+    let x = ((db - Level::MIN_DB) / (most - Level::MIN_DB)).clamp(0.0, 1.0);
     x.powf(1.6)
 }
-fn decibels(position: f32) -> f32 {
-    Level::MIN_DB + position.clamp(0.0, 1.0).powf(1.0 / 1.6) * (Level::MAX_DB - Level::MIN_DB)
+fn decibels(position: f32, most: f32) -> f32 {
+    Level::MIN_DB + position.clamp(0.0, 1.0).powf(1.0 / 1.6) * (most - Level::MIN_DB)
+}
+/// The same for meters and small sliders, which always go up to +12 dB
+pub fn position(db: f32) -> f32 {
+    fader_position(db, Level::MAX_DB)
 }
 /// The same for a route, which goes up to 0 dB.
 pub fn route_position(db: f32) -> f32 {
@@ -352,7 +359,9 @@ impl Mixer {
                     let state = cx.background_executor().spawn(async { login::state() }).await;
                     let look = |this: &mut Self, cx: &mut Context<Self>| {
                         this.save();
-                        if this.login.found(state) {
+                        let updates = updates::state();
+                        let new = std::mem::replace(&mut this.updates, updates) != this.updates;
+                        if this.login.found(state) || new {
                             cx.notify();
                         }
                     };
@@ -367,6 +376,7 @@ impl Mixer {
         Self {
             remote: Control::new(session.clone(), file.as_deref()),
             login: Login::new(file.as_deref()),
+            updates: updates::state(),
             layout: session.layout(),
             status: session.status(),
             plugins: session.plugin_status(),
@@ -464,8 +474,9 @@ impl Mixer {
         if list == List::Remote {
             self.remote.look();
         }
-        if list == List::Login {
+        if list == List::Settings {
             self.login.found(login::state());
+            self.updates = updates::state();
         }
         self.session.watch_vban(matches!(list, List::Streams(_)));
         self.vban.look();
@@ -487,7 +498,7 @@ impl Mixer {
             List::Sound
                 | List::Main
                 | List::Remote
-                | List::Login
+                | List::Settings
                 | List::Sendspin(_)
                 | List::Streams(_)
                 | List::Stream(_)
@@ -926,7 +937,7 @@ impl Mixer {
             level.set_db(0.0);
             self.drag = None;
         } else {
-            let position = position(level.db());
+            let position = fader_position(level.db(), level.most());
             let path = if up { [f32::INFINITY, path] } else { [path, f32::INFINITY] };
             self.drag = Some(Drag { held: Held::Fader(fader), from, position: [position; 2], path });
         }
@@ -976,7 +987,8 @@ impl Mixer {
             Held::Fader(fader) => {
                 // the other one doesn't move
                 let position = if drag.path[0].is_finite() { across } else { up };
-                fader.level(self.controls()).set_db(decibels(position));
+                let level = fader.level(self.controls());
+                level.set_db(decibels(position, level.most()));
             }
             Held::Route(from, to, before) => {
                 // a click that's not quite steady is still one
@@ -1512,16 +1524,16 @@ mod tests {
         use crate::login::{Choices, State};
         let folder = std::env::temp_dir().join(format!("busmix-ui-login-{}", std::process::id()));
         let (view, cx) = open(Some(folder.join(files::SETUP)), cx);
-        let summary = |cx: &mut VisualTestContext| read(&view, cx, |m| m.login.summary());
-        assert_eq!(summary(cx), "Open at login: off");
-        click(cx, "login");
+        let state = |cx: &mut VisualTestContext| read(&view, cx, |m| m.login.state);
+        assert_eq!(state(cx), Some(State::Off));
+        click(cx, "settings");
         click(cx, "login-on");
-        assert_eq!((summary(cx), login::state()), ("Open at login: on", Some(State::On)));
+        assert_eq!((state(cx), login::state()), (Some(State::On), Some(State::On)));
         // from the icon's menu
         login::toggle();
         cx.executor().advance_clock(Duration::from_millis(1100));
         cx.run_until_parked();
-        assert_eq!(summary(cx), "Open at login: off");
+        assert_eq!(state(cx), Some(State::Off));
         assert!(cx.debug_bounds("login-window").is_none());
         click(cx, "login-on");
         let steps = [
@@ -1537,6 +1549,60 @@ mod tests {
             assert_eq!((read(&view, cx, |m| m.login.choices), kept), (wanted, wanted));
         }
         std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "GPUI knows where things are only in debug builds")]
+    fn faders_go_up_as_far_as_chosen(cx: &mut TestAppContext) {
+        let (view, cx) = open(None, cx);
+        let levels = |cx: &mut VisualTestContext| {
+            read(&view, cx, |m| {
+                let c = m.controls();
+                (c.inputs[0].level.db().round(), c.buses[0].level.db().round(), c.sources[0].db().round())
+            })
+        };
+        let up = |cx: &mut VisualTestContext, name: &'static str| {
+            cx.run_until_parked();
+            let from = cx.debug_bounds(name).unwrap().center();
+            cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+            cx.simulate_mouse_move(point(from.x + px(900.), from.y - px(900.)), MouseButton::Left, Modifiers::none());
+            cx.simulate_mouse_up(from, MouseButton::Left, Modifiers::none());
+        };
+        // one that's alone shows its volume only when it was changed
+        read(&view, cx, |m| m.controls().sources[0].set_db(-3.0));
+        click(cx, "settings");
+        click(cx, "faders-36");
+        // that's all faders of strips, and no others
+        cx.simulate_keystrokes("escape");
+        ["fader-input-0", "fader-bus-0", "fader-source-0"].into_iter().for_each(|name| up(cx, name));
+        assert_eq!((levels(cx), config(&view, cx).faders.most), ((36.0, 36.0, 12.0), 36.0));
+        click(cx, "settings");
+        click(cx, "faders-6");
+        assert_eq!((levels(cx), config(&view, cx).faders.most), ((6.0, 6.0, 12.0), 6.0));
+    }
+
+    #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "GPUI knows where things are only in debug builds")]
+    fn a_new_version_is_shown(cx: &mut TestAppContext) {
+        let folder = std::env::temp_dir().join(format!("busmix-ui-updates-{}", std::process::id()));
+        let (view, cx) = open(Some(folder.join(files::SETUP)), cx);
+        let state = |cx: &mut VisualTestContext| read(&view, cx, |m| m.updates.clone().unwrap());
+        assert!(cx.debug_bounds("update").is_none());
+        updates::system::pretend(Some("99.0.0"));
+        cx.executor().advance_clock(Duration::from_millis(1100));
+        cx.run_until_parked();
+        assert_eq!(state(cx).found.as_deref(), Some("99.0.0"));
+        click(cx, "update");
+        // what it found by itself only then has a window
+        assert_eq!(updates::state().unwrap().checked.as_deref(), Some("today at 9:13"));
+        click(cx, "settings");
+        click(cx, "updates-on");
+        assert!(!state(cx).on && !updates::state().unwrap().on);
+        updates::system::pretend(None);
+        cx.executor().advance_clock(Duration::from_millis(1100));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("update").is_none() && cx.debug_bounds("updates-check").is_some());
+        let _ = std::fs::remove_dir_all(folder);
     }
 
     #[gpui::test]
@@ -2250,7 +2316,9 @@ mod tests {
     #[test]
     fn fader_positions_and_levels_match() {
         for db in [-60.0, -40.0, -12.0, 0.0, 6.0, 12.0] {
-            assert!((decibels(position(db)) - db).abs() < 0.01);
+            for most in busmix_io::Faders::MOST.into_iter().filter(|most| db <= *most) {
+                assert!((decibels(fader_position(db, most), most) - db).abs() < 0.01);
+            }
         }
     }
 }

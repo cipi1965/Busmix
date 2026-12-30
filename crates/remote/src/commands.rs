@@ -141,8 +141,12 @@ impl Spot {
         };
         of.into_iter().flatten().collect()
     }
-    fn loudest(self) -> f32 {
-        if matches!(self, Spot::Send(..) | Spot::Crossing(..)) { 0.0 } else { Level::MAX_DB }
+    fn loudest(self, controls: &Controls) -> f32 {
+        match self {
+            Spot::Strip(side) => level_of(side, controls).most(),
+            Spot::Send(..) | Spot::Crossing(..) => 0.0,
+            _ => Level::MAX_DB,
+        }
     }
 }
 
@@ -298,7 +302,7 @@ pub fn set(set: &Set, session: &Session, fades: &Fades) -> Result<()> {
         // steps during a fade count from where it's going
         let going = fades.iter().position(|f| f.spot == spot).map(|f| fades.swap_remove(f));
         let base = going.filter(|f| (now - f.last).abs() <= 0.02).map_or(now, |f| f.to);
-        let to = set.level.unwrap_or(base + set.by.unwrap_or(0.0)).clamp(Level::MIN_DB, spot.loudest());
+        let to = set.level.unwrap_or(base + set.by.unwrap_or(0.0)).clamp(Level::MIN_DB, spot.loudest(controls));
         match set.fade {
             Some(seconds) if seconds > 0.0 => {
                 let time = Duration::from_secs_f32(seconds);

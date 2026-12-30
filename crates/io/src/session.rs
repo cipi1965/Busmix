@@ -1,7 +1,7 @@
 //! Runs a mixer: opens what the configuration names, and reopens whatever fails or comes back.
 
 use crate::catalog::{Catalog, Found};
-use crate::config::{self, Bus, Config, Crossing, From, Input, Sound, Source, check_name, new_id};
+use crate::config::{self, Bus, Config, Crossing, Faders, From, Input, Sound, Source, check_name, new_id};
 use crate::files::{self, Only};
 use crate::plugins::{Event, Manager, PluginPlace, PluginStatus, Strip};
 use crate::stream::{Activity, InputFn, OutputFn, Shape, Stream};
@@ -629,6 +629,7 @@ impl Session {
     pub fn start(config: &Config, only: Option<Only>) -> Result<Self> {
         config.check()?;
         let controls = Arc::new(Controls::default());
+        controls.set_most(config.faders.most);
         let (engine, patch) = engine(config.sound.rate, controls.clone());
         let shared = Arc::new(Shared {
             layout: Mutex::new(Layout {
@@ -730,6 +731,13 @@ impl Session {
         if sound != self.layout().sound {
             self.edit(|l| l.sound = sound);
         }
+        Ok(())
+    }
+
+    /// How far up the faders of inputs and buses go. Those above that come down to it.
+    pub fn set_faders(&self, faders: Faders) -> Result<()> {
+        faders.check()?;
+        self.controls().set_most(faders.most);
         Ok(())
     }
 
@@ -1342,6 +1350,7 @@ impl Session {
             inputs: layout.inputs.iter().map(input).collect(),
             buses: layout.buses.iter().map(bus).collect(),
             vban_port: config::VbanPort { port: layout.vban_port },
+            faders: Faders { most: controls.most() },
         }
     }
 }

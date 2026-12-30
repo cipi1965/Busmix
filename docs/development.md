@@ -71,7 +71,7 @@ package has a right to the source archive.
 
 ## Releases
 
-1. Change the version in `Cargo.toml` and `crates/ui/app/Info.plist`, run `cargo update --workspace`, and commit that.
+1. Change the version in `Cargo.toml` and, twice, in `crates/ui/app/Info.plist`, run `cargo update --workspace`, and commit that.
 2. Tag it and push the tag: `git tag v1.2.3 && git push origin v1.2.3`.
 
 `.github/workflows/release.yml` then runs the tests, builds all packages and publishes them as a release, with checksums. It
@@ -87,5 +87,17 @@ someone allows them, and Windows warns about the installer.
 | `MAC_CERTIFICATES_PASSWORD` | The password of that file |
 | `NOTARY_KEY` | The text of an App Store Connect API key (.p8), with which Apple checks the packages |
 | `NOTARY_KEY_ID`, `NOTARY_ISSUER` | The IDs of that key and of its issuer |
+| `SPARKLE_KEY` | The private key for updates on the Mac |
 | `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET` | An application in Microsoft Entra that may sign with Azure Artifact Signing |
 | `WIN_SIGN_ENDPOINT`, `WIN_SIGN_ACCOUNT`, `WIN_SIGN_PROFILE` | Where it signs: `https://<region>.codesigning.azure.net`, the account and the certificate profile |
+
+### Updates on the Mac
+
+[Sparkle](https://sparkle-project.org) is in the app's bundle; `tools/sparkle.sh` gets it for `build.sh`. A program without it, or
+with an ad hoc signature, has no updates. Busmix reads `appcast.xml` of the latest release, which `packages/appcast.sh`
+makes. Its text is the subjects of the commits since the version before. The package has the driver too, so macOS asks for an
+administrator's password each time.
+
+The list and the package have to be signed with the key to `SUPublicEDKey` in `Info.plist`. If that key is lost, nobody's Busmix
+takes an update any more, and everyone has to install the next version by hand. It was made with
+`target/sparkle/bin/generate_keys --account busmix`, is in that Mac's keychain, and `-x <file>` writes it to a file for a backup.

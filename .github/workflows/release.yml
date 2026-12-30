@@ -29,10 +29,12 @@ jobs:
       - id: version
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          if ! grep -q "<key>CFBundleShortVersionString</key><string>$version</string>" crates/ui/app/Info.plist; then
-            echo "::error::crates/ui/app/Info.plist has another version than Cargo.toml ($version)"
-            exit 1
-          fi
+          for key in CFBundleShortVersionString CFBundleVersion; do
+            if ! grep -q "<key>$key</key><string>$version</string>" crates/ui/app/Info.plist; then
+              echo "::error::$key in crates/ui/app/Info.plist isn't the version in Cargo.toml ($version)"
+              exit 1
+            fi
+          done
           if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
             echo "::error::The tag is $GITHUB_REF_NAME, and the version in Cargo.toml $version"
             exit 1
@@ -53,6 +55,9 @@ jobs:
       notarized: ${{ steps.certificates.outputs.notarized }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # what's new since the version before is in the list of updates
+          fetch-depth: 0
       - run: |
           rustup toolchain install "$RUST" --profile minimal --target aarch64-apple-darwin,x86_64-apple-darwin
           rustup default "$RUST"
@@ -97,10 +102,21 @@ jobs:
           echo "NOTARY=busmix" >> "$GITHUB_ENV"
           echo "notarized=yes" >> "$GITHUB_OUTPUT"
       - run: packages/package-mac.sh
+      - name: List of updates
+        env:
+          SPARKLE_KEY: ${{ secrets.SPARKLE_KEY }}
+        run: |
+          if [ -z "$SPARKLE_KEY" ] || [ -z "${NOTARY:-}" ]; then
+            echo "::warning::Without SPARKLE_KEY and the secrets to sign, Busmix on Macs doesn't learn of this version"
+            exit
+          fi
+          packages/appcast.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: package-mac
-          path: target/packages/*.pkg
+          path: |
+            target/packages/*.pkg
+            target/packages/appcast.xml
           if-no-files-found: error
 
   shaders:

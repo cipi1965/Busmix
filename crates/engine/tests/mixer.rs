@@ -115,6 +115,31 @@ fn sources_are_mixed_into_one_input() {
 }
 
 #[test]
+fn faders_go_up_as_far_as_chosen() {
+    let mut r = Rig::new(&[0.01]);
+    let c = r.controls.clone();
+    c.inputs[0].route(0, true);
+    c.inputs[0].level.set_db(40.0);
+    assert!((c.inputs[0].level.db() - 12.0).abs() < 0.001 && c.most() == 12.0);
+    c.set_most(36.0);
+    assert!((c.inputs[0].level.db() - 12.0).abs() < 0.001, "a level stays");
+    c.inputs[0].level.set_db(30.0);
+    c.buses[0].level.set_db(3.0);
+    c.buses[0].level.set_db(0.0);
+    near(r.settled(0), 0.3162);
+    // a strip that's used again has the same maximum
+    c.inputs[1].reset();
+    c.inputs[1].level.set_db(40.0);
+    c.sources[9].set_db(40.0);
+    assert!((c.inputs[1].level.db() - 36.0).abs() < 0.001 && (c.sources[9].db() - 12.0).abs() < 0.001);
+    // those above a lower one come down to it, and others stay
+    c.inputs[1].level.set_db(-20.0);
+    c.set_most(6.0);
+    near(r.settled(0), 0.02);
+    assert!((c.inputs[1].level.db() + 20.0).abs() < 0.001);
+}
+
+#[test]
 fn buses_go_to_buses() {
     let mut r = Rig::new(&[0.1, 0.2]);
     let c = r.controls.clone();
