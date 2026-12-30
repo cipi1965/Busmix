@@ -6,7 +6,7 @@ members = ["crates/*"]
 default-members = ["crates/cli", "crates/daw-link", "crates/engine", "crates/io", "crates/mac-driver", "crates/plugin-host", "crates/plugin-link", "crates/remote", "crates/sendspin", "crates/vban"]
 
 [workspace.package]
-version = "0.12.0"
+version = "0.13.0"
 edition = "2024"
 license = "GPL-3.0-only"
 publish = false

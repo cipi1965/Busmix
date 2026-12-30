@@ -7,9 +7,9 @@
 	<key>CFBundleExecutable</key><string>Busmix</string>
 	<key>CFBundleIconFile</key><string>Busmix</string>
 	<key>CFBundlePackageType</key><string>APPL</string>
-	<key>CFBundleShortVersionString</key><string>0.12.0</string>
+	<key>CFBundleShortVersionString</key><string>0.13.0</string>
 	<!-- Updates go by this one, so it's the same -->
-	<key>CFBundleVersion</key><string>0.12.0</string>
+	<key>CFBundleVersion</key><string>0.13.0</string>
 	<key>LSMinimumSystemVersion</key><string>14.2</string>
 	<key>LSApplicationCategoryType</key><string>public.app-category.music</string>
 	<!-- It appears in the Dock only while its window is open -->
