@@ -138,6 +138,8 @@ pub enum Held {
     Centre(Fader, usize),
     /// How much later a bus plays, or one of its channels
     Late(usize, Late),
+    /// The line between inputs and buses
+    Split,
 }
 
 pub struct Drag {
@@ -330,7 +332,13 @@ pub struct Mixer {
     /// How far the matrix of a bus's outputs is scrolled
     pub outputs_scroll: ScrollHandle,
     timing: Timing,
-    /// Where its window is, or was
+    /// How far inputs and buses are scrolled
+    pub sides: [ScrollHandle; 2],
+    /// How wide its window is inside
+    pub width: f32,
+    /// Its window, as long as there is one
+    pub window: Option<AnyWindowHandle>,
+    /// Where it is, or was
     pub bounds: Option<WindowBounds>,
 }
 
@@ -471,6 +479,9 @@ impl Mixer {
             pretend_loudness: "",
             outputs_scroll: ScrollHandle::new(),
             timing: Timing::new(timed),
+            sides: [ScrollHandle::new(), ScrollHandle::new()],
+            width: 1256.0,
+            window: None,
             bounds: None,
         }
     }
@@ -478,6 +489,7 @@ impl Mixer {
     /// Shows it in a new window. The one before is closed.
     pub fn show_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         (self.menu, self.renaming, self.fresh, self.drag, self.problem) = (None, None, None, None, None);
+        self.window = Some(window.window_handle());
         self.session.watch_vban(false);
         // what had the keyboard is gone, such as a removed bus: keys must still work
         cx.on_focus_lost(window, |this, window, cx| {
@@ -686,6 +698,8 @@ impl Mixer {
         let input = Input::new(new_id(), name);
         match self.session.add_input(&input) {
             Ok(index) => {
+                // it's the last one
+                self.sides[0].scroll_to_item(self.layout.inputs.len());
                 self.open_menu(List::Sources(index), window, cx);
                 self.fresh = Some(index);
             }
@@ -694,12 +708,28 @@ impl Mixer {
         cx.notify();
     }
 
+    pub fn add_virtual(&mut self, recorder: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let new = Bus::new(new_id(), String::new());
+        if recorder {
+            self.add_bus("Recorder", Bus { recorder: Some(Recorder::default()), ..new }, window, cx);
+        } else {
+            self.add_bus("Virtual bus", Bus { microphone: true, ..new }, window, cx);
+        }
+    }
+
     /// What the bus is, without its name
     fn add_bus(&mut self, name: &str, bus: Bus, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.session.layout().free_name(&name.chars().take(60).collect::<String>());
         let bus = Bus { name, ..bus };
         match self.session.add_bus(&bus) {
-            Ok(index) => self.rename(Fader::Bus(index), window, cx),
+            Ok(index) => {
+                // after the others of its kind, and the button that adds one
+                let all: Vec<_> = self.session.layout().buses.iter().map(|b| b.goes.is_physical()).collect();
+                let physical = all.iter().filter(|p| **p).count();
+                let at = if bus.device.is_some() { physical.saturating_sub(1) } else { all.len() };
+                self.sides[1].scroll_to_item(at);
+                self.rename(Fader::Bus(index), window, cx)
+            }
             Err(e) => self.problem = Some(e),
         }
         cx.notify();
@@ -813,12 +843,8 @@ impl Mixer {
                 self.add_bus(name, Bus { device: Some(device), ..new }, window, cx);
                 return;
             }
-            (Act::Virtual, _) => {
-                self.add_bus("Virtual bus", Bus { microphone: true, ..new }, window, cx);
-                return;
-            }
-            (Act::Recorder, _) => {
-                self.add_bus("Recorder", Bus { recorder: Some(Recorder::default()), ..new }, window, cx);
+            (kind @ (Act::Virtual | Act::Recorder), _) => {
+                self.add_virtual(matches!(kind, Act::Recorder), window, cx);
                 return;
             }
             (Act::Rename, List::Strip(fader)) => {
@@ -1049,7 +1075,7 @@ impl Mixer {
     pub fn drag_to(&mut self, e: &MouseMoveEvent, cx: &mut Context<Self>) {
         let Some(drag) = &self.drag else { return };
         if e.pressed_button != Some(MouseButton::Left) {
-            self.drag = None;
+            self.let_go();
             return;
         }
         let across = drag.position[0] + (e.position.x - drag.from.x) / px(drag.path[0]);
@@ -1092,6 +1118,7 @@ impl Mixer {
             Held::Point(strip, band) => band.move_to(strip.effects(self.controls()), across, up),
             Held::Late(bus, late) => late.set_position(self.lag(bus), across),
             Held::Delay(source) => self.drag_delay(source, across),
+            Held::Split => self.move_split(across * self.width),
             Held::Centre(from, to) => self.set_centre(from, to, 100.0 * across, cx),
         }
         cx.notify();
@@ -1680,7 +1707,7 @@ mod tests {
         ];
         for (button, close_hides, login_shows) in steps {
             click(cx, button);
-            let wanted = Choices { close_hides, login_shows };
+            let wanted = Choices { close_hides, login_shows, inputs_share: None };
             let kept = Login::new(Some(&folder.join(files::SETUP))).choices;
             assert_eq!((read(&view, cx, |m| m.login.choices), kept), (wanted, wanted));
         }
@@ -2780,6 +2807,8 @@ mod tests {
     fn keys_are_learned_in_their_window(cx: &mut TestAppContext) {
         let (view, cx) = open(None, cx);
         cx.update(|_, cx| cx.bind_keys(crate::step_keys()));
+        #[cfg(target_os = "macos")]
+        cx.update(|_, cx| cx.bind_keys(crate::menus::keys()));
         click(cx, "keys");
         cx.run_until_parked();
         let window = read(&view, cx, |m| m.keys.window).expect("no window");
@@ -2803,6 +2832,14 @@ mod tests {
         assert_eq!(control(cx, 0).key.as_deref(), Some(undo));
         keys.simulate_keystrokes(undo);
         assert_eq!(control(cx, 0).key.as_deref(), Some("ctrl-alt-m"));
+        #[cfg(target_os = "macos")]
+        {
+            click(&mut keys, "control-key-0");
+            keys.simulate_keystrokes("cmd-n");
+            assert_eq!(control(cx, 0).key.as_deref(), Some("cmd-n"));
+            assert_eq!(config(&view, cx).inputs.len(), 1);
+            keys.simulate_keystrokes(undo);
+        }
         click(&mut keys, "control-key-0");
         keys.simulate_keystrokes("escape");
         assert_eq!(control(cx, 0).key.as_deref(), Some("ctrl-alt-m"));
@@ -2819,5 +2856,110 @@ mod tests {
         keys.simulate_keystrokes("escape");
         keys.run_until_parked();
         assert!(!read(&view, cx, |m| m.keys.window.is_some()));
+    }
+
+    #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "GPUI knows where things are only in debug builds")]
+    fn inputs_and_buses_share_the_window(cx: &mut TestAppContext) {
+        let folder = std::env::temp_dir().join(format!("busmix-split-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let (view, cx) = open(Some(folder.join("setup.toml")), cx);
+        cx.run_until_parked();
+        let line = |cx: &mut VisualTestContext| f32::from(cx.debug_bounds("split").unwrap().left());
+        let first = line(cx);
+        let drag = |cx: &mut VisualTestContext, by: f32| {
+            let from = cx.debug_bounds("split").unwrap().center();
+            cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+            cx.simulate_mouse_move(point(from.x + px(by), from.y), MouseButton::Left, Modifiers::none());
+            cx.simulate_mouse_up(point(from.x + px(by), from.y), MouseButton::Left, Modifiers::none());
+            cx.run_until_parked();
+        };
+        drag(cx, 300.0);
+        assert!((line(cx) - first - 300.0).abs() <= 1.0);
+        let kept = || crate::login::Login::new(Some(&folder.join("setup.toml"))).choices.inputs_share;
+        assert!((kept().unwrap() - (first + 300.0) / 1500.0).abs() < 0.002);
+        // it isn't a step
+        settle(&view, cx);
+        assert_eq!(read(&view, cx, |m| m.session.steps()), [None, None]);
+        // the buses are still whole, and the inputs are scrolled without them
+        for _ in 0..8 {
+            read(&view, cx, |m| m.session.add_input(&Input::new(new_id(), "More".into())).unwrap());
+        }
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let bus = cx.debug_bounds("fader-bus-0").unwrap();
+        let input = cx.debug_bounds("fader-input-0").unwrap();
+        cx.simulate_event(gpui::ScrollEvent {
+            position: input.center(),
+            delta: gpui::ScrollDelta::Pixels(point(px(-400.), px(0.))),
+            ..Default::default()
+        });
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("fader-bus-0").unwrap(), bus);
+        assert!(cx.debug_bounds("fader-input-0").is_none_or(|b| b.left() < input.left() - px(300.)));
+        // each side keeps room for a strip
+        drag(cx, -2000.0);
+        assert!(line(cx) >= 156.0);
+        drag(cx, 3000.0);
+        assert!(line(cx) <= 1500.0 - 156.0);
+        let at = cx.debug_bounds("split").unwrap().center();
+        for click_count in [1, 2] {
+            cx.simulate_event(gpui::MouseDownEvent {
+                position: at,
+                button: MouseButton::Left,
+                click_count,
+                ..Default::default()
+            });
+            cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+        }
+        assert_eq!(kept(), None);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "GPUI knows where things are only in debug builds")]
+    fn menus_do_what_they_say(cx: &mut TestAppContext) {
+        let (view, cx) = open(None, cx);
+        cx.update(|_, cx| cx.bind_keys(crate::step_keys().into_iter().chain(crate::menus::keys())));
+        cx.run_until_parked();
+        // from another window, in the mixer's
+        let mut options = tab(&view, cx, "options-input-0", "tab-effects");
+        options.simulate_keystrokes("cmd-,");
+        options.run_until_parked();
+        assert_eq!(read(&view, cx, |m| m.menu.as_ref().map(|m| m.list)), Some(List::Settings));
+        cx.simulate_keystrokes("cmd-n");
+        cx.run_until_parked();
+        assert_eq!(config(&view, cx).inputs.len(), 2);
+        assert_eq!(read(&view, cx, |m| m.menu.as_ref().map(|m| m.list)), Some(List::Sources(1)));
+        cx.simulate_keystrokes("escape");
+        // a scene, its name, and a change to it
+        cx.simulate_keystrokes("cmd-shift-s");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("cmd-a cmd-x cmd-v cmd-v enter escape");
+        cx.run_until_parked();
+        assert_eq!(config(&view, cx).scenes[0].name, "Scene 1Scene 1");
+        click(cx, "mute-input-0");
+        cx.simulate_keystrokes("cmd-1");
+        cx.run_until_parked();
+        assert!(!config(&view, cx).inputs[0].mute);
+        click(cx, "mute-input-0");
+        view.update(cx, |m, cx| m.look_at_scenes(cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("cmd-s cmd-1");
+        cx.run_until_parked();
+        assert!(config(&view, cx).inputs[0].mute);
+        let shown = read(&view, cx, |m| crate::menus::Shown::of(m, false));
+        assert_eq!(shown.menus().len(), 7);
+        // what can't be done isn't there
+        let can = |cx: &mut VisualTestContext, what: &dyn gpui::Action| {
+            cx.update(|window, cx| window.is_action_available(what, cx))
+        };
+        assert!(can(cx, &crate::Undo) && !can(cx, &crate::Redo) && !can(cx, &crate::menus::SaveScene));
+        assert!(!can(cx, &crate::field::Paste) && !can(cx, &crate::menus::Nothing));
+        cx.simulate_keystrokes("cmd-k");
+        cx.run_until_parked();
+        assert!(read(&view, cx, |m| m.keys.window.is_some()));
     }
 }

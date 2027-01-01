@@ -1059,7 +1059,7 @@ impl Mixer {
             });
             window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
                 if phase == DispatchPhase::Capture {
-                    let _ = mixer.update(cx, |this, _| this.drag = None);
+                    let _ = mixer.update(cx, |this, _| this.let_go());
                 }
             });
         };
@@ -1090,6 +1090,30 @@ fn title_bar() -> impl IntoElement {
         .child("Busmix")
 }
 
+fn heading(title: &'static str, colour: u32) -> Div {
+    let heading = div().flex_none().h(px(20.)).text_size(px(13.)).font_weight(gpui::FontWeight::SEMIBOLD);
+    heading.whitespace_nowrap().text_color(rgb(colour)).child(title)
+}
+/// What scrolls by itself
+fn side(id: &'static str, scroll: &gpui::ScrollHandle) -> Stateful<Div> {
+    div().id(id).flex_1().min_w_0().min_h_0().overflow_x_scroll().track_scroll(scroll).flex().gap(px(8.))
+}
+/// Strips with a title over the first
+fn under(title: &'static str, colour: u32, strips: Vec<AnyElement>, apart: bool) -> impl Iterator<Item = Div> {
+    strips.into_iter().enumerate().map(move |(at, strip)| {
+        let first = at == 0;
+        div()
+            .flex_none()
+            .h_full()
+            .when(first && apart, |d| d.ml(px(16.)))
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(heading(if first { title } else { "" }, colour))
+            .child(div().flex_1().min_h_0().flex().child(strip))
+    })
+}
+
 impl Render for Mixer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.update();
@@ -1110,32 +1134,13 @@ impl Render for Mixer {
         let press = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| this.open_menu(new, window, cx);
         kinds[1].push(self.add("add-virtual", "bus", "Add virtual bus or recorder", Some(new), press, cx));
         let [physical, virtual_] = kinds;
-        let section = |title: &'static str, colour: u32, strips: Vec<AnyElement>| {
-            div()
-                .flex_none()
-                .h_full()
-                .flex()
-                .flex_col()
-                .gap(px(10.))
-                .child(
-                    div()
-                        .flex_none()
-                        .h(px(20.))
-                        .text_size(px(13.))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(rgb(colour))
-                        .child(title),
-                )
-                .child(div().flex_1().min_h_0().flex().gap(px(8.)).children(strips))
-        };
-        div()
-            .id("mixer")
+        self.width = f32::from(window.viewport_size().width);
+        let left = self.split_at();
+        self.actions(div().id("mixer"), cx)
             .role(Role::Application)
             .aria_label("Busmix")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
-            .on_action(cx.listener(Self::on_undo))
-            .on_action(cx.listener(Self::on_redo))
             .size_full()
             .flex()
             .flex_col()
@@ -1147,17 +1152,28 @@ impl Render for Mixer {
             .children(cfg!(target_os = "macos").then(title_bar))
             .child(
                 div()
-                    .id("sections")
                     .flex_1()
                     .min_h_0()
-                    .overflow_x_scroll()
-                    .flex()
-                    .gap(px(24.))
-                    .px(px(16.))
                     .pt(px(12.))
-                    .child(section("Inputs", TEXT, inputs))
-                    .child(section("Physical buses", PHYSICAL.0, physical))
-                    .child(section("Virtual buses", VIRTUAL.0, virtual_)),
+                    .flex()
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(left))
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.))
+                            .child(heading("Inputs", TEXT).pl(px(16.)))
+                            .child(side("inputs", &self.sides[0]).pl(px(16.)).pr(px(6.)).children(inputs)),
+                    )
+                    .child(self.split_line(cx))
+                    .child(
+                        side("buses", &self.sides[1])
+                            .pl(px(6.))
+                            .pr(px(16.))
+                            .children(under("Physical buses", PHYSICAL.0, physical, false))
+                            .children(under("Virtual buses", VIRTUAL.0, virtual_, true)),
+                    ),
             )
             .child(self.footer(cx))
             // under an open list: a click anywhere else only closes it

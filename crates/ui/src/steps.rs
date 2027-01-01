@@ -5,8 +5,8 @@ use crate::look::*;
 use crate::mixer::Mixer;
 use crate::{Redo, Undo};
 use gpui::{
-    Bounds, Context, DispatchPhase, IntoElement, KeyDownEvent, MouseDownEvent, Render, Role, ScrollEvent, Window,
-    canvas, div, prelude::*, px, rgb,
+    Bounds, Context, DispatchPhase, Div, IntoElement, KeyDownEvent, MouseDownEvent, Render, Role, ScrollEvent,
+    Stateful, Window, canvas, div, prelude::*, px, rgb,
 };
 use std::time::{Duration, Instant};
 
@@ -126,10 +126,17 @@ impl Mixer {
         div().flex_none().flex().gap(px(8.)).children(buttons)
     }
 
-    pub fn on_undo(&mut self, _: &Undo, window: &mut Window, cx: &mut Context<Self>) {
-        self.undo(false, window, cx);
-    }
-    pub fn on_redo(&mut self, _: &Redo, window: &mut Window, cx: &mut Context<Self>) {
-        self.undo(true, window, cx);
+    /// What shortcuts and the Mac's menus do in a window
+    pub fn actions(&self, what: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
+        let [undo, redo] = self.session.steps().map(|s| s.is_some());
+        // one that isn't over yet can be undone too
+        let what = what.when(undo || self.touched.is_some(), |d| {
+            d.on_action(cx.listener(|this, _: &Undo, window, cx| this.undo(false, window, cx)))
+        });
+        let what =
+            what.when(redo, |d| d.on_action(cx.listener(|this, _: &Redo, window, cx| this.undo(true, window, cx))));
+        #[cfg(target_os = "macos")]
+        let what = self.menu_actions(what, cx);
+        what
     }
 }

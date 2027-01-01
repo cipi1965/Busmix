@@ -67,7 +67,7 @@ impl Mixer {
         }
     }
     /// After something was done with scenes
-    fn look_at_scenes(&mut self, cx: &mut Context<Self>) {
+    pub fn look_at_scenes(&mut self, cx: &mut Context<Self>) {
         self.layout = self.session.layout();
         self.scenes.looked = None;
         self.update_scenes();
@@ -104,7 +104,15 @@ impl Mixer {
         self.scenes.naming = Some(field);
         cx.notify();
     }
-    fn add_scene(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Keeps how it is now as the scene that was chosen last.
+    pub fn save_chosen(&mut self, cx: &mut Context<Self>) {
+        self.touch_key();
+        if let Some(id) = self.chosen_scene().map(|s| s.id.clone()) {
+            self.session.save_scene(&id);
+        }
+        self.look_at_scenes(cx);
+    }
+    pub fn add_scene(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let taken = |n: &String| self.layout.scenes.iter().any(|s| s.name == *n);
         let name = (1..).map(|n| format!("Scene {n}")).find(|n| !taken(n)).unwrap_or_default();
         match self.session.add_scene(&name) {
@@ -185,11 +193,7 @@ impl Mixer {
         let list = div().id("scene-rows").max_h(px(300.)).overflow_y_scroll().flex().flex_col().px(px(6.)).pb(px(6.));
         let title = div().pl(px(34.)).pt(px(12.)).pb(px(4.)).child(small("Scenes", SECONDARY));
         let save = self.chosen_scene().filter(|_| self.scenes.changed).map(|scene| {
-            let id = scene.id.clone();
-            let press = move |this: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
-                this.session.save_scene(&id);
-                this.look_at_scenes(cx);
-            };
+            let press = |this: &mut Self, _: &mut Window, cx: &mut Context<Self>| this.save_chosen(cx);
             let text = format!("Save changes to {}", scene.name);
             let button = self.pressable("scene-save".into(), Role::Button, text.clone(), press, cx);
             wide(button, true).px(px(8.)).child(div().min_w_0().truncate().child(text))

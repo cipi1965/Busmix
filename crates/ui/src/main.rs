@@ -24,6 +24,7 @@ mod login;
 mod look;
 mod loudness;
 mod menubar;
+mod menus;
 mod mixer;
 mod options;
 #[cfg(feature = "pictures")]
@@ -35,6 +36,7 @@ mod remote;
 mod scenes;
 mod sendspin;
 mod settings;
+mod split;
 mod steps;
 mod strips;
 mod timing;
@@ -44,9 +46,9 @@ mod vban;
 
 use busmix_io::{Config, Session, files};
 use gpui::{
-    ActivationPolicy, App, Bounds, Context, Entity, Global, KeyBinding, Menu, MenuItem, QuitMode, TitlebarOptions,
-    Window, WindowBounds, WindowHandle, WindowId, WindowKind, WindowOptions, WindowingRequest, actions, div, point,
-    prelude::*, px, rgb, size,
+    ActivationPolicy, App, Bounds, Context, Entity, Global, KeyBinding, QuitMode, TitlebarOptions, Window,
+    WindowBounds, WindowHandle, WindowId, WindowKind, WindowOptions, WindowingRequest, actions, div, point, prelude::*,
+    px, rgb, size,
 };
 use mixer::Mixer;
 use std::path::{Path, PathBuf};
@@ -153,10 +155,8 @@ fn start() -> busmix_io::Result<()> {
         let (quit_key, close_key) = if cfg!(target_os = "macos") { ("cmd-q", "cmd-w") } else { ("ctrl-q", "ctrl-w") };
         cx.bind_keys([KeyBinding::new(quit_key, Quit, None), KeyBinding::new(close_key, Close, None)]);
         cx.bind_keys(step_keys());
-        cx.set_menus([
-            Menu::new("Busmix").items([MenuItem::action("Close Window", Close), MenuItem::action("Quit Busmix", Quit)]),
-            Menu::new("Edit").items([MenuItem::action("Undo", Undo), MenuItem::action("Redo", Redo)]),
-        ]);
+        #[cfg(target_os = "macos")]
+        menus::start(cx);
         cx.on_window_closed(|cx, id| window_closed(id, cx)).detach();
         let Opened { session, file } = match opened {
             Ok(opened) => opened,

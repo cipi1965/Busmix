@@ -34,12 +34,15 @@ pub struct Choices {
     pub close_hides: bool,
     /// Whether it opens at login with its window
     pub login_shows: bool,
+    /// How much of the window's width the inputs have, 0 to 1, if somebody chose that
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inputs_share: Option<f32>,
 }
 
 impl Default for Choices {
     /// Closing does what it did before there was a choice.
     fn default() -> Self {
-        Self { close_hides: !cfg!(windows), login_shows: false }
+        Self { close_hides: !cfg!(windows), login_shows: false, inputs_share: None }
     }
 }
 
@@ -68,7 +71,11 @@ impl Login {
 fn load(file: &Path) -> Result<Choices, String> {
     let explain = |e: String| format!("{}: {e}", file.display());
     match std::fs::read_to_string(file) {
-        Ok(text) => toml::from_str(&text).map_err(|e| explain(e.to_string())),
+        Ok(text) => {
+            let choices: Choices = toml::from_str(&text).map_err(|e| explain(e.to_string()))?;
+            let share = choices.inputs_share.filter(|s| (0.0..=1.0).contains(s));
+            Ok(Choices { inputs_share: share, ..choices })
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Choices::default()),
         Err(e) => Err(explain(e.to_string())),
     }

@@ -4,7 +4,7 @@ use crate::look::{OFF, TEXT, TRACK, VIRTUAL};
 use gpui::{
     Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, EventEmitter, FocusHandle, KeyDownEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, Role, ShapedLine, TextAlign, TextRun, UTF16Selection,
-    Window, canvas, div, fill, point, prelude::*, px, rgb, rgba, size,
+    Window, actions, canvas, div, fill, point, prelude::*, px, rgb, rgba, size,
 };
 use std::ops::Range;
 
@@ -31,6 +31,8 @@ pub struct Field {
 }
 
 impl EventEmitter<Ended> for Field {}
+
+actions!(busmix, [Cut, CopyText, Paste, SelectAll]);
 
 /// Belongs to the character before it, e.g. an accent or a skin colour.
 fn follows(c: char) -> bool {
@@ -113,6 +115,25 @@ impl Field {
         cx.notify();
     }
 
+    fn select_all(&mut self, cx: &mut Context<Self>) {
+        self.selected = 0..self.text.len();
+        self.reversed = false;
+        cx.notify();
+    }
+    fn copy(&mut self, cut: bool, cx: &mut Context<Self>) {
+        if !self.selected.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(self.text[self.selected.clone()].into()));
+        }
+        if cut {
+            self.insert("", cx);
+        }
+    }
+    fn paste(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
+            self.insert(&text, cx);
+        }
+    }
+
     fn key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         // an input method uses the same keys
         if self.marked.is_some() {
@@ -140,24 +161,9 @@ impl Field {
                 }
                 self.insert("", cx);
             }
-            "a" if m.secondary(cx) => {
-                self.selected = 0..self.text.len();
-                self.reversed = false;
-                cx.notify();
-            }
-            "c" | "x" if m.secondary(cx) => {
-                if some {
-                    cx.write_to_clipboard(ClipboardItem::new_string(self.text[self.selected.clone()].into()));
-                }
-                if e.keystroke.key == "x" {
-                    self.insert("", cx);
-                }
-            }
-            "v" if m.secondary(cx) => {
-                if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
-                    self.insert(&text, cx);
-                }
-            }
+            "a" if m.secondary(cx) => self.select_all(cx),
+            "c" | "x" if m.secondary(cx) => self.copy(e.keystroke.key == "x", cx),
+            "v" if m.secondary(cx) => self.paste(cx),
             // the system turns it into text, or it's a shortcut of the window
             _ => return,
         }
@@ -311,6 +317,15 @@ impl Render for Field {
             .aria_label(self.label)
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
+            // from the Mac's menus
+            .when(self.marked.is_none(), |d| {
+                let d = d.on_action(cx.listener(|this, _: &Paste, _, cx| this.paste(cx)));
+                d.on_action(cx.listener(|this, _: &SelectAll, _, cx| this.select_all(cx)))
+            })
+            .when(self.marked.is_none() && !self.selected.is_empty(), |d| {
+                let d = d.on_action(cx.listener(|this, _: &CopyText, _, cx| this.copy(false, cx)));
+                d.on_action(cx.listener(|this, _: &Cut, _, cx| this.copy(true, cx)))
+            })
             // what's typed isn't a step yet, and the mixer shouldn't change meanwhile
             .on_action(|_: &crate::Undo, _, _| {})
             .on_action(|_: &crate::Redo, _, _| {})

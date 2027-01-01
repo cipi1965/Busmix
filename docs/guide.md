@@ -29,6 +29,18 @@ while that one isn't connected, the first with a connected device. Every other d
 which resamples very slightly faster or slower to keep a constant delay. Nothing on an audio thread locks, allocates or
 waits.
 
+## The window
+
+Inputs are on the left, physical and virtual buses on the right, and each side scrolls by itself. Drag the line between them
+to give one side more room, or choose it with Tab and use the left and right arrows. A double click puts it back where
+Busmix had it: just after the last input, but not beyond the middle. It keeps its share of the window's width, as
+`inputs_share` in `window.toml`, next to the setup. Versions up to 0.14.0 can't read a file with that, and use their defaults
+for what's in it.
+
+On a Mac, the menu bar has the same things and their shortcuts: scenes (⌘1 to ⌘9, ⌘E for the next one, ⌘S to save changes),
+a new input (⌘N), mute, record, the main output, keys and MIDI (⌘K) and settings (⌘,). What can't be done now is grey. These
+shortcuts work while Busmix is in front; for ones that work everywhere, see [Keys and MIDI](#keys-and-midi).
+
 ## Faders and routes
 
 A strip's bus buttons are also small faders: drag one sideways to make that route quieter (`levels` in the file, in dB

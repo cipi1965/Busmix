@@ -87,6 +87,7 @@ pub fn draw(folder: &Path) -> busmix_io::Result<()> {
         ("scenes", Some(List::Scenes)),
         ("scenes-one", Some(List::Scenes)),
         ("presets", Some(List::Presets(Strip::Input(0)))),
+        ("split", None),
         ("keys", None),
         ("keys-add", None),
     ] {
@@ -212,6 +213,14 @@ pub fn draw(folder: &Path) -> busmix_io::Result<()> {
                     mixer.controls().inputs[0].effects.compressor.makeup.set(7.0);
                 }
                 mixer.keys.pretend(name);
+                if name == "split" && mixer.layout.inputs.len() < 5 {
+                    (0..4).for_each(|_| _ = mixer.session.duplicate_input(1));
+                    mixer.width = f32::from(window.viewport_size().width);
+                    mixer.move_split(520.0);
+                }
+                if name == "split" {
+                    mixer.sides[0].set_offset(Point::new(px(-230.), px(0.)));
+                }
                 mixer.reductions[0] = 6.0;
                 mixer.gates[0] = 0.0;
                 if let Some(source) = mixer.sendspin_source(4) {

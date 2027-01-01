@@ -439,14 +439,12 @@ impl Mixer {
             [cover.into_any_element(), place.child(list).into_any_element()]
         });
         let tabs = div().flex_none().px(px(EDGE)).pt(px(10.)).pb(px(14.));
-        let view = div()
-            .id("options")
+        let view = self
+            .actions(div().id("options"), cx)
             .role(Role::Dialog)
             .aria_label(format!("Options of {name}"))
             .track_focus(&self.options_focus)
             .on_key_down(cx.listener(Self::key))
-            .on_action(cx.listener(Self::on_undo))
-            .on_action(cx.listener(Self::on_redo))
             .relative()
             .size_full()
             .flex()
