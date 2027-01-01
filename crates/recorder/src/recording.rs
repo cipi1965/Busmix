@@ -30,6 +30,8 @@ struct Coming {
     gaps: rtrb::Consumer<(u64, u64)>,
     read: u64,
     pairs: usize,
+    /// Of a pair with one channel, only the first side counts
+    channels: usize,
 }
 
 impl Drain for Tap {
@@ -61,21 +63,24 @@ impl Coming {
             let gap = self.gaps.peek().ok().copied();
             let until = gap.map_or(there, |(at, _)| there.min(at - self.read));
             if let Ok(chunk) = self.ring.read_chunk(until as usize * self.pairs) {
-                out.extend(chunk.into_iter().flatten());
+                let sides = self.channels.min(2);
+                out.extend(chunk.into_iter().flat_map(|f| f.into_iter().take(sides)));
                 self.read += until;
             }
             let Some((_, count)) = gap.filter(|(at, _)| *at == self.read) else { return missed };
-            out.resize(out.len() + count as usize * 2 * self.pairs, 0.0);
+            out.resize(out.len() + count as usize * self.channels, 0.0);
             missed += count;
             let _ = self.gaps.pop();
         }
     }
 }
 
-fn tap(pairs: usize, rate: u32) -> (Tap, Coming) {
+fn tap(channels: usize, rate: u32) -> (Tap, Coming) {
+    let pairs = channels.div_ceil(2);
     let (ring, coming) = rtrb::RingBuffer::new(ROOM * rate as usize * pairs);
     let (gaps, gaps_coming) = rtrb::RingBuffer::new(64);
-    (Tap { ring, gaps, gap: 0, written: 0, pairs }, Coming { ring: coming, gaps: gaps_coming, read: 0, pairs })
+    let coming = Coming { ring: coming, gaps: gaps_coming, read: 0, pairs, channels };
+    (Tap { ring, gaps, gap: 0, written: 0, pairs }, coming)
 }
 
 #[derive(Default)]
@@ -117,7 +122,7 @@ impl Recording {
         let file = File::options().read(true).write(true).create_new(true).open(path).map_err(|e| said(&e))?;
         let size = file.try_clone().map_err(|e| said(&e))?;
         let state = Arc::new(State::default());
-        let (tap, coming) = tap(channels.count / 2, rate);
+        let (tap, coming) = tap(channels.count, rate);
         let ours = state.clone();
         let mut writer = writer(file, format, channels, rate).map_err(|e| said(&e))?;
         let run = move || {

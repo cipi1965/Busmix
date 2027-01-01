@@ -323,8 +323,9 @@ impl Mixer {
         };
         let about = match files.room {
             _ if channels > 2 && now.kind == FileKind::Opus => {
-                "For each pair of channels. MP3 is only for 2 channels".into()
+                "For each pair of channels. MP3 is only for 1 or 2 channels".into()
             }
+            _ if channels == 1 && !now.kind.is_exact() => "For two channels. Mono takes half of that".into(),
             Some(room) => {
                 let time = lasts(room, now, channels, now.kind.rate(self.layout.sound.rate));
                 format!("{} free, enough for about {time}", size(room))

@@ -44,7 +44,8 @@ impl Kind {
             Self::Mp3 => "mp3",
         }
     }
-    /// What there is to choose from: bits, where 32 are floating point, or kbit/s for each pair of channels
+    /// What there is to choose from: bits, where 32 are floating point, or kbit/s for each pair of channels. A single one needs
+    /// half of that
     pub fn qualities(self) -> &'static [u32] {
         match self {
             Self::Wav => &[16, 24, 32],
@@ -65,7 +66,7 @@ impl Kind {
         matches!(self, Self::Wav | Self::Flac)
     }
     pub fn fits(self, channels: usize) -> bool {
-        self != Self::Mp3 || channels == 2
+        self != Self::Mp3 || channels <= 2
     }
     /// The sample rate a file has, if the sound has this one
     pub fn rate(self, rate: u32) -> u32 {
@@ -100,7 +101,7 @@ impl Format {
         if !self.kind.qualities().contains(&self.quality) {
             return Err(format!("{name} can have {:?}, not {}", self.kind.qualities(), self.quality));
         }
-        if self.kind.fits(channels) { Ok(()) } else { Err(format!("{name} can only have 2 channels")) }
+        if self.kind.fits(channels) { Ok(()) } else { Err(format!("{name} can only have 1 or 2 channels")) }
     }
     /// Such as `24 bit` or `320 kbit/s`
     pub fn quality_name(self) -> String {
@@ -116,7 +117,7 @@ impl Format {
         match self.kind {
             Kind::Wav => exact,
             Kind::Flac => 0.6 * exact,
-            Kind::Opus | Kind::Mp3 => (channels / 2) as f64 * self.quality as f64 * 125.0,
+            Kind::Opus | Kind::Mp3 => channels as f64 / 2.0 * self.quality as f64 * 125.0,
         }
     }
 }
@@ -162,7 +163,7 @@ fn writer(file: File, format: Format, channels: Channels, rate: u32) -> io::Resu
         Kind::Wav => Box::new(wav::Wav::new(file, format.quality, channels, rate)?),
         Kind::Flac => Box::new(flac::Flac::new(file, format.quality, channels, rate)?),
         Kind::Opus => Box::new(opus::Opus::new(file, format.quality, channels, rate)?),
-        Kind::Mp3 => Box::new(mp3::Mp3::new(file, format.quality, rate)?),
+        Kind::Mp3 => Box::new(mp3::Mp3::new(file, format.quality, channels.count, rate)?),
     })
 }
 
@@ -199,7 +200,7 @@ struct Resampling {
     fraction: f64,
     /// What comes before the first sample
     skip: usize,
-    pairs: usize,
+    channels: usize,
 }
 
 impl Resampling {
@@ -208,19 +209,20 @@ impl Resampling {
         if from == to {
             return None;
         }
-        let (step, pairs) = (from as f64 / to as f64, channels / 2);
+        let (step, pairs) = (from as f64 / to as f64, channels.div_ceil(2));
         let resampler = busmix_engine::Resampler::new(busmix_engine::Quality::HIGH, step, pairs);
         let skip = (resampler.delay() as f64 / step).round() as usize;
-        Some(Self { resampler, step, fraction: 0.0, skip, pairs })
+        Some(Self { resampler, step, fraction: 0.0, skip, channels })
     }
     fn run(&mut self, samples: &[f32], out: &mut Vec<f32>) {
-        for frame in samples.chunks_exact(2 * self.pairs) {
-            self.resampler.push(|pair| [frame[2 * pair], frame[2 * pair + 1]]);
+        for frame in samples.chunks_exact(self.channels) {
+            self.resampler.push(|pair| [frame[2 * pair], frame.get(2 * pair + 1).copied().unwrap_or_default()]);
             while self.fraction < 1.0 {
                 if self.skip > 0 {
                     self.skip -= 1;
                 } else {
-                    (0..self.pairs).for_each(|p| out.extend(self.resampler.sample(p, self.fraction)));
+                    let both = (0..self.channels.div_ceil(2)).flat_map(|p| self.resampler.sample(p, self.fraction));
+                    out.extend(both.take(self.channels));
                 }
                 self.fraction += self.step;
             }
@@ -229,7 +231,7 @@ impl Resampling {
     }
     /// What's still on its way
     fn finish(&mut self, out: &mut Vec<f32>) {
-        self.run(&vec![0.0; 2 * self.pairs * self.resampler.delay()], out);
+        self.run(&vec![0.0; self.channels * self.resampler.delay()], out);
     }
 }
 

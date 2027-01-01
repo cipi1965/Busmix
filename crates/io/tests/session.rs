@@ -214,7 +214,7 @@ fn strips_get_wider_and_grids_change() {
     session.set_channels(Strip::Bus(0), 2).unwrap();
     until(&session, "as before", |_| peaks(0) == [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
     assert!(c.inputs[0].routes.grid(0).is_none() && c.inputs[0].routes.grid(copy).is_some());
-    for bad in [0, 1, 3, 10] {
+    for bad in [0, 3, 10] {
         assert!(session.set_channels(Strip::Bus(0), bad).is_err());
     }
     let source = session.layout().inputs[0].sources[0].index;
@@ -230,6 +230,46 @@ fn strips_get_wider_and_grids_change() {
         peaks(0)[..2] == [1.0, 1.0] && s.status().sources[source].problem.is_none()
     });
     assert_eq!(session.status().sources[source].opened, 1, "it ran all the time");
+}
+
+#[test]
+fn strips_can_be_mono() {
+    let session = Session::start(&setup(&[TONE], &["", "to = [\"b0\"]"]), None).unwrap();
+    let (input, bus) = (Strip::Input(0), Strip::Bus(0));
+    let c = session.controls().clone();
+    let peaks = |bus: usize| {
+        c.buses[bus].level.take_peaks();
+        std::thread::sleep(Duration::from_millis(50));
+        c.buses[bus].level.take_peaks().map(|p| (p / LEVEL * 10.0).round() / 10.0)
+    };
+    let one = |left: f32, right: f32| [left, right, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    until(&session, "the tone arrives", |_| peaks(0) == one(1.0, 1.0));
+    let source = session.layout().inputs[0].sources[0].index;
+    session.set_source_channels(source, &[1, 5]).unwrap();
+    until(&session, "only the left one", |_| peaks(0) == one(1.0, 0.0));
+    session.set_channels(input, 1).unwrap();
+    assert_eq!(session.layout().inputs[0].sources[0].channels, [1, 5], "two can still be mixed into one");
+    until(&session, "half of it on both sides", |_| peaks(0) == one(0.5, 0.5));
+    session.set_source_channels(source, &[1]).unwrap();
+    until(&session, "one is as loud as it is", |_| peaks(0) == one(1.0, 1.0));
+    // to one side
+    let layout = session.layout();
+    layout.set_cell(&c, input, 0, (0, 1), Cell { on: false, db: 0.0 });
+    until(&session, "only on the left", |_| peaks(0) == one(1.0, 0.0));
+    assert_eq!(session.config().inputs[0].grids["b0"], [Crossing(1, 1, 0.0)]);
+    session.set_channels(bus, 1).unwrap();
+    until(&session, "one into one", |_| peaks(0) == one(1.0, 1.0));
+    session.set_channels(input, 2).unwrap();
+    until(&session, "two into one", |_| peaks(0) == one(1.0, 1.0));
+    session.set_channels(Strip::Bus(1), 6).unwrap();
+    assert!(session.set_mix(bus, 1, Mix::Surround).is_ok() && session.set_mix(input, 0, Mix::Surround).is_err());
+
+    session.set_channels(input, 1).unwrap();
+    let saved = session.config();
+    assert_eq!((saved.inputs[0].channels, saved.buses[0].channels), (1, 1));
+    let text = toml::to_string(&saved).unwrap();
+    assert_eq!(Config::parse(&text).unwrap(), saved, "{text}");
+    assert_eq!(Session::start(&saved, None).unwrap().config(), saved);
 }
 
 #[test]
@@ -999,6 +1039,28 @@ fn a_recorder_writes_what_a_bus_plays() {
         assert_eq!(std::fs::read_dir(&folder).unwrap().count(), i + 2);
     }
     assert!(session.layout().bus(0).is_none() && session.record(0, true).is_err());
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn a_mono_bus_is_recorded_with_one_channel() {
+    let folder = std::env::temp_dir().join(format!("busmix-mono-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let mut config = setup(&[TONE], &["channels = 1\nrecorder = { format = \"wav\", quality = 32 }"]);
+    config.buses[0].recorder.as_mut().unwrap().folder = Some(folder.clone());
+    let session = Session::start(&config, None).unwrap();
+    until(&session, "the tone arrives", |s| near(peak(s, 0), LEVEL));
+    session.record(0, true).unwrap();
+    until(&session, "it records", |s| s.recorder(0).length > Duration::from_millis(400));
+    session.record(0, false).unwrap();
+    session.end_recordings();
+    let done = session.recorder(0);
+    let sound = samples(done.file.as_ref().unwrap());
+    assert_eq!(done.length, Duration::from_secs_f64(sound.len() as f64 / 48_000.0));
+    let begins = sound.iter().position(|s| *s != 0.0).unwrap() + 300;
+    let turn = 2.0 * (std::f32::consts::TAU * 440.0 / 48_000.0).cos();
+    assert!(sound[begins..].windows(3).all(|s| (turn * s[1] - s[0] - s[2]).abs() < 1e-5));
+    assert!(near(sound.iter().fold(0.0, |m: f32, s| s.abs().max(m)), LEVEL));
     std::fs::remove_dir_all(&folder).unwrap();
 }
 

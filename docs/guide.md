@@ -192,10 +192,16 @@ sends_back = ["nanoKONTROL2"]
 
 `busmix run` has the MIDI devices, but not the keys. Versions up to 0.14.0 can't read a file with scenes, keys or MIDI.
 
-## Upmix and downmix
+## Mono, upmix and downmix
 
-Strips and buses can have 2, 4, 6 (5.1) or 8 (7.1) channels, set in the menu beside their name. Where a strip goes to a bus
-with other channels, the tab "Matrix" of its options says how. Each way from a strip to a bus has its own choice.
+Strips and buses can be mono or have 2, 4, 6 (5.1) or 8 (7.1) channels, set in the menu beside their name. Where a strip goes to a
+bus with other channels, the tab "Matrix" of its options says how. Each way from a strip to a bus has its own choice.
+
+A mono strip mixes left and right into one, each at half the level (-6 dB), so that what's in the middle stays as loud. For a
+microphone at a single input of an interface, choose only that input beside the device's name. Otherwise it's mixed with the empty
+one and only half as loud. A mono input is heard on both sides of a bus; to have it on one side, turn the other crossing down in the
+matrix. A mono bus plays the same on both outputs of its device, or on one that's chosen. Applications, DAWs, VBAN and Sendspin get
+two channels with the same sound. In the setup it's `channels = 1`; versions up to 0.16.0 can't read a file with that.
 
 Downmix, from 6 or 8 channels to fewer, has three sets of levels. The matrix shows them, and each can still be changed.
 
@@ -237,7 +243,7 @@ An insert (`insert` of an input or a bus in the file) goes through devices (`out
 name, "... send" to record from and "... return" to play to; on Windows they are channels of Busmix's ASIO device. A DAW
 that takes only one device needs both joined in Audio MIDI Setup. While the return's device is gone, or no program plays
 to it, the strip plays its own sound, or nothing with `silent = true`. The strip is later by the way out and back, which
-the panel can measure; others don't wait for it. It works on strips with 2 channels.
+the panel can measure; others don't wait for it. It works on strips with 1 or 2 channels.
 
 ## Sendspin
 
@@ -290,7 +296,7 @@ the settings:
 | WAV | 16 or 24 bit, or 32 bit float | Exact, at the mixer's sample rate. Above 4 GB it becomes RF64, which most programs open |
 | FLAC | 16 or 24 bit | The same sound in less room |
 | Opus | 96 to 256 kbit/s for each pair of channels | Always at 48 kHz |
-| MP3 | 128 to 320 kbit/s | Only 2 channels, at 44.1 or 48 kHz |
+| MP3 | 128 to 320 kbit/s | Only 1 or 2 channels, at 44.1 or 48 kHz. Mono takes half the kbit/s, as with Opus |
 
 Files of 6 and 8 channels say which speakers they're for. The setup has it like this; without `folder`, it's `Busmix` in
 your music:

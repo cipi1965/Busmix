@@ -199,25 +199,27 @@ impl Routes {
     }
 }
 
-/// How many channels a strip has: 2, 4, 6 or 8.
+/// How many channels a strip has: 1, 2, 4, 6 or 8. With one, both sides of its pair always have the same sound, so that
+/// effects, plugins and devices need no other way for it.
 pub struct Width(AtomicU8);
 
 impl Default for Width {
     fn default() -> Self {
-        Self(AtomicU8::new(1))
+        Self(AtomicU8::new(2))
     }
 }
 
 impl Width {
     /// The grids to and from it should be reset, as they were made for another number.
     pub fn set(&self, channels: usize) {
-        self.0.store(channels.div_ceil(2).clamp(1, PAIRS) as u8, Relaxed);
+        let channels = if channels == 1 { 1 } else { 2 * channels.div_ceil(2).clamp(1, PAIRS) };
+        self.0.store(channels as u8, Relaxed);
     }
     pub fn channels(&self) -> usize {
-        2 * self.pairs()
+        self.0.load(Relaxed) as usize
     }
     pub(crate) fn pairs(&self) -> usize {
-        self.0.load(Relaxed) as usize
+        self.channels().div_ceil(2)
     }
 }
 

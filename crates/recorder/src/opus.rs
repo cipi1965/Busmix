@@ -38,6 +38,7 @@ impl Opus {
     pub fn new(file: File, quality: u32, channels: Channels, rate: u32) -> io::Result<Self> {
         // from RFC 7845 and libopus: streams, those with two channels, and which of theirs each channel is
         let (streams, pairs, mapping): (u8, u8, &[u8]) = match channels.count {
+            1 => (1, 0, &[0]),
             2 => (1, 1, &[0, 1]),
             4 => (2, 2, &[0, 1, 2, 3]),
             6 => (4, 2, &[0, 4, 1, 2, 3, 5]),
@@ -67,7 +68,7 @@ impl Opus {
         head.extend((early as u16).to_le_bytes());
         head.extend(rate.to_le_bytes());
         head.extend([0, 0]);
-        if channels.count == 2 {
+        if channels.count <= 2 {
             head.push(0);
         } else {
             head.extend([1, streams, pairs]);

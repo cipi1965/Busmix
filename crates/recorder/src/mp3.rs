@@ -1,7 +1,9 @@
 //! MP3, with LAME.
 
 use crate::{Kind, Resampling, Writer, failed};
-use mp3lame_encoder::{Bitrate, Builder, Encoder, FlushGap, InterleavedPcm, Quality, max_required_buffer_size};
+use mp3lame_encoder::{
+    Bitrate, Builder, Encoder, FlushGap, InterleavedPcm, MonoPcm, Quality, max_required_buffer_size,
+};
 use std::fs::File;
 use std::io::{self, Seek, SeekFrom, Write};
 
@@ -15,32 +17,41 @@ static __cpu_model: [u32; 4] = [0; 4];
 pub struct Mp3 {
     file: File,
     encoder: Encoder,
+    channels: usize,
     resampling: Option<Resampling>,
     bytes: Vec<u8>,
 }
 
 impl Mp3 {
-    pub fn new(file: File, quality: u32, rate: u32) -> io::Result<Self> {
-        let bitrate = match quality {
+    pub fn new(file: File, quality: u32, channels: usize, rate: u32) -> io::Result<Self> {
+        // one channel needs half as much
+        let bitrate = match quality * channels as u32 / 2 {
+            64 => Bitrate::Kbps64,
+            96 => Bitrate::Kbps96,
             128 => Bitrate::Kbps128,
+            160 => Bitrate::Kbps160,
             192 => Bitrate::Kbps192,
             256 => Bitrate::Kbps256,
             _ => Bitrate::Kbps320,
         };
         let to = Kind::Mp3.rate(rate);
         let build = || {
-            let builder = Builder::new()?.with_num_channels(2).ok()?.with_sample_rate(to).ok()?;
+            let builder = Builder::new()?.with_num_channels(channels as u8).ok()?.with_sample_rate(to).ok()?;
             let builder = builder.with_brate(bitrate).ok()?.with_quality(Quality::NearBest).ok()?;
             // how long it is, and what isn't the recording's at both ends
             builder.with_to_write_vbr_tag(true).ok()?.build().ok()
         };
         let encoder = build().ok_or_else(|| failed("MP3 failed"))?;
-        Ok(Self { file, encoder, resampling: Resampling::new(rate, to, 2), bytes: vec![] })
+        Ok(Self { file, encoder, channels, resampling: Resampling::new(rate, to, channels), bytes: vec![] })
     }
     fn encode(&mut self, samples: &[f32]) -> io::Result<()> {
         self.bytes.clear();
-        self.bytes.reserve(max_required_buffer_size(samples.len() / 2));
-        self.encoder.encode_to_vec(InterleavedPcm(samples), &mut self.bytes).map_err(failed)?;
+        self.bytes.reserve(max_required_buffer_size(samples.len() / self.channels));
+        match self.channels {
+            1 => self.encoder.encode_to_vec(MonoPcm(samples), &mut self.bytes),
+            _ => self.encoder.encode_to_vec(InterleavedPcm(samples), &mut self.bytes),
+        }
+        .map_err(failed)?;
         self.file.write_all(&self.bytes)
     }
 }

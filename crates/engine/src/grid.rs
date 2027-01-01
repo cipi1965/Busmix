@@ -25,6 +25,15 @@ const fn usual(from: usize, to: usize, i: usize, j: usize) -> u8 {
         ON | (STEPS - half_db)
     }
     let own = i == j;
+    if to == 1 && from > 1 {
+        // half of what both sides would have, so that what's in the middle stays as loud
+        return match i {
+            _ if j > 0 => 0,
+            2 if from >= 6 => less(6),
+            4.. if from >= 6 => less(18),
+            _ => less(12),
+        };
+    }
     if i < to {
         // one channel is for both sides
         return if own || (from == 1 && j == 1) { FULL } else { 0 };
@@ -122,8 +131,14 @@ mod tests {
         let film = [(1, 1, 0.0), (2, 2, 0.0), (3, 1, -3.0), (3, 2, -3.0), (4, 1, -6.0), (4, 2, -6.0)];
         assert_eq!(on(Grid::usual(6, 2)), [&film[..], &[(5, 1, -3.0), (6, 2, -3.0)]].concat());
         assert_eq!(on(Grid::usual(8, 8)).len(), 8);
+        // into one
+        assert_eq!(on(Grid::usual(1, 1)), [(1, 1, 0.0)]);
+        assert_eq!(on(Grid::usual(2, 1)), [(1, 1, -6.0), (2, 1, -6.0)]);
+        assert_eq!(on(Grid::usual(4, 1)), [1, 2, 3, 4].map(|i| (i, 1, -6.0)));
+        let levels = [-6.0, -6.0, -3.0, -6.0, -9.0, -9.0];
+        assert_eq!(on(Grid::usual(6, 1)), std::array::from_fn::<_, 6, _>(|i| (i + 1, 1, levels[i])));
         for from in 1..=CHANNELS {
-            for to in 2..=CHANNELS {
+            for to in 1..=CHANNELS {
                 let all = on(Grid::usual(from, to));
                 assert!((1..=from).all(|i| all.iter().any(|c| c.0 == i)), "{from} to {to}: {all:?}");
                 assert!(all.iter().all(|c| c.0 <= from && c.1 <= to));

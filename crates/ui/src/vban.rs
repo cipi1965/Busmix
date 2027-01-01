@@ -674,7 +674,7 @@ impl Mixer {
         let place = self.layout.bus(bus)?;
         let places = &place.vban.places;
         let problem = self.vban.problems.iter().find(|(b, _)| *b == bus).map(|(_, why)| why.clone());
-        let what = if place.channels == 2 { "Stereo".into() } else { format!("{} channels", place.channels) };
+        let what = if place.channels <= 2 { "Stereo".into() } else { format!("{} channels", place.channels) };
         let about = format!("{what}, after the fader and limiter");
         let head = match (problem, places.len()) {
             (Some(problem), _) => state(problem, PROBLEM, about),

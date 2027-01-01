@@ -2700,6 +2700,42 @@ mod tests {
 
     #[gpui::test]
     #[cfg_attr(not(debug_assertions), ignore = "GPUI knows where things are only in debug builds")]
+    fn strips_become_mono(cx: &mut TestAppContext) {
+        let (view, main) = open(None, cx);
+        let tone = Fader::Input(0);
+        click(main, "menu-input-0");
+        click(main, "width-1");
+        assert_eq!(config(&view, main).inputs[0].channels, 1);
+        main.simulate_keystrokes("escape");
+        // one row, to both sides, until one is turned off
+        let cx = &mut tab(&view, main, "options-input-0", "tab-matrix");
+        assert!(cx.debug_bounds("cell-1-2").is_some() && cx.debug_bounds("cell-2-1").is_none());
+        let on = |cx: &mut VisualTestContext| [0, 1].map(|j| read(&view, cx, |m| m.cell(tone, End::Bus(1), (0, j)).on));
+        assert_eq!(on(cx), [true, true]);
+        click(cx, "cell-1-2");
+        assert_eq!((on(cx), config(&view, cx).inputs[0].grids.len()), ([true, false], 1));
+        // plugins and an insert work as on two
+        click(cx, "tab-plugins");
+        assert!(cx.debug_bounds("add-plugin").is_some());
+        cx.simulate_keystrokes("escape");
+        // its only channel has no delay of its own
+        let late = |cx: &mut VisualTestContext| {
+            view.update(cx, |m, cx| {
+                m.update();
+                cx.notify();
+            });
+            let cx = &mut tab(&view, cx, "options-bus-1", "tab-delay");
+            let found = cx.debug_bounds("late-1-ms").is_some();
+            cx.simulate_keystrokes("escape");
+            found
+        };
+        assert!(late(main));
+        read(&view, main, |m| m.session.set_channels(Strip::Bus(1), 1).unwrap());
+        assert!(!late(main));
+    }
+
+    #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "GPUI knows where things are only in debug builds")]
     fn channels_become_more_and_fewer(cx: &mut TestAppContext) {
         use busmix_io::{
             Way,

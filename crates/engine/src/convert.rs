@@ -54,6 +54,8 @@ impl Mix {
         if !self.is_up() {
             return Grid::usual(from, to);
         }
+        // a single one is on both sides
+        let from = from.max(2);
         let mut grid = Grid::default();
         for j in 0..to.min(CHANNELS) {
             let db = match (self, j) {

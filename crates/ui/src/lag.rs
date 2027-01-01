@@ -273,9 +273,13 @@ impl Mixer {
             .flex_col()
             .child(title("More for single channels").h(px(18.)).flex().items_center())
             .child(div().mt(px(12.)).flex().flex_col().gap(px(8.)).children(rows));
+        // with one there's nothing but the whole
+        let wide = channels > 1;
         let line = div().flex_none().mx(px(23.5)).w(px(1.)).min_h(relative(1.)).bg(rgb(LINE));
         let panel = div().id("late").size_full().overflow_y_scroll().px(px(EDGE)).pb(px(EDGE));
-        let panel = panel.child(div().min_h_full().flex().child(whole).child(line).child(single));
+        let panel = panel.child(
+            div().min_h_full().flex().child(whole).children(wide.then_some(line)).children(wide.then_some(single)),
+        );
         (Some(reset.into_any_element()), panel.into_any_element())
     }
 }

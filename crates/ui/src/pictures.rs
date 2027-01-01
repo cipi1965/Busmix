@@ -34,6 +34,8 @@ pub fn draw(folder: &Path) -> busmix_io::Result<()> {
         ("strips", None),
         ("typing", None),
         ("order", None),
+        ("mono", Some(List::Strip(Fader::Input(1)))),
+        ("mono-matrix", Some(List::Matrix(Fader::Input(1)))),
         ("matrix", Some(List::Matrix(Fader::Input(2)))),
         ("wide", Some(List::Matrix(Fader::Input(3)))),
         ("adaptive", Some(List::Matrix(Fader::Input(2)))),
@@ -151,6 +153,9 @@ pub fn draw(folder: &Path) -> busmix_io::Result<()> {
                     "everywhere" => mix(1, 1, Mix::Everywhere),
                     "surround" => mix(1, 1, Mix::Surround),
                     "shared" => mix(2, 1, Mix::Surround),
+                    "mono" | "mono-matrix" => {
+                        let _ = mixer.session.set_channels(Strip::Input(1), 1);
+                    }
                     "fewer" => {
                         let _ = mixer.session.set_bus_outputs(0, &[]);
                         let _ = mixer.session.set_channels(Strip::Bus(0), 6);

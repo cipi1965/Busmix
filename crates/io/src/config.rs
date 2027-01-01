@@ -233,14 +233,19 @@ pub(crate) fn check_matrix(bus: &Bus) -> Result<()> {
 }
 
 pub(crate) fn check_channels(channels: usize) -> Result<()> {
-    let fits = (2..=CHANNELS).step_by(2).any(|c| c == channels);
-    if fits { Ok(()) } else { Err(format!("a strip can have 2, 4, 6 or 8 channels, not {channels}")) }
+    let fits = channels == 1 || (2..=CHANNELS).step_by(2).any(|c| c == channels);
+    if fits { Ok(()) } else { Err(format!("a strip can have 1, 2, 4, 6 or 8 channels, not {channels}")) }
+}
+/// How many channels a strip has for devices and others outside: a mono one is the same on both sides there, and mixes
+/// both into one.
+pub(crate) fn outside(channels: usize) -> usize {
+    channels.max(2)
 }
 /// Of a device
 pub(crate) fn check_chosen(channels: &[usize], strip: usize) -> Result<()> {
     let known = channels.iter().all(|c| (1..=Shape::MOST).contains(c));
     let once = (1..channels.len()).all(|i| !channels[..i].contains(&channels[i]));
-    if known && once && channels.len() <= strip {
+    if known && once && channels.len() <= outside(strip) {
         Ok(())
     } else {
         Err(format!("{channels:?} can't be the channels of a device for a strip with {strip}"))

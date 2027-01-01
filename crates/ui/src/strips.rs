@@ -186,6 +186,7 @@ impl Mixer {
         let channels = fader.strip().map_or(2, |s| self.layout.channels(s));
         // more of them are narrower, and take some of the room beside them
         let (width, gap, left) = match channels {
+            1 => (8., 0., 2.),
             2 => (5., 2., 0.),
             4 => (3., 1., -3.),
             6 => (3., 1., -7.),
@@ -578,7 +579,11 @@ impl Mixer {
         }
 
         let channels = fader.strip().map_or(2, |s| self.layout.channels(s));
-        let kind = if channels > 2 { format!("{kind}, {channels} channels") } else { kind.to_owned() };
+        let kind = match channels {
+            1 => format!("{kind}, mono"),
+            2 => kind.to_owned(),
+            _ => format!("{kind}, {channels} channels"),
+        };
         let title = match &self.renaming {
             Some((now, field)) if *now == fader => {
                 div().w_full().h(px(18.)).child(div().mx(px(-6.)).mt(px(-5.)).child(field.clone())).into_any_element()

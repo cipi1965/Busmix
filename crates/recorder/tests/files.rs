@@ -6,7 +6,7 @@ use std::f32::consts::TAU;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const ALL: [(usize, bool); 5] = [(2, true), (4, true), (6, true), (8, true), (8, false)];
+const ALL: [(usize, bool); 6] = [(1, true), (2, true), (4, true), (6, true), (8, true), (8, false)];
 
 fn path(name: &str, kind: Kind) -> PathBuf {
     let folder = std::env::var_os("BUSMIX_KEEP").map_or_else(std::env::temp_dir, PathBuf::from);
@@ -27,7 +27,7 @@ fn sound(frame: usize, channel: usize, rate: u32) -> f32 {
 /// Records so many frames, as an engine would.
 fn record(path: &Path, format: Format, channels: Channels, rate: u32, frames: usize) -> Progress {
     let (recording, mut tap) = Recording::start(path, format, channels, rate).unwrap();
-    let pairs = channels.count / 2;
+    let pairs = channels.count.div_ceil(2);
     for start in (0..frames).step_by(480) {
         let block: Vec<Frame> = (start..frames.min(start + 480))
             .flat_map(|t| (0..pairs).map(move |p| [sound(t, 2 * p, rate), sound(t, 2 * p + 1, rate)]))
@@ -128,6 +128,7 @@ fn opus_has_each_channel_where_players_look() {
             assert!((length(&path).unwrap().as_secs_f64() - 2.0).abs() < 1e-3);
             let packets = packets(&whole(&path));
             let (streams, pairs, mapping) = match count {
+                1 => (1, 0, vec![0]),
                 2 => (1, 1, vec![0, 1]),
                 _ => (packets[0][19], packets[0][20], packets[0][21..].to_vec()),
             };
@@ -214,7 +215,7 @@ fn nothing_is_replaced_and_mistakes_are_said() {
     let missing = path.join("nowhere").join("x.wav");
     assert!(Recording::start(&missing, Format::default(), two, 48_000).is_err());
     let six = Channels { count: 6, ..two };
-    assert!(Recording::start(&path, Format::of(Kind::Mp3), six, 48_000).err().unwrap().contains("2 channels"));
+    assert!(Recording::start(&path, Format::of(Kind::Mp3), six, 48_000).err().unwrap().contains("1 or 2 channels"));
     assert!(!path.exists() && Format { kind: Kind::Flac, quality: 32 }.check(2).is_err());
 }
 

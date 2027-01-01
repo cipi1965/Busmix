@@ -365,3 +365,68 @@ fn a_new_tap_takes_over_from_a_matrix() {
     }
     assert_eq!(last, [0.0, 0.0, level(0), level(1), 0.0, 0.0, 0.0, 0.0]);
 }
+
+/// A single channel is the same on both sides, wherever it goes and whatever it comes from.
+#[test]
+fn one_channel_is_on_both_sides() {
+    let (left, right) = (level(0), level(1));
+    let middle = (left + right) / 2.0;
+    let mut r = Rig::new(8, 4);
+    r.input(0, 1, &[0, 1]);
+    r.bus(0, 2, &[0, 1]);
+    r.controls.inputs[0].route(0, true);
+    r.expect(&[middle, middle]);
+    assert!(r.controls.inputs[0].level.take_peaks()[..2].iter().all(|p| (p - middle).abs() < 1e-4));
+    // from one channel, it's as loud as that
+    r.input(0, 1, &[1]);
+    r.expect(&[right, right]);
+    // only to one side
+    let mut grid = Grid::usual(1, 2);
+    grid.set(0, 0, Cell { on: false, db: 0.0 });
+    r.controls.inputs[0].routes.set_grid(0, Some(grid));
+    r.expect(&[0.0, right]);
+    r.controls.inputs[0].routes.set_grid(0, None);
+    // into a wide one it's in front
+    r.bus(0, 6, &[0, 1, 2, 3, 4, 5]);
+    r.expect(&[right, right]);
+
+    // a bus with one channel, from both sides
+    r.input(0, 2, &[0, 1]);
+    r.bus(0, 1, &[0, 1]);
+    r.expect(&[middle, middle]);
+    // not those from before
+    r.controls.buses[0].level.take_peaks();
+    r.block();
+    assert!(r.controls.buses[0].level.take_peaks()[..2].iter().all(|p| (p - middle).abs() < 1e-4));
+    r.bus(0, 1, &[5]);
+    r.expect(&[0.0, 0.0, 0.0, 0.0, 0.0, middle]);
+    r.bus(0, 1, &[0, 1]);
+    // from one to one
+    r.input(0, 1, &[0]);
+    r.expect(&[left, left]);
+    // and on to another one
+    r.bus(1, 2, &[2, 3]);
+    assert!(r.controls.send_bus(0, 1, true));
+    r.expect(&[left, left, left, left]);
+    // from films
+    r.input(0, 6, &[0, 1, 2, 3, 4, 5]);
+    let gains = [-6.0f32, -6.0, -3.0, -6.0, -9.0, -9.0].map(|db| 10f32.powf(db / 20.0));
+    let film: f32 = gains.iter().enumerate().map(|(c, g)| g * level(c)).sum();
+    r.expect(&[film, film, film, film]);
+}
+
+/// Back and forth, what was there before isn't heard any more.
+#[test]
+fn one_channel_becomes_two_again() {
+    let mut r = Rig::new(2, 1);
+    r.bus(0, 2, &[0, 1]);
+    r.controls.inputs[0].route(0, true);
+    for _ in 0..3 {
+        r.input(0, 1, &[0, 1]);
+        r.controls.buses[0].width.set(1);
+        r.expect(&[0.015, 0.015]);
+        r.input(0, 2, &[0, 1]);
+        r.controls.buses[0].width.set(2);
+        r.expect(&[level(0), level(1)]);
+    }
+}

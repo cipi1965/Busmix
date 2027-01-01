@@ -20,9 +20,10 @@ pub struct Tap {
 }
 
 impl Tap {
-    /// From these channels of a device, counted from 0, to a strip with so many. One is for both sides.
+    /// From these channels of a device, counted from 0, to a strip with so many. One is for both sides. A strip with one
+    /// channel gets both too, and the engine makes one of them.
     pub fn from_device(channels: &[usize], strip: usize) -> Self {
-        Self::new(channels.len(), strip, |i, j| (channels[i], j), |i, _| channels[i])
+        Self::new(channels.len(), strip.max(2), |i, j| (channels[i], j), |i, _| channels[i])
     }
     /// From a strip with so many channels to these of a device. One gets both sides.
     pub fn to_device(strip: usize, channels: &[usize]) -> Self {

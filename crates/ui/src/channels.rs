@@ -28,6 +28,7 @@ const KNOB_WIDTH: f32 = 12.0;
 /// The speakers that the channels of a strip are for. With four there's no usual order.
 pub fn speakers(channels: usize) -> &'static [&'static str] {
     match channels {
+        1 => &["Mono"],
         2 => &["L", "R"],
         6 => &["L", "R", "C", "LFE", "Ls", "Rs"],
         // the systems have them the other way round
@@ -66,7 +67,10 @@ fn offers(device: usize, strip: usize) -> Vec<(&'static str, Vec<Vec<usize>>)> {
         offers.push((title, together(strip)));
     }
     offers.push(("Two", together(2)));
-    offers.push(("One, for both sides", together(1)));
+    offers.push((if strip == 1 { "One" } else { "One, for both sides" }, together(1)));
+    if strip == 1 {
+        offers.reverse();
+    }
     offers.retain(|(_, all)| !all.is_empty());
     offers
 }
@@ -315,6 +319,10 @@ impl Mixer {
         let level = div().w(px(16.)).h(px(4.)).rounded(px(1.)).bg(rgb(TRACK));
         let level = level.child(div().h_full().w(px(16. * position(peak))).rounded(px(1.)).bg(rgb(colour)));
         let name = speakers(rows).get(i).copied().unwrap_or_default();
+        if rows == 1 {
+            let side = div().w(px(SIDE - 15.)).h(px(STEP.1)).flex_none().flex().items_center().gap(px(8.));
+            return side.child(div().text_size(px(11.)).w(px(48.)).child(name)).child(level);
+        }
         let number = div().text_size(px(11.)).w(px(12.)).child((i + 1).to_string());
         let number = number.when(!name.is_empty(), |n| n.text_color(rgb(SECONDARY)));
         let name = div().text_size(px(11.)).w(px(28.)).child(name);
@@ -887,16 +895,18 @@ impl Mixer {
 
     /// How many channels a strip has, in its menu.
     pub fn channel_row(&self, fader: Fader, now: usize, cx: &mut Context<Self>) -> AnyElement {
-        let parts = [2, 4, 6, 8].map(|n| {
+        let parts = [1, 2, 4, 6, 8].map(|n| {
             let press = move |this: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
                 if let Some(strip) = fader.strip() {
                     this.problem = this.session.set_channels(strip, n).err();
                 }
                 cx.notify();
             };
-            self.pressable(format!("width-{n}"), Role::RadioButton, format!("{n} channels"), press, cx)
+            let (text, label) =
+                if n == 1 { ("Mono".into(), "Mono".into()) } else { (n.to_string(), format!("{n} channels")) };
+            self.pressable(format!("width-{n}"), Role::RadioButton, label, press, cx)
                 .aria_toggled(if n == now { Toggled::True } else { Toggled::False })
-                .w(px(30.))
+                .w(px(if n == 1 { 46. } else { 30. }))
                 .h(px(20.))
                 .flex()
                 .items_center()
@@ -907,7 +917,7 @@ impl Mixer {
                 .focus_visible(|s| s.border_color(rgb(TEXT)))
                 .when(n == now, |d| d.bg(rgb(LIT.0)).text_color(rgb(LIT.1)).font_weight(gpui::FontWeight::SEMIBOLD))
                 .text_size(px(11.))
-                .child(n.to_string())
+                .child(text)
         });
         let parts = div()
             .flex_none()
@@ -941,6 +951,8 @@ mod tests {
         assert_eq!(wide[0], ("Four", vec!["1-4".into(), "5-8".into()]));
         assert_eq!((wide[1].1.len(), wide[2].1.len()), (5, 10));
         assert_eq!(texts(1, 8), [("One, for both sides", vec!["1".into()])]);
+        // both are mixed into one
+        assert_eq!(texts(2, 1), [("One", vec!["1".into(), "2".into()]), ("Two", vec!["1-2".into()])]);
         assert!(texts(0, 2).is_empty());
         assert_eq!((names(&[1, 2, 5, 6]), names(&[3, 4, 7])), ("1-2, 5-6".into(), "3-4, 7".to_owned()));
         assert_eq!((names(&[2, 5]), names(&[2, 1]), names(&[])), ("2, 5".into(), "2, 1".into(), String::new()));

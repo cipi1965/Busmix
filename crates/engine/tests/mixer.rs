@@ -363,7 +363,7 @@ fn a_bus_without_noise_leaves_it_in_the_others() {
 fn the_audio_thread_never_allocates() {
     let mut r = Rig::new(&[0.1; INPUTS]);
     (0..BUSES).for_each(|b| r.controls.open_bus(b));
-    (0..INPUTS).for_each(|i| r.controls.inputs[i].width.set(2 + i % 4 * 2));
+    (0..INPUTS).for_each(|i| r.controls.inputs[i].width.set([1, 2, 4, 6, 8][i % 5]));
     (0..BUSES).for_each(|b| r.controls.buses[b].width.set(2 + b / 2 % 4 * 2));
     // each bus to all after it, the most there can be without a loop
     (0..BUSES).for_each(|b| (b + 1..BUSES).for_each(|to| assert!(r.controls.send_bus(b, to, true))));

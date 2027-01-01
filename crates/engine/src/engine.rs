@@ -204,7 +204,8 @@ type Leaving = (usize, usize, Tap, f32);
 
 struct Strip {
     insert: Inserted,
-    /// Its pairs in the last block
+    /// Its channels in the last block, and how many pairs those are
+    channels: usize,
     pairs: usize,
     /// The buses it's in, though it may be on its way out of some
     sounding: u64,
@@ -230,6 +231,7 @@ pub fn engine(rate: u32, controls: Arc<Controls>) -> (Engine, Patch) {
     let block = |pairs| -> Box<[Frame]> { vec![[0.0; 2]; MAX_BLOCK * pairs].into() };
     let strip = || Strip {
         insert: Inserted::default(),
+        channels: 0,
         pairs: 0,
         sounding: 0,
         sends: silent_sends(),
@@ -514,6 +516,9 @@ impl Engine {
             }
             let state = &mut self.strips[i];
             let input = &mut self.inputs[i][..state.pairs];
+            if state.channels == 1 {
+                one_of_both(&mut input[0][..frames]);
+            }
             self.effects[i].run(&strip.effects, input, frames, |audio| {
                 if controls.scope.watches(i, Spot::Equalizer) {
                     controls.scope.add(audio, 0..frames, 1.0);
@@ -523,6 +528,10 @@ impl Engine {
                 let goes = self.outs[i].is_some();
                 self.detours[i].run(&strip.detour, goes, self.rate, self.smoothing, &mut pair[..frames]);
                 state.insert.run(self.rate, &mut pair[..frames]);
+                if state.channels == 1 {
+                    // what came back or a plugin made can have two sides
+                    one_of_both(&mut pair[..frames]);
+                }
             } else {
                 self.detours[i].rest(&strip.detour);
             }
@@ -564,7 +573,8 @@ impl Engine {
                 self.weighing[i].rest();
             }
             for bus in bits((strip.routes.bits() | state.sounding) & open) {
-                let to = &mut self.mix[bus][..controls.buses[bus].width.pairs()];
+                let widths = (state.channels, controls.buses[bus].width.channels());
+                let to = &mut self.mix[bus][..widths.1.div_ceil(2)];
                 let mut target = gain * strip.routes.target(bus);
                 let mixed = &mut state.sends[bus];
                 let converter = self.converters[way(i, Some(bus))].as_deref_mut();
@@ -572,7 +582,7 @@ impl Engine {
                 let (input, grid) = convert(
                     now,
                     converter,
-                    (&strip.routes, bus),
+                    (&strip.routes, bus, widths),
                     &mut target,
                     input,
                     &mut self.wide[..to.len()],
@@ -654,11 +664,11 @@ impl Engine {
     /// When a strip gets another number of channels, what's sent to and from it starts again.
     fn note_widths(&mut self) {
         let controls = self.controls.clone();
-        let inputs = controls.inputs.iter().map(|i| i.width.pairs());
-        for (i, pairs) in inputs.chain(controls.buses.iter().map(|b| b.width.pairs())).enumerate() {
-            if self.strips[i].pairs != pairs {
+        let inputs = controls.inputs.iter().map(|i| i.width.channels());
+        for (i, channels) in inputs.chain(controls.buses.iter().map(|b| b.width.channels())).enumerate() {
+            if self.strips[i].channels != channels {
                 self.strips[i].reset();
-                self.strips[i].pairs = pairs;
+                (self.strips[i].channels, self.strips[i].pairs) = (channels, channels.div_ceil(2));
                 if i >= INPUTS {
                     self.forget(i - INPUTS);
                 }
@@ -673,6 +683,10 @@ impl Engine {
         // taking an empty one's place costs no memory
         let mut whole = std::mem::take(&mut self.mix[b]);
         let mix = &mut whole[..state.pairs];
+        if state.channels == 1 {
+            // it was mixed into the first
+            first_for_both(&mut mix[0][..frames]);
+        }
         let scope = &self.controls.scope;
         self.effects[INPUTS + b].run(&bus.effects, mix, frames, |audio| {
             if scope.watches(INPUTS + b, Spot::Equalizer) {
@@ -684,6 +698,9 @@ impl Engine {
             let goes = self.outs[INPUTS + b].is_some();
             detour.run(&bus.detour, goes, self.rate, self.smoothing, &mut pair[..frames]);
             state.insert.run(self.rate, &mut pair[..frames]);
+            if state.channels == 1 {
+                one_of_both(&mut pair[..frames]);
+            }
         } else {
             detour.rest(&bus.detour);
         }
@@ -723,12 +740,13 @@ impl Engine {
             let mut sounds = false;
             let mixed = &mut state.sends[to];
             if left & 1 << to != 0 {
-                let out = &mut self.mix[to][..self.controls.buses[to].width.pairs()];
+                let widths = (state.channels, self.controls.buses[to].width.channels());
+                let out = &mut self.mix[to][..widths.1.div_ceil(2)];
                 let mut target = bus.routes.target(to) * device;
                 let converter = self.converters[way(INPUTS + b, Some(to))].as_deref_mut();
                 let now = (&mut state.mixes[to], &*mixed, &self.gains);
-                let (mix, grid) =
-                    convert(now, converter, (&bus.routes, to), &mut target, mix, &mut self.wide[..out.len()], frames);
+                let way = (&bus.routes, to, widths);
+                let (mix, grid) = convert(now, converter, way, &mut target, mix, &mut self.wide[..out.len()], frames);
                 sounds = send(mixed, &grid, &self.gains, target, self.smoothing, mix, out, 0..frames);
             } else {
                 *mixed = Default::default();
@@ -737,6 +755,9 @@ impl Engine {
         }
         if let Some(line) = &mut self.lines[b] {
             line.run(&bus.lag, &mut whole[..state.pairs], frames);
+            if state.channels == 1 {
+                first_for_both(&mut whole[0][..frames]);
+            }
         }
         self.mix[b] = whole;
     }
@@ -798,14 +819,13 @@ impl Engine {
 fn convert<'a>(
     (now, mixed, gains): (&mut Mix, &Mixed, &Gains),
     converter: Option<&mut Converter>,
-    (routes, bus): (&crate::Routes, usize),
+    (routes, bus, (from, to)): (&crate::Routes, usize, (usize, usize)),
     target: &mut f32,
     input: &'a [Box<[Frame]>],
     wide: &'a mut [Box<[Frame]>],
     frames: usize,
 ) -> (&'a [Box<[Frame]>], Grid) {
-    let (from, to) = (input.len(), wide.len());
-    let wanted = Some(routes.mix(bus)).filter(|m| converter.is_some() && m.fits(2 * from, 2 * to)).unwrap_or_default();
+    let wanted = Some(routes.mix(bus)).filter(|m| converter.is_some() && m.fits(from, to)).unwrap_or_default();
     if *now == Mix::Plain && wanted == Mix::Plain {
         return (input, grid(routes, bus, from, to));
     }
@@ -823,20 +843,21 @@ fn convert<'a>(
     };
     let own = routes.grid(bus);
     let levels = match *now {
-        Mix::Adaptive => Grid::usual(2 * to, 2 * to),
-        now => own.unwrap_or_else(|| now.grid(2 * from, 2 * to)),
+        Mix::Adaptive => Grid::usual(to, to),
+        now => own.unwrap_or_else(|| now.grid(from, to)),
     };
     if silent && *target == 0.0 {
         return (wide, levels);
     }
     if silent {
-        converter.start(*now, 2 * from, 2 * to);
+        // a single one is on both sides
+        converter.start(*now, from.max(2), to);
     }
     let mut parts: Parts = [[0.0; CHANNELS]; CHANNELS];
     if *now == Mix::Adaptive {
         let grid = grid(routes, bus, from, to);
-        for (i, row) in parts.iter_mut().enumerate().take(2 * from) {
-            row.iter_mut().enumerate().take(2 * to).for_each(|(j, gain)| *gain = gains.of(grid.byte(i, j)));
+        for (i, row) in parts.iter_mut().enumerate().take(from) {
+            row.iter_mut().enumerate().take(to).for_each(|(j, gain)| *gain = gains.of(grid.byte(i, j)));
         }
     }
     converter.run(&parts, routes.centre(bus) as f32 / 100.0, input, wide, frames);
@@ -844,16 +865,24 @@ fn convert<'a>(
 }
 
 fn grid(routes: &crate::Routes, bus: usize, from: usize, to: usize) -> Grid {
-    const USUAL: [[Grid; PAIRS]; PAIRS] = {
-        let mut all = [[Grid::usual(2, 2); PAIRS]; PAIRS];
+    const USUAL: [[Grid; CHANNELS]; CHANNELS] = {
+        let mut all = [[Grid::usual(2, 2); CHANNELS]; CHANNELS];
         let mut i = 0;
-        while i < PAIRS * PAIRS {
-            all[i / PAIRS][i % PAIRS] = Grid::usual(2 * (i / PAIRS + 1), 2 * (i % PAIRS + 1));
+        while i < CHANNELS * CHANNELS {
+            all[i / CHANNELS][i % CHANNELS] = Grid::usual(i / CHANNELS + 1, i % CHANNELS + 1);
             i += 1;
         }
         all
     };
     routes.grid(bus).unwrap_or(USUAL[from - 1][to - 1])
+}
+
+/// Makes one channel of two: what's in the middle stays as loud. Both sides have it.
+fn one_of_both(pair: &mut [Frame]) {
+    pair.iter_mut().for_each(|f| *f = [(f[0] + f[1]) / 2.0; 2]);
+}
+fn first_for_both(pair: &mut [Frame]) {
+    pair.iter_mut().for_each(|f| f[1] = f[0]);
 }
 
 /// Mixes what a source has of its feed into its input, on the way from its gain now to the one it should have.

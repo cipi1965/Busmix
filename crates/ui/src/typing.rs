@@ -103,7 +103,8 @@ impl Mixer {
         let all: Vec<Value> = match value {
             Value::Dial(strip, _) => self.dials(strip).into_iter().map(|d| Value::Dial(strip, d)).collect(),
             Value::Late(bus, ..) => {
-                let channels = (0..self.layout.channels(Strip::Bus(bus))).map(Late::Channel);
+                let channels = self.layout.channels(Strip::Bus(bus));
+                let channels = (0..if channels > 1 { channels } else { 0 }).map(Late::Channel);
                 let units = |late| [Unit::Milliseconds, Unit::Metres].map(|unit| Value::Late(bus, late, unit));
                 [Late::All].into_iter().chain(channels).flat_map(units).collect()
             }

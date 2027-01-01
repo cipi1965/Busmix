@@ -53,7 +53,7 @@ Inputs are `input1`, `input2` and so on, buses that play to a device `physical1`
 ID, whatever its name or place, until it's removed; then the next new one can get it. A bus also gets another one when it
 becomes physical or virtual. `sends` has every bus something can go to, by ID. `problem` says why something isn't working.
 
-`channels` is how many a strip has: 2, 4, 6 or 8. If a strip or the bus has more than 2, or someone has changed which channels
+`channels` is how many a strip has: 1, 2, 4, 6 or 8. If a strip or the bus has more than 2, or someone has changed which channels
 go where, the send also has its crossings that are on, each with the strip's channel, the bus's channel, both counted from
 1, and the level there:
 

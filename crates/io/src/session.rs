@@ -3,7 +3,9 @@
 mod apply;
 
 use crate::catalog::{Catalog, Found};
-use crate::config::{self, Bus, Config, Conversion, Crossing, Faders, From, Input, Sound, Source, check_name, new_id};
+use crate::config::{
+    self, Bus, Config, Conversion, Crossing, Faders, From, Input, Sound, Source, check_name, new_id, outside,
+};
 use crate::control::{Control, MidiSettings};
 use crate::files::{self, Only};
 use crate::history::History;
@@ -262,8 +264,8 @@ impl Layout {
     }
     /// The strips with an insert that can work, with their IDs and names.
     fn detours(&self) -> impl Iterator<Item = (Strip, &str, &str, &DetourPlace)> {
-        let inputs = self.inputs.iter().filter(|i| i.channels == 2);
-        let buses = self.buses.iter().filter(|b| b.channels == 2);
+        let inputs = self.inputs.iter().filter(|i| i.channels <= 2);
+        let buses = self.buses.iter().filter(|b| b.channels <= 2);
         let inputs = inputs.map(|i| (Strip::Input(i.index), i.id.as_str(), i.name.as_str(), &i.detour));
         inputs.chain(buses.map(|b| (Strip::Bus(b.index), b.id.as_str(), b.name.as_str(), &b.detour)))
     }
@@ -369,14 +371,18 @@ impl Layout {
     fn cables(&self, shared: &[Routed]) -> Vec<Cable> {
         let outputs = self.inputs.iter().filter(|i| i.sources.iter().any(|s| s.from == From::Output));
         let outputs = outputs.chain(self.hidden(shared));
-        let outputs =
-            outputs.map(|i| Cable { id: i.id.clone(), name: i.name.clone(), microphone: false, channels: i.channels });
+        let outputs = outputs.map(|i| Cable {
+            id: i.id.clone(),
+            name: i.name.clone(),
+            microphone: false,
+            channels: outside(i.channels),
+        });
         let microphones = self.buses.iter().filter(|b| matches!(b.goes, Goes::Virtual { microphone: true, .. }));
         let microphones = microphones.map(|b| Cable {
             id: b.id.clone(),
             name: b.name.clone(),
             microphone: true,
-            channels: b.channels,
+            channels: outside(b.channels),
         });
         let detours = self.detours().filter(|(.., d)| d.daw && !ASIO).flat_map(|(_, id, name, _)| {
             [(config::SEND, "send", true), (config::RETURN, "return", false)].map(|(end, what, microphone)| Cable {
@@ -397,16 +403,16 @@ impl Layout {
                 Goes::Virtual { microphone: true, .. } => What::Microphone(b.id.clone()),
                 Goes::Virtual { .. } => return None,
             };
-            let want = Want { what, strip: b.index, width: b.channels, channels: b.outputs.clone() };
+            let want = Want { what, strip: b.index, width: outside(b.channels), channels: b.outputs.clone() };
             Some((SOURCES + b.index, want))
         });
         let offers = self.buses.iter().filter(|b| b.sendspin).map(|b| {
             let what = What::Sendspin(b.id.clone(), Role::Source);
-            (OFFERS + b.index, Want { what, strip: b.index, width: b.channels, channels: vec![] })
+            (OFFERS + b.index, Want { what, strip: b.index, width: outside(b.channels), channels: vec![] })
         });
         let streams = self.buses.iter().filter(|b| b.vban.sends()).map(|b| {
             let what = What::Vban(b.id.clone());
-            (STREAMS + b.index, Want { what, strip: b.index, width: b.channels, channels: vec![] })
+            (STREAMS + b.index, Want { what, strip: b.index, width: outside(b.channels), channels: vec![] })
         });
         let [outputs, inputs] = self.daw_places();
         let sends = inputs.clone();
@@ -416,8 +422,8 @@ impl Layout {
         };
         let daws = self.buses.iter().filter(|b| matches!(b.goes, Goes::Virtual { daw: true, .. })).map(move |b| {
             let slot = DAWS + b.index;
-            let channels = places(&inputs, slot, b.channels);
-            (slot, Want { what: What::Daw, strip: b.index, width: b.channels, channels })
+            let channels = places(&inputs, slot, outside(b.channels));
+            (slot, Want { what: What::Daw, strip: b.index, width: outside(b.channels), channels })
         });
         let detours = self.detours().flat_map(|(strip, id, _, d)| {
             let slots = [SENDS, RETURNS].map(|first| first + strip.place());
@@ -445,15 +451,18 @@ impl Layout {
                     From::Output => What::Apps(i.id.clone()),
                     From::Sendspin => What::Sendspin(i.id.clone(), Role::Player),
                     From::Daw => {
-                        let channels = places(outputs, i.index, i.channels);
-                        return (s.index, Want { what: What::Daw, strip: i.index, width: i.channels, channels });
+                        let channels = places(outputs, i.index, outside(i.channels));
+                        return (
+                            s.index,
+                            Want { what: What::Daw, strip: i.index, width: outside(i.channels), channels },
+                        );
                     }
                     From::App(app) if shared.iter().any(|x| x.source == s.index) => {
                         What::Shared(app.clone(), i.id.clone())
                     }
                     from => What::Source(from.clone(), s.direct),
                 };
-                (s.index, Want { what, strip: i.index, width: i.channels, channels: s.channels.clone() })
+                (s.index, Want { what, strip: i.index, width: outside(i.channels), channels: s.channels.clone() })
             })
         });
         let sources: Vec<_> = sources.collect();
@@ -461,7 +470,10 @@ impl Layout {
         let used = |n: &usize| sources.iter().any(|(s, _)| s == n);
         let free = (0..SOURCES).rev().filter(|n| !used(n));
         let hidden = self.hidden(shared).zip(free).map(|(i, place)| {
-            (place, Want { what: What::Apps(i.id.clone()), strip: i.index, width: i.channels, channels: vec![] })
+            (
+                place,
+                Want { what: What::Apps(i.id.clone()), strip: i.index, width: outside(i.channels), channels: vec![] },
+            )
         });
         let hidden: Vec<_> = hidden.collect();
         buses.chain(daws).chain(sources).chain(hidden).chain(offers).chain(streams).chain(detours).collect()
@@ -491,8 +503,8 @@ impl Layout {
         let buses = self.buses.iter().filter(|b| matches!(b.goes, Goes::Virtual { daw: true, .. }));
         // an input is known by its own place, as it can have only one such source
         let mut all = [
-            inputs.map(|i| (i.index, i.name.clone(), i.channels)).collect::<Vec<_>>(),
-            buses.map(|b| (DAWS + b.index, b.name.clone(), b.channels)).collect(),
+            inputs.map(|i| (i.index, i.name.clone(), outside(i.channels))).collect::<Vec<_>>(),
+            buses.map(|b| (DAWS + b.index, b.name.clone(), outside(b.channels))).collect(),
         ];
         for (strip, _, name, _) in self.detours().filter(|(.., d)| d.daw && ASIO) {
             all[0].push((RETURNS + strip.place(), end_name(name, "return"), 2));
@@ -983,7 +995,7 @@ impl Session {
             // the sound goes straight to the new ones: when the supervisor has connected those, it takes the matrix away
             let slot = &lock(&self.shared.status).buses[bus.index];
             let usual: Vec<_> = match channels {
-                [] => usual(bus.channels, slot.channels, slot.stereo),
+                [] => usual(outside(bus.channels), slot.channels, slot.stereo),
                 chosen => chosen.iter().map(|c| c - 1).collect(),
             };
             let matrix = (slot.channels > 0).then(|| Matrix::usual(bus.channels, &usual));
@@ -991,7 +1003,7 @@ impl Session {
             Ok(())
         })
     }
-    /// How many channels a strip has: 2, 4, 6 or 8. Which of them go where is as usual again.
+    /// How many channels a strip has: 1, 2, 4, 6 or 8. Which of them go where is as usual again.
     pub fn set_channels(&self, strip: Strip, channels: usize) -> Result<()> {
         config::check_channels(channels)?;
         let mut recorders = lock(&self.shared.recorders);
@@ -1020,19 +1032,20 @@ impl Session {
             match strip {
                 Strip::Input(index) => {
                     let sources = l.inputs.iter_mut().filter(|i| i.index == index).flat_map(|i| &mut i.sources);
-                    sources.filter(|s| s.channels.len() > channels).for_each(|s| s.channels.clear());
+                    sources.filter(|s| s.channels.len() > outside(channels)).for_each(|s| s.channels.clear());
                 }
                 Strip::Bus(index) => {
                     controls.inputs.iter().for_each(|i| i.routes.set_usual(index));
                     controls.buses.iter().for_each(|b| b.routes.set_usual(index));
-                    let bus = l.buses.iter_mut().filter(|b| b.index == index && b.outputs.len() > channels);
+                    let bus = l.buses.iter_mut().filter(|b| b.index == index && b.outputs.len() > outside(channels));
                     bus.for_each(|b| b.outputs.clear());
                     let recorder = l.buses.iter_mut().filter(|b| b.index == index).find_map(|b| b.recorder.as_mut());
                     recorder.into_iter().for_each(|r| r.fit(channels));
                     controls.buses[index].outputs.set(None);
                     controls.buses[index].outputs.set_adaptive(false);
                     // the first two are always left and right, but others are for other speakers now
-                    controls.buses[index].lag.channels[2..].iter().for_each(|c| c.reset());
+                    let others = if channels == 1 { 0 } else { 2 };
+                    controls.buses[index].lag.channels[others..].iter().for_each(|c| c.reset());
                 }
             }
             width.set(channels);
@@ -2469,10 +2482,11 @@ impl Supervisor {
         }
         if wanted == slot.patched {
             // a matrix that says the same isn't needed, now that this is connected
-            if let (true, Some(want), Some(_)) = (is_bus, &slot.want, &wanted) {
+            if is_bus && slot.want.is_some() && wanted.is_some() {
                 let outputs = &self.shared.controls.buses[i - SOURCES].outputs;
                 let using: Vec<_> = slot.using.iter().map(|c| c - 1).collect();
-                if outputs.get().is_some_and(|m| m.sounds_like(&Matrix::usual(want.width, &using))) {
+                let width = self.shared.controls.buses[i - SOURCES].width.channels();
+                if outputs.get().is_some_and(|m| m.sounds_like(&Matrix::usual(width, &using))) {
                     outputs.set(None);
                 }
             }
