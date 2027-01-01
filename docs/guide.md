@@ -43,6 +43,10 @@ Busmix had it: just after the last input, but not beyond the middle. It keeps it
 `inputs_share` in `window.toml`, next to the setup. Versions up to 0.14.0 can't read a file with that, and use their defaults
 for what's in it.
 
+Drag a strip by its name to put it somewhere else among the inputs, the physical or the virtual buses; Escape puts it back.
+"Move left" and "Move right" in the menu behind the name do the same. The buttons for the buses have the same order on all
+strips, and so have lists and menus. Nothing about the sound changes, and the main output stays what it is.
+
 On a Mac, the menu bar has the same things and their shortcuts: scenes (⌘1 to ⌘9, ⌘E for the next one, ⌘S to save changes),
 a new input (⌘N), mute, record, the main output, keys and MIDI (⌘K) and settings (⌘,). What can't be done now is grey. These
 shortcuts work while Busmix is in front; for ones that work everywhere, see [Keys and MIDI](#keys-and-midi).

@@ -36,6 +36,8 @@ pub enum Act {
     /// Adds one that's recorded
     Recorder,
     Duplicate,
+    /// Puts a strip at a place among those of its kind
+    Place(usize),
     Remove,
     Sound(Sound),
     /// Shows the buffer sizes of a device, or those of all
@@ -458,6 +460,19 @@ pub fn virtual_kinds() -> Vec<Row> {
     ]
 }
 
+/// Where a strip is among those of its kind, and how many there are
+fn place(layout: &Layout, fader: Fader) -> Option<(usize, usize)> {
+    Some(match fader {
+        Fader::Input(index) => (layout.inputs.iter().position(|i| i.index == index)?, layout.inputs.len()),
+        Fader::Bus(index) => {
+            let physical = layout.bus(index)?.goes.is_physical();
+            let alike = || layout.buses.iter().filter(|b| b.goes.is_physical() == physical);
+            (alike().position(|b| b.index == index)?, alike().count())
+        }
+        _ => return None,
+    })
+}
+
 /// What can be done with an input or a bus.
 /// `volume` says why a bus's fader can't be the volume of its device, if it can't.
 pub fn strip(layout: &Layout, fader: Fader, volume: Option<&str>, label: impl Fn(&SourcePlace) -> String) -> Vec<Row> {
@@ -496,6 +511,13 @@ pub fn strip(layout: &Layout, fader: Fader, volume: Option<&str>, label: impl Fn
         _ => {}
     }
     rows.push(item("Duplicate", "", false, Act::Duplicate));
+    let (at, count) = place(layout, fader).unwrap_or((0, 1));
+    for (text, to) in [("Move left", at.checked_sub(1)), ("Move right", Some(at + 1).filter(|to| *to < count))] {
+        rows.push(match to {
+            Some(to) => item(text, "", false, Act::Place(to)),
+            None => Row::Off { text: text.into(), detail: String::new() },
+        });
+    }
     rows.push(Row::Line);
     rows.push(item(format!("Remove {what}"), "", false, Act::Remove));
     rows

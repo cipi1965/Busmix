@@ -33,6 +33,7 @@ pub fn draw(folder: &Path) -> busmix_io::Result<()> {
     for (name, list) in [
         ("strips", None),
         ("typing", None),
+        ("order", None),
         ("matrix", Some(List::Matrix(Fader::Input(2)))),
         ("wide", Some(List::Matrix(Fader::Input(3)))),
         ("adaptive", Some(List::Matrix(Fader::Input(2)))),
@@ -225,6 +226,10 @@ pub fn draw(folder: &Path) -> busmix_io::Result<()> {
                     Some(typed) => mixer.type_value(typed, window, cx),
                     None if typed.is_none() => mixer.typing = None,
                     None => {}
+                }
+                mixer.moving = None;
+                if name == "order" {
+                    mixer.move_strip(Fader::Input(2), px(400.), px(200.));
                 }
                 if name == "split" && mixer.layout.inputs.len() < 5 {
                     (0..4).for_each(|_| _ = mixer.session.duplicate_input(1));

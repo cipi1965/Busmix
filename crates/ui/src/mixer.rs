@@ -10,6 +10,7 @@ use crate::login::{self, Login};
 use crate::look::ROUTE_WIDTH;
 use crate::loudness::Course;
 use crate::options::OPTIONS;
+use crate::order::Moving;
 use crate::plugins::Picker;
 use crate::presets::Presets;
 use crate::recorder::Recorders;
@@ -141,6 +142,8 @@ pub enum Held {
     Late(usize, Late),
     /// The line between inputs and buses
     Split,
+    /// A strip, by its name
+    Strip(Fader),
 }
 
 pub struct Drag {
@@ -304,6 +307,8 @@ pub struct Mixer {
     pub course: Course,
     /// The value that's being typed
     pub typing: Option<Typing>,
+    /// The strip that's being dragged to another place
+    pub moving: Option<Moving>,
     /// The list that's open in that panel
     pub reach: Option<Reach>,
     /// The levels in the open panel of an insert: out and back, in dB
@@ -462,6 +467,7 @@ impl Mixer {
             shown: Shown::default(),
             course: Course::default(),
             typing: None,
+            moving: None,
             reach: None,
             ends: [Level::MIN_DB; 2],
             band: Band::HighMid,
@@ -633,6 +639,10 @@ impl Mixer {
             "tab" => window.focus_next(cx),
             "down" if menu => window.focus_next(cx),
             "up" if menu => window.focus_prev(cx),
+            "escape" if self.moving.take().is_some() => {
+                self.drag = None;
+                cx.notify();
+            }
             "escape" if menu => self.leave_menu(window, cx),
             _ => return,
         }
@@ -868,6 +878,12 @@ impl Mixer {
             }
             (Act::Duplicate, List::Strip(Fader::Input(i))) => self.session.duplicate_input(i).map(drop),
             (Act::Duplicate, List::Strip(Fader::Bus(b))) => self.session.duplicate_bus(b).map(drop),
+            (Act::Place(to), List::Strip(fader)) => {
+                if let Some(strip) = fader.strip() {
+                    self.place_strip(strip, to);
+                }
+                Ok(())
+            }
             (Act::Remove, List::Strip(Fader::Input(i))) => {
                 self.session.remove_input(i);
                 Ok(())
@@ -1120,6 +1136,14 @@ impl Mixer {
             Held::Late(bus, late) => late.set_position(self.lag(bus), across),
             Held::Delay(source) => self.drag_delay(source, across),
             Held::Split => self.move_split(across * self.width),
+            Held::Strip(fader) => {
+                if !self.dragged && (e.position.x - drag.from.x).abs() < px(4.) {
+                    return;
+                }
+                let from = drag.from.x;
+                self.dragged = true;
+                self.move_strip(fader, from, e.position.x);
+            }
             Held::Centre(from, to) => self.set_centre(from, to, 100.0 * across, cx),
         }
         cx.notify();
@@ -1134,6 +1158,7 @@ impl Mixer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::look::STRIP_WIDTH;
     use busmix_io::{Crossing, DetourPlace};
     use gpui::{Modifiers, TestAppContext, VisualTestContext, point, size};
 
@@ -2083,6 +2108,74 @@ mod tests {
         cx.simulate_input("7");
         view.update(cx, |m, cx| m.close_options(cx));
         assert_eq!(config(&view, main).inputs[0].compressor.makeup, 7.0);
+    }
+
+    #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "GPUI knows where things are only in debug builds")]
+    fn strips_are_put_in_order(cx: &mut TestAppContext) {
+        let (view, cx) = open(None, cx);
+        view.update(cx, |m, cx| {
+            for name in ["Voice", "Film"] {
+                m.session.add_input(&Input::new(new_id(), name.into())).unwrap();
+            }
+            cx.notify();
+        });
+        let names = |cx: &mut VisualTestContext| {
+            let now = config(&view, cx);
+            let inputs: Vec<_> = now.inputs.into_iter().map(|i| i.name).collect();
+            let buses: Vec<_> = now.buses.into_iter().map(|b| b.name).collect();
+            (inputs.join(" "), buses.join(" "))
+        };
+        let drag = |cx: &mut VisualTestContext, name: &'static str, by: f32| {
+            cx.run_until_parked();
+            let from = cx.debug_bounds(name).unwrap().center();
+            cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+            let to = from + point(px(by), px(0.));
+            cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+            cx.run_until_parked();
+            to
+        };
+        let strip = STRIP_WIDTH + 8.0;
+        // the others make room before it's let go, and nothing has changed yet
+        let to = drag(cx, "menu-input-0", strip * 1.3);
+        let (place, other) = (cx.debug_bounds("strip-place").unwrap(), cx.debug_bounds("menu-input-1").unwrap());
+        assert!(other.right() < place.left());
+        assert_eq!(names(cx), ("Tone Voice Film".into(), "Out First Second".into()));
+        cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(names(cx).0, "Voice Tone Film");
+        assert!(cx.debug_bounds("strip-place").is_none());
+        assert!(read(&view, cx, |m| m.menu.is_none() && m.moving.is_none()));
+        view.update(cx, |m, _| m.session.undo().unwrap());
+        assert_eq!(names(cx).0, "Tone Voice Film");
+        view.update(cx, |m, cx| {
+            m.session.redo().unwrap();
+            cx.notify();
+        });
+        // Escape puts it back
+        let to = drag(cx, "menu-input-0", strip);
+        cx.simulate_keystrokes("escape");
+        cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+        assert_eq!(names(cx).0, "Voice Tone Film");
+        // a bus stays among those of its kind, and the buttons of all strips follow
+        let above = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            let y = |cx: &mut VisualTestContext, name| cx.debug_bounds(name).unwrap().top();
+            y(cx, "route-input-0-2") < y(cx, "route-input-0-1")
+        };
+        assert!(!above(cx));
+        let to = drag(cx, "menu-bus-2", -900.0);
+        cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+        assert_eq!(names(cx).1, "Out Second First");
+        assert!(above(cx));
+        assert_eq!(config(&view, cx).inputs[1].to, ["a"], "only the order has changed");
+        // a click that isn't quite steady still opens the menu, which moves it too
+        let to = drag(cx, "menu-bus-1", 2.0);
+        cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+        assert_eq!(read(&view, cx, |m| m.menu.as_ref().map(|m| m.list)), Some(List::Strip(Fader::Bus(1))));
+        assert!(cx.debug_bounds("choice-Move right").is_none(), "it's the last one");
+        click(cx, "choice-Move left");
+        assert_eq!(names(cx).1, "Out First Second");
     }
 
     #[gpui::test]

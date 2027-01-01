@@ -793,6 +793,29 @@ mod unplugging {
     /// The main output that's chosen, also when it was gone.
     #[test]
     #[ignore = "opens the Mac's default output (silently)"]
+    fn moving_a_bus_keeps_the_main_output() {
+        let _both = ["busmix-test-10", "busmix-test-11"].map(Fake::plug_in);
+        let bus = |n| format!("device = \"busmix-test-{n}\"\nmute = true");
+        let session = Session::start(&setup(&[TONE], &[&bus(10), "", &bus(11)]), None).unwrap();
+        let both = |s: &Session| {
+            let s = s.status();
+            s.master == Some(0) && running(&s.buses[0]) && running(&s.buses[2])
+        };
+        until(&session, "the first one is it", both);
+        // a virtual one changes nothing about that
+        session.move_strip(Strip::Bus(1), 5);
+        assert_eq!(session.config().main, None);
+        session.move_strip(Strip::Bus(2), 0);
+        let now = session.config();
+        assert_eq!(now.buses.iter().map(|b| &*b.id).collect::<Vec<_>>(), ["b2", "b0", "b1"]);
+        assert_eq!(now.main.as_deref(), Some("b0"), "also from the next start on");
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(both(&session));
+        assert_eq!(session.status().buses.iter().map(|b| b.opened).sum::<u64>(), 2, "nothing was opened again");
+    }
+
+    #[test]
+    #[ignore = "opens the Mac's default output (silently)"]
     fn the_main_output_can_be_chosen() {
         let _one = Fake::plug_in("busmix-test-8");
         let two = Fake::plug_in("busmix-test-9");

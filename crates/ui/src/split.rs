@@ -42,8 +42,10 @@ impl Mixer {
     }
     /// The mouse is up.
     pub fn let_go(&mut self) {
-        if let Some(Held::Split) = self.drag.take().map(|d| d.held()) {
-            self.keep_split();
+        match self.drag.take().map(|d| d.held()) {
+            Some(Held::Split) => self.keep_split(),
+            Some(Held::Strip(_)) => self.drop_strip(),
+            _ => {}
         }
     }
 

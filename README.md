@@ -81,7 +81,6 @@ With [Rust](https://rustup.rs), and Xcode or Visual Studio's C++ tools:
 
 ## Not there yet
 
-- Changing the order of strips
 - Plugins on strips with more than two channels
 - A USB product ID of its own for the virtual devices on Windows, which still use one meant for tests
 

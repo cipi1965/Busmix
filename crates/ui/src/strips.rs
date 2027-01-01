@@ -4,6 +4,7 @@ use crate::choices::{self, Act, Row};
 use crate::effects::MOST;
 use crate::look::*;
 use crate::mixer::{Fader, Held, List, Menu, Mixer, is_waiting, position, route_position};
+use crate::order::Kind;
 use crate::typing::{Value, level_text, over};
 use busmix_io::engine::Level;
 use busmix_io::{From, Goes, SourcePlace, Strip, fader_position};
@@ -435,7 +436,35 @@ impl Mixer {
         strip == what || matches!(strip, Fader::Input(i) if source(i))
     }
 
-    fn strip(&self, fader: Fader, name: &str, cx: &mut Context<Self>) -> AnyElement {
+    /// A strip's name: a click opens its menu, and dragging it moves the strip.
+    fn strip_name(&self, fader: Fader, label: String, cx: &mut Context<Self>) -> Stateful<Div> {
+        let id = format!("menu-{}", fader.key());
+        let selector = id.clone();
+        div()
+            .id(SharedString::from(id))
+            .debug_selector(move || selector)
+            .role(Role::Button)
+            .aria_label(label)
+            .focusable()
+            .tab_stop(true)
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                    this.dragged = false;
+                    this.hold(Held::Strip(fader), e.position, [0.0; 2], [f32::INFINITY; 2]);
+                    cx.notify();
+                }),
+            )
+            .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
+                if !(this.dragged && matches!(e, ClickEvent::Mouse(_))) {
+                    this.touch_key();
+                    this.open_menu(List::Strip(fader), window, cx);
+                }
+            }))
+    }
+
+    pub fn strip(&self, fader: Fader, name: &str, cx: &mut Context<Self>) -> AnyElement {
         let level = fader.level(self.controls());
         let (db, muted) = (level.db(), level.mute.load(Relaxed));
         let key = fader.key();
@@ -555,13 +584,7 @@ impl Mixer {
                 div().w_full().h(px(18.)).child(div().mx(px(-6.)).mt(px(-5.)).child(field.clone())).into_any_element()
             }
             _ => self
-                .pressable(
-                    format!("menu-{key}"),
-                    Role::Button,
-                    format!("{name}, {kind}: rename and more"),
-                    move |this, window, cx| this.open_menu(List::Strip(fader), window, cx),
-                    cx,
-                )
+                .strip_name(fader, format!("{name}, {kind}: rename and more"), cx)
                 .w_full()
                 .h(px(18.))
                 .flex()
@@ -1059,14 +1082,24 @@ impl Mixer {
         let mixer = cx.entity().downgrade();
         let listen = move |_: Bounds<gpui::Pixels>, (), window: &mut Window, _: &mut gpui::App| {
             let moved = mixer.clone();
-            window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
+            window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
                 if phase == DispatchPhase::Capture {
-                    let _ = moved.update(cx, |this, cx| this.drag_to(e, cx));
+                    let _ = moved.update(cx, |this, cx| {
+                        let before = this.moving.is_some();
+                        this.drag_to(e, cx);
+                        if !before && this.moving.is_some() {
+                            // what had the keyboard moves too, and Escape has to work
+                            window.focus(&this.focus, cx);
+                        }
+                    });
                 }
             });
             window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
                 if phase == DispatchPhase::Capture {
-                    let _ = mixer.update(cx, |this, _| this.let_go());
+                    let _ = mixer.update(cx, |this, cx| {
+                        this.let_go();
+                        cx.notify();
+                    });
                 }
             });
         };
@@ -1125,15 +1158,14 @@ impl Render for Mixer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.update();
         window.request_animation_frame();
-        let layout = self.layout.clone();
-        let mut inputs: Vec<_> = layout.inputs.iter().map(|i| self.strip(Fader::Input(i.index), &i.name, cx)).collect();
+        self.scroll_moving();
+        let strips = |kind: Kind, cx: &mut Context<Self>| -> Vec<_> {
+            self.in_order(kind).iter().map(|(fader, name)| self.strip_or_place(*fader, name, cx)).collect()
+        };
+        let mut inputs = strips(Kind::Inputs, cx);
+        let mut kinds = [strips(Kind::Physical, cx), strips(Kind::Virtual, cx)];
         // its list belongs to the new strip, which is there by the next frame
         inputs.push(self.add("add-input", "input", "Add input", None, Self::add_input, cx));
-        let mut kinds = [true, false].map(|physical| {
-            let is = |g: &Goes| matches!(g, Goes::Device(_)) == physical;
-            let buses = layout.buses.iter().filter(|b| is(&b.goes));
-            buses.map(|b| self.strip(Fader::Bus(b.index), &b.name, cx)).collect::<Vec<_>>()
-        });
         let new = List::Outputs(None);
         let press = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| this.open_menu(new, window, cx);
         kinds[0].push(self.add("add-physical", "bus", "Add physical bus", Some(new), press, cx));
@@ -1183,6 +1215,7 @@ impl Render for Mixer {
                     ),
             )
             .child(self.footer(cx))
+            .children(self.lifted(cx))
             // under an open list: a click anywhere else only closes it
             .children(self.menu.is_some().then(|| {
                 let close = cx.listener(|this, _: &MouseDownEvent, window, cx| this.close_menu(window, cx));

@@ -1375,6 +1375,35 @@ impl Session {
     pub fn set_plugin_on(&self, key: u64, on: bool) {
         self.edit(|l| l.all_plugins().flatten().filter(|p| p.key == key).for_each(|p| p.on = on));
     }
+    /// Moves an input or a bus to another place among those of its kind: inputs, physical or virtual buses. That's only
+    /// how they're shown, so the main output stays what it is.
+    pub fn move_strip(&self, strip: Strip, to: usize) {
+        fn place<T>(all: &mut Vec<T>, from: usize, to: usize, alike: impl Fn(&T) -> bool) {
+            let places: Vec<usize> = (0..all.len()).filter(|i| alike(&all[*i])).collect();
+            let to = places[to.min(places.len() - 1)];
+            let moved = all.remove(from);
+            all.insert(to, moved);
+        }
+        let master = lock(&self.shared.status).master;
+        self.edit(|l| match strip {
+            Strip::Input(index) => {
+                if let Some(from) = l.inputs.iter().position(|i| i.index == index) {
+                    place(&mut l.inputs, from, to, |_| true);
+                }
+            }
+            Strip::Bus(index) => {
+                let Some(from) = l.buses.iter().position(|b| b.index == index) else { return };
+                let physical = l.buses[from].goes.is_physical();
+                let first = |l: &Layout| l.buses.iter().find(|b| b.goes.is_physical()).map(|b| b.index);
+                let before = first(l);
+                place(&mut l.buses, from, to, |b| b.goes.is_physical() == physical);
+                // without a choice, it would be the first one from the next start on
+                if l.main.is_none() && first(l) != before {
+                    l.main = master.filter(|m| l.bus(*m).is_some_and(|b| b.goes.is_physical()));
+                }
+            }
+        });
+    }
     /// Moves a plugin to another place among those of its strip.
     pub fn move_plugin(&self, key: u64, to: usize) {
         self.edit(|l| {

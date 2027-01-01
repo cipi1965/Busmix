@@ -27,6 +27,7 @@ mod menubar;
 mod menus;
 mod mixer;
 mod options;
+mod order;
 #[cfg(feature = "pictures")]
 mod pictures;
 mod plugins;
