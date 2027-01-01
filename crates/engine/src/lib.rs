@@ -8,6 +8,7 @@
 //! [`Engine::render`] on a thread, which makes the tables that noise removal needs there.
 
 mod controls;
+mod convert;
 mod denoise;
 mod detour;
 mod duck;
@@ -24,6 +25,7 @@ mod shared;
 mod tap;
 
 pub use controls::{Bus, Controls, Level, Routes, Strip};
+pub use convert::{Converter, Downmix, Mix};
 pub use detour::{Delay, Detour};
 pub use effects::{Compressor, Ducking, Effects, Equalizer, Gate, Limiter, NoiseRemoval, Param, STEEPEST_SHELF};
 pub use engine::{Disconnected, Engine, MAX_BLOCK, Patch, PatchError, engine};

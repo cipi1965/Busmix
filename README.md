@@ -23,6 +23,7 @@ the result to speakers, recordings and calls, each with its own mix.
   mixer with it.
 - **Inserts** through outboard gear or a DAW.
 - **Up to eight channels** for each input and bus, with a matrix for what goes where.
+- **Upmix and downmix** between stereo, 5.1 and 7.1: voices in the centre and the room behind, and back without cancelling.
 - **Several devices at once**, each with its own clock and buffer, kept in step.
 - **ASIO** on Windows: Busmix uses ASIO devices, and is one in DAWs.
 - **[Sendspin](https://www.sendspin-audio.com)**: an input can be a speaker for Music Assistant and other servers, and a bus

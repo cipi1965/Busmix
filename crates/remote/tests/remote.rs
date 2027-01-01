@@ -485,6 +485,35 @@ fn strips_keep_their_ids() {
 }
 
 #[test]
+fn speakers_of_surround_have_levels() {
+    use busmix_io::{Strip, engine::Mix};
+    let (session, remote) = start();
+    let mut c = Controller::connect(&remote, "surround");
+    let layout = session.layout();
+    let (input, bus) = (Strip::Input(layout.inputs[0].index), layout.buses[0].index);
+    session.set_channels(Strip::Bus(bus), 6).unwrap();
+    session.set_mix(input, bus, Mix::Surround).unwrap();
+    let id = c.state["buses"][0]["id"].as_str().unwrap().to_owned();
+    let at = format!("/inputs/0/sends/{id}");
+    let is = |crossings: Value| {
+        let at = at.clone();
+        move |s: &Value| {
+            let send = s.pointer(&at).unwrap();
+            send["conversion"]["to"] == "surround" && send["crossings"] == crossings
+        }
+    };
+    let usual = json!([[1, 1, 0.0], [2, 2, 0.0], [3, 3, 0.0], [5, 5, 0.0], [6, 6, 0.0]]);
+    c.until("five speakers", is(usual));
+    let cross =
+        |i: usize, j: usize| json!({ "input": "input1", "send": id, "crossing": [i, j], "on": true, "level": -3 });
+    assert_eq!(c.set(cross(4, 4)), None);
+    c.until("the bass too", is(json!([[1, 1, 0.0], [2, 2, 0.0], [3, 3, 0.0], [4, 4, -3.0], [5, 5, 0.0], [6, 6, 0.0]])));
+    for (i, j) in [(1, 2), (7, 7), (0, 0)] {
+        assert!(c.set(cross(i, j)).unwrap().contains("from 1, 1 to 6, 6"));
+    }
+}
+
+#[test]
 fn crossings_of_wide_strips_can_be_set() {
     let (session, remote) = start();
     let mut c = Controller::connect(&remote, "matrix");

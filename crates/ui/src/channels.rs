@@ -1,12 +1,12 @@
 //! Which channels go where: the grid of each route, and the channels of a device. From the design (FigCraft, "Channels
 //! and ASIO").
 
-use crate::effects::CROSS;
+use crate::effects::{CROSS, bar, drawn_switch};
 use crate::look::*;
 use crate::mixer::{End, Fader, Held, List, Mixer, position, route_position};
 use crate::plugins::line;
 use crate::strips::icon;
-use busmix_io::engine::{Cell, Matrix};
+use busmix_io::engine::{Cell, Downmix, Matrix, Mix, Routes};
 use busmix_io::{From, Goes, SlotStatus, Strip};
 use gpui::{
     AccessibleAction, AnyElement, Background, ClickEvent, Context, Div, FocusHandle, KeyDownEvent, MouseButton,
@@ -19,7 +19,22 @@ pub const CELL: f32 = 40.0;
 /// From one to the next
 const STEP: (f32, f32) = (CELL + 4.0, 28.0);
 /// What's beside the crossings
-const SIDE: f32 = 58.0;
+const SIDE: f32 = 95.0;
+/// The path of the centre's slider, and its knob
+const CENTRE: f32 = 170.0;
+const KNOB_WIDTH: f32 = 12.0;
+
+/// The speakers that the channels of a strip are for. With four there's no usual order.
+fn speakers(channels: usize) -> &'static [&'static str] {
+    match channels {
+        2 => &["L", "R"],
+        6 => &["L", "R", "C", "LFE", "Ls", "Rs"],
+        // the systems have them the other way round
+        8 if cfg!(windows) => &["L", "R", "C", "LFE", "Lb", "Rb", "Ls", "Rs"],
+        8 => &["L", "R", "C", "LFE", "Ls", "Rs", "Lb", "Rb"],
+        _ => &[],
+    }
+}
 
 /// Such as `3-4`, `1` or `1-2, 5`.
 fn names(channels: &[usize]) -> String {
@@ -53,6 +68,35 @@ fn offers(device: usize, strip: usize) -> Vec<(&'static str, Vec<Vec<usize>>)> {
     offers.push(("One, for both sides", together(1)));
     offers.retain(|(_, all)| !all.is_empty());
     offers
+}
+
+/// Something to set, with its name before it
+fn setting(name: &'static str) -> Div {
+    let name = div()
+        .flex_none()
+        .w(px(SIDE - 19.))
+        .line_height(px(22.))
+        .text_size(px(11.))
+        .text_color(rgb(SECONDARY))
+        .child(name);
+    div().px(px(15.)).min_h(px(24.)).flex().items_center().gap(px(4.)).child(name)
+}
+fn late(ms: f32) -> Option<Div> {
+    (ms > 0.0).then(|| div().pl(px(2.)).text_size(px(11.)).text_color(rgb(SECONDARY)).child(format!("+{ms:.0} ms")))
+}
+fn explained(text: &'static str) -> Div {
+    small(text).px(px(15.)).max_w(px(422.)).line_height(px(13.))
+}
+/// The names of a strip's channels above the crossings
+fn heads(channels: usize) -> Div {
+    let names = speakers(channels);
+    let each = (0..channels).map(|i| {
+        let number = div().text_size(px(if names.is_empty() { 11. } else { 9. })).child((i + 1).to_string());
+        let head = div().flex_none().w(px(CELL)).flex().flex_col().items_center().justify_end().line_height(px(12.));
+        head.children(names.get(i).map(|name| div().text_size(px(11.)).child(*name)))
+            .child(number.when(!names.is_empty(), |n| n.text_color(rgb(SECONDARY))))
+    });
+    div().pl(px(SIDE - 15.)).h(px(28.)).flex().gap(px(4.)).children(each)
 }
 
 fn small(text: &'static str) -> Div {
@@ -148,12 +192,11 @@ impl Mixer {
             _ => rgb(colour).into(),
         };
         let level = format!("{}", (cell.db * 10.0).round() / 10.0 + 0.0);
-        let label = format!(
-            "Channel {} to {}, {}",
-            at.0 + 1,
-            at.1 + 1,
-            if cell.on { format!("{level} dB") } else { "off".into() }
-        );
+        let now = if cell.on { format!("{level} dB") } else { "off".into() };
+        let label = match to {
+            End::Bus(to) if self.mix(from, to).is_up() => format!("Level of speaker {}, {now}", at.1 + 1),
+            _ => format!("Channel {} to {}, {now}", at.0 + 1, at.1 + 1),
+        };
         let content = if cell.on {
             div().child(level).into_any_element()
         } else {
@@ -258,7 +301,7 @@ impl Mixer {
     }
 
     /// The number of a row, and how loud that channel is.
-    fn row_side(&self, from: Fader, i: usize) -> Div {
+    fn row_side(&self, from: Fader, rows: usize, i: usize) -> Div {
         let peak = self.meter(from)[i];
         let colour = METER[if peak <= -18.0 {
             0
@@ -269,8 +312,190 @@ impl Mixer {
         }];
         let level = div().w(px(16.)).h(px(4.)).rounded(px(1.)).bg(rgb(TRACK));
         let level = level.child(div().h_full().w(px(16. * position(peak))).rounded(px(1.)).bg(rgb(colour)));
-        let number = div().text_size(px(11.)).w(px(13.)).flex().justify_end().child((i + 1).to_string());
-        div().w(px(SIDE - 15.)).h(px(STEP.1)).flex_none().flex().items_center().gap(px(6.)).child(number).child(level)
+        let name = speakers(rows).get(i).copied().unwrap_or_default();
+        let number = div().text_size(px(11.)).w(px(12.)).child((i + 1).to_string());
+        let number = number.when(!name.is_empty(), |n| n.text_color(rgb(SECONDARY)));
+        let name = div().text_size(px(11.)).w(px(28.)).child(name);
+        let side = div().w(px(SIDE - 15.)).h(px(STEP.1)).flex_none().flex().items_center().gap(px(8.));
+        side.child(number).child(name).child(level)
+    }
+
+    /// How a strip's channels become those of a bus.
+    pub fn mix(&self, from: Fader, to: usize) -> Mix {
+        from.routes(self.controls()).map_or(Mix::Plain, |r| r.mix(to))
+    }
+    fn set_mix(&mut self, from: Fader, to: usize, mix: Mix, cx: &mut Context<Self>) {
+        if let Some(strip) = from.strip() {
+            self.problem = self.session.set_mix(strip, to, mix).err();
+        }
+        cx.notify();
+    }
+
+    /// One of a few things to choose from
+    fn one_of(
+        &self,
+        id: String,
+        name: &'static str,
+        on: bool,
+        press: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.pressable(id, Role::RadioButton, name.into(), press, cx)
+            .aria_toggled(if on { Toggled::True } else { Toggled::False })
+            .flex_none()
+            .h(px(24.))
+            .px(px(9.))
+            .flex()
+            .items_center()
+            .rounded(px(4.))
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .focus_visible(|s| s.border_color(rgb(TEXT)))
+            .bg(rgb(if on { LIT.0 } else { HIGHLIGHT }))
+            .text_color(rgb(if on { LIT.1 } else { TEXT }))
+            .text_size(px(11.))
+            .child(name)
+            .into_any_element()
+    }
+
+    /// How fewer channels are made: the levels, and whether nothing may cancel itself.
+    fn downmix(
+        &self,
+        now: Option<Downmix>,
+        adaptive: bool,
+        channels: usize,
+        set: impl Fn(&mut Self, Downmix, &mut Context<Self>) + Copy + 'static,
+        switch: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let choices: Vec<_> = Downmix::ALL
+            .into_iter()
+            .map(|levels| {
+                let (id, name) = match levels {
+                    Downmix::Film => ("downmix-film", "Film"),
+                    Downmix::Standard => ("downmix-standard", "Standard"),
+                    Downmix::ClearVoices => ("downmix-voices", "Clear voices"),
+                };
+                self.one_of(id.into(), name, now == Some(levels), move |this, _, cx| set(this, levels, cx), cx)
+            })
+            .collect();
+        let press = move |this: &mut Self, _: &mut Window, cx: &mut Context<Self>| switch(this, cx);
+        let pressable = self.pressable("adaptive".into(), Role::Switch, "Adaptive".into(), press, cx);
+        let delay = if adaptive { Mix::Adaptive.delay(channels, self.layout.sound.rate) } else { 0.0 };
+        let text = if adaptive {
+            "Adaptive keeps the sound of each channel when several are mixed: what would cancel or sound hollow is \
+             lined up first, band by band."
+        } else {
+            "With Adaptive off, channels are only added up, and nothing is delayed."
+        };
+        let all = div().pb(px(12.)).flex().flex_col().gap(px(8.));
+        all.child(setting("Downmix").children(choices))
+            .child(setting("Adaptive").child(drawn_switch(pressable, adaptive)).children(late(delay)))
+            .child(explained(text))
+            .into_any_element()
+    }
+
+    /// How more channels are made.
+    fn upmix(&self, from: Fader, to: usize, channels: usize, cx: &mut Context<Self>) -> AnyElement {
+        let now = self.mix(from, to);
+        let all = [
+            (Mix::Plain, "upmix-off", "Off"),
+            (Mix::Everywhere, "upmix-all", "All speakers"),
+            (Mix::Surround, "upmix-surround", "Surround"),
+        ];
+        let choices: Vec<_> = all
+            .into_iter()
+            .map(|(mix, id, name)| {
+                let press = move |this: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
+                    // the same again would take its levels away
+                    if this.mix(from, to) != mix {
+                        this.set_mix(from, to, mix, cx);
+                    }
+                };
+                self.one_of(id.into(), name, now == mix, press, cx)
+            })
+            .collect();
+        let text = match now {
+            Mix::Surround if channels >= 6 => {
+                "The surround is shared between the sides and the back. Nothing is delayed."
+            }
+            Mix::Surround if channels == 4 => {
+                "Voices and what else is in the middle go to the centre. Channels 3 and 4 are the surround."
+            }
+            Mix::Surround => {
+                "Voices and what else is in the middle go to the centre, and the room around them to the sides and \
+                 back. Nothing is added to the music."
+            }
+            Mix::Everywhere => "The same sound from every speaker, as loud all around. Nothing is delayed.",
+            _ => "Each channel goes to the one with its number. The others are silent.",
+        };
+        let centre = now == Mix::Surround && channels < 6;
+        let rows = div().pb(px(12.)).flex().flex_col().gap(px(8.));
+        rows.child(setting("Upmix").children(choices).children(late(now.delay(channels, self.layout.sound.rate))))
+            .child(explained(text))
+            .children(centre.then(|| self.centre(from, to, cx)))
+            .into_any_element()
+    }
+
+    pub fn set_centre(&mut self, from: Fader, to: usize, percent: f32, cx: &mut Context<Self>) {
+        if let Some(routes) = from.routes(self.session.controls()) {
+            routes.set_centre(to, percent.round().clamp(0.0, 100.0) as u8);
+        }
+        cx.notify();
+    }
+    fn nudge_centre(&mut self, from: Fader, to: usize, by: f32, cx: &mut Context<Self>) {
+        let now = from.routes(self.session.controls()).map_or(0, |r| r.centre(to));
+        self.set_centre(from, to, now as f32 + by, cx);
+    }
+
+    /// How much of the middle the centre gets
+    fn centre(&self, from: Fader, to: usize, cx: &mut Context<Self>) -> Div {
+        let percent = from.routes(self.controls()).map_or(0, |r| r.centre(to));
+        let (at, path) = (percent as f32 / 100.0, CENTRE - KNOB_WIDTH);
+        let (more, less) = (cx.entity().downgrade(), cx.entity().downgrade());
+        let slider = div()
+            .id("centre")
+            .debug_selector(|| "centre".into())
+            .role(Role::Slider)
+            .aria_label("How much of the middle the centre gets, in percent")
+            .aria_numeric_value(percent as f64)
+            .aria_min_numeric_value(0.0)
+            .aria_max_numeric_value(100.0)
+            .on_a11y_action(AccessibleAction::Increment, move |_, _, cx| {
+                let _ = more.update(cx, |this, cx| this.nudge_centre(from, to, 5.0, cx));
+            })
+            .on_a11y_action(AccessibleAction::Decrement, move |_, _, cx| {
+                let _ = less.update(cx, |this, cx| this.nudge_centre(from, to, -5.0, cx));
+            })
+            .focusable()
+            .tab_stop(true)
+            .relative()
+            .flex_none()
+            .w(px(CENTRE))
+            .h(px(16.))
+            .rounded(px(4.))
+            .cursor_pointer()
+            .focus_visible(|s| s.bg(rgb(HIGHLIGHT)))
+            .on_key_down(cx.listener(move |this, e: &KeyDownEvent, _, cx| match e.keystroke.key.as_str() {
+                "right" => this.nudge_centre(from, to, 5.0, cx),
+                "left" => this.nudge_centre(from, to, -5.0, cx),
+                _ => {}
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                    if e.click_count == 2 {
+                        this.drag = None;
+                        return this.set_centre(from, to, Routes::CENTRE as f32, cx);
+                    }
+                    this.hold(Held::Centre(from, to), e.position, [at, 0.0], [path, f32::INFINITY]);
+                    cx.notify();
+                }),
+            )
+            .child(bar(6., 0., CENTRE, 4., TRACK))
+            .child(bar(6., 0., path * at + KNOB_WIDTH / 2.0, 4., SECONDARY))
+            .child(bar(2., path * at, KNOB_WIDTH, KNOB_WIDTH, KNOB));
+        setting("Centre").child(slider).child(div().pl(px(4.)).text_size(px(11.)).child(format!("{percent}%")))
     }
 
     /// The tab, and what's beside its name
@@ -280,15 +505,16 @@ impl Mixer {
             let text = div().px(px(15.)).pb(px(14.)).w(px(260.)).text_size(px(11.)).line_height(px(13.)).child(text);
             return (None, text.text_color(rgb(SECONDARY)).into_any_element());
         };
-        let changed = routes.grid(to).is_some();
+        let mix = routes.mix(to);
+        let changed = routes.grid(to).is_some() || mix != Mix::Plain;
         let reset = self
             .pressable(
                 "matrix-reset".into(),
                 Role::Button,
                 "Reset: each channel to the one with its number".into(),
                 move |this, _, cx| {
-                    from.routes(this.controls()).inspect(|r| r.set_grid(to, None));
-                    cx.notify();
+                    from.routes(this.controls()).inspect(|r| r.set_usual(to));
+                    this.set_mix(from, to, Mix::Plain, cx);
                 },
                 cx,
             )
@@ -329,45 +555,50 @@ impl Mixer {
         let rows = from.strip().map_or(2, |s| self.layout.channels(s));
         let columns = self.layout.channels(Strip::Bus(to));
         let now = from.strip().map_or(Default::default(), |s| self.layout.grid(self.controls(), s, to));
-        let number = |n: usize| div().text_size(px(11.)).child(n.to_string());
-        let heads = (1..=columns).map(|n| number(n).w(px(CELL)).flex().justify_center());
-        let lines: Vec<_> = (0..rows)
+        let how = if let Some(strip) = from.strip().filter(|_| Downmix::fits(rows, columns)) {
+            let set = move |this: &mut Self, levels: Downmix, cx: &mut Context<Self>| {
+                let grid = (levels != Downmix::Film).then(|| levels.grid(rows, columns));
+                from.routes(this.controls()).inspect(|r| r.set_grid(to, grid));
+                cx.notify();
+            };
+            let adaptive = mix == Mix::Adaptive;
+            let switch = move |this: &mut Self, cx: &mut Context<Self>| {
+                this.set_mix(from, to, if adaptive { Mix::Plain } else { Mix::Adaptive }, cx);
+            };
+            let levels = self.layout.downmix(self.controls(), strip, to);
+            Some(self.downmix(levels, adaptive, rows, set, switch, cx))
+        } else {
+            Mix::Surround.fits(rows, columns).then(|| self.upmix(from, to, rows, cx))
+        };
+        let lines: Vec<_> = (0..if mix.is_up() { 1 } else { rows })
             .map(|i| {
-                let side = self.row_side(from, i);
+                if mix.is_up() {
+                    let cells: Vec<_> = (0..columns)
+                        .map(|j| {
+                            self.crossing(from, End::Bus(to), (j, j), now.cell(j, j), colours, cx).into_any_element()
+                        })
+                        .collect();
+                    let side = small("Level").w(px(SIDE - 15.));
+                    let line = div().h(px(STEP.1)).flex().items_center().child(side);
+                    return line.child(div().flex().gap(px(4.)).children(cells));
+                }
+                let side = self.row_side(from, rows, i);
                 let cells: Vec<_> = (0..columns)
                     .map(|j| self.crossing(from, End::Bus(to), (i, j), now.cell(i, j), colours, cx).into_any_element())
                     .collect();
                 div().h(px(STEP.1)).flex().items_center().child(side).child(div().flex().gap(px(4.)).children(cells))
             })
             .collect();
-        let bus = bus.map_or(String::new(), |b| b.1.clone());
         let width = (SIDE + columns as f32 * STEP.0 + 12.).max(200.);
         let content = [
-            div()
-                .px(px(15.))
-                .pb(px(12.))
-                .max_w(px(width.max(360.)))
-                .flex()
-                .flex_wrap()
-                .gap(px(4.))
-                .children(tabs)
+            setting("To")
+                .items_start()
+                .pb(px(8.))
+                .max_w(px(width.max(SIDE + 360.)))
+                .child(div().min_w_0().flex().flex_wrap().gap(px(4.)).children(tabs))
                 .into_any_element(),
-            div()
-                .pl(px(15.))
-                .pr(px(11.))
-                .pb(px(10.))
-                .child(
-                    div()
-                        .pl(px(SIDE - 15.))
-                        .h(px(16.))
-                        .truncate()
-                        .text_size(px(10.))
-                        .text_color(rgb(SECONDARY))
-                        .child(format!("Channels of {bus}")),
-                )
-                .child(div().pl(px(SIDE - 15.)).h(px(18.)).flex().gap(px(4.)).children(heads))
-                .children(lines)
-                .into_any_element(),
+            div().children(how).into_any_element(),
+            div().pl(px(15.)).pr(px(11.)).pb(px(10.)).child(heads(columns)).children(lines).into_any_element(),
         ];
         (Some(reset.into_any_element()), div().children(content).into_any_element())
     }
@@ -509,7 +740,22 @@ impl Mixer {
         let (rows, columns) = (self.layout.channels(Strip::Bus(bus)), slot.channels);
         let now = self.outputs(bus);
         let place = self.layout.bus(bus).map(|b| b.outputs.clone()).unwrap_or_default();
-        let changed = !place.is_empty() || self.controls().buses[bus].outputs.get().is_some();
+        let outputs = &self.controls().buses[bus].outputs;
+        let adaptive = outputs.adaptive();
+        let changed = !place.is_empty() || outputs.get().is_some() || adaptive;
+        let how = Downmix::fits(rows, self.layout.outputs(bus, &slot.using).len()).then(|| {
+            let set = move |this: &mut Self, levels: Downmix, cx: &mut Context<Self>| {
+                let using = &this.status.buses[bus].using;
+                this.layout.set_output_downmix(this.session.controls(), bus, using, levels);
+                cx.notify();
+            };
+            let switch = move |this: &mut Self, cx: &mut Context<Self>| {
+                this.session.set_adaptive(bus, !adaptive);
+                cx.notify();
+            };
+            let levels = self.layout.output_downmix(self.controls(), bus, &slot.using);
+            self.downmix(levels, adaptive, rows, set, switch, cx)
+        });
         let choose = move |channels: Vec<usize>| {
             move |this: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
                 this.problem = this.session.set_bus_outputs(bus, &channels).err();
@@ -517,8 +763,12 @@ impl Mixer {
                 cx.notify();
             }
         };
+        let usual = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+            this.session.set_adaptive(bus, false);
+            choose(vec![])(this, window, cx);
+        };
         let reset = self
-            .pressable("outputs-reset".into(), Role::Button, "Reset: the usual outputs".into(), choose(vec![]), cx)
+            .pressable("outputs-reset".into(), Role::Button, "Reset: the usual outputs".into(), usual, cx)
             .flex_none()
             .rounded(px(3.))
             .text_size(px(11.))
@@ -573,7 +823,7 @@ impl Mixer {
             .collect();
         let title = small("Outputs").text_size(px(10.)).h(px(16.)).pl(px(SIDE - 15.));
         // the numbers of the bus stay where they are
-        let sides = div().flex_none().pt(px(18.)).children((0..rows).map(|i| self.row_side(from, i)));
+        let sides = div().flex_none().pt(px(18.)).children((0..rows).map(|i| self.row_side(from, rows, i)));
         let grid = div()
             .id("outputs-grid")
             .flex_none()
@@ -598,6 +848,7 @@ impl Mixer {
                 .gap(px(4.))
                 .children(chips)
                 .into_any_element(),
+            div().children(how).into_any_element(),
             div()
                 .pl(px(15.))
                 .pr(px(11.))

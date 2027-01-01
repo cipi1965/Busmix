@@ -1,9 +1,10 @@
+use crate::convert::{Converter, Mix, Parts};
 use crate::detour::Detoured;
 use crate::duck::{Ducked, Heard, listen};
 use crate::effects::{Chain, Limiting};
 use crate::grid::{Gains, Grid};
 use crate::insert::{Insert, Inserted};
-use crate::matrix::Crossed;
+use crate::matrix::{Crossed, Fold, Folded};
 use crate::shared::{Drain, Feed, Output, Supply};
 use crate::tap::{Tap, add_part};
 use crate::{
@@ -28,6 +29,8 @@ enum Change {
     Source(usize, Option<(usize, usize, Tap)>),
     Output(usize, Option<Output>),
     Bus(usize, Option<(usize, Tap)>),
+    /// For the way from a strip to a bus, or to a bus's device: as in [`way`]
+    Converter(usize, Option<Box<Converter>>),
     /// Inputs, then buses
     Insert(usize, Option<Box<dyn Insert>>),
     /// Where the sound of those goes out, and where it comes back
@@ -79,6 +82,17 @@ impl Patch {
         let valid = index < TAPS && to.is_none_or(|(output, _)| output < OUTPUTS);
         self.send(valid, Change::Bus(index, to))
     }
+    /// Gives the way from a strip to a bus what it needs to make other channels, or takes that back: inputs come first,
+    /// then buses. Without a bus, it's the way from a bus to its device. To be taken back only when it isn't in use.
+    pub fn converter(
+        &mut self,
+        strip: usize,
+        bus: Option<usize>,
+        converter: Option<Box<Converter>>,
+    ) -> Result<(), PatchError> {
+        let valid = strip < STRIPS && bus.map_or(strip >= INPUTS, |b| b < BUSES);
+        self.send(valid, Change::Converter(way(strip, bus), converter))
+    }
     /// Sets what an input's sound goes through, after its effects. Not while it has more than 2 channels.
     pub fn input_insert(&mut self, index: usize, insert: Option<Box<dyn Insert>>) -> Result<(), PatchError> {
         self.send(index < INPUTS, Change::Insert(index, insert))
@@ -109,6 +123,11 @@ impl Patch {
     pub fn collect(&mut self) -> Option<Disconnected> {
         self.returned.pop().ok().map(Disconnected)
     }
+}
+
+/// Which one this is of all ways from strips to buses and devices
+fn way(strip: usize, bus: Option<usize>) -> usize {
+    strip * (BUSES + 1) + bus.unwrap_or(BUSES)
 }
 
 /// A buffer for each pair of a strip
@@ -143,6 +162,11 @@ pub struct Engine {
     taps: Box<[Option<(usize, Tap)>]>,
     /// The matrix of each bus's first output
     crossed: Box<[Crossed]>,
+    folded: Box<[Folded]>,
+    /// As in [`way`]
+    converters: Box<[Option<Box<Converter>>]>,
+    /// What those make
+    wide: Box<Wide>,
     rate: u32,
     smoothing: f32,
     gains: Gains,
@@ -168,6 +192,7 @@ struct Strip {
     sounding: u64,
     /// For each bus
     sends: Box<[Mixed]>,
+    mixes: [Mix; BUSES],
 }
 
 impl Strip {
@@ -179,13 +204,19 @@ impl Strip {
 }
 
 pub fn engine(rate: u32, controls: Arc<Controls>) -> (Engine, Patch) {
-    const CHANGES: usize = 2 * (FEEDS + SOURCES + INPUTS + OUTPUTS + TAPS + BUSES + 2 * STRIPS);
+    const CHANGES: usize = 2 * (FEEDS + SOURCES + INPUTS + OUTPUTS + TAPS + BUSES + 3 * STRIPS);
     let (change, changes) = rtrb::RingBuffer::new(CHANGES);
     // room for everything that can be on its way back
     let (returned, collect) = rtrb::RingBuffer::new(2 * CHANGES);
     // only what's used of them takes memory
     let block = |pairs| -> Box<[Frame]> { vec![[0.0; 2]; MAX_BLOCK * pairs].into() };
-    let strip = || Strip { insert: Inserted::default(), pairs: 0, sounding: 0, sends: silent_sends() };
+    let strip = || Strip {
+        insert: Inserted::default(),
+        pairs: 0,
+        sounding: 0,
+        sends: silent_sends(),
+        mixes: [Mix::Plain; BUSES],
+    };
     let engine = Engine {
         controls,
         changes,
@@ -205,6 +236,9 @@ pub fn engine(rate: u32, controls: Arc<Controls>) -> (Engine, Patch) {
         outputs: (0..OUTPUTS).map(|_| None).collect(),
         taps: vec![None; TAPS].into(),
         crossed: (0..BUSES).map(|_| Crossed::new()).collect(),
+        folded: (0..BUSES).map(|_| Folded::new()).collect(),
+        converters: (0..STRIPS * (BUSES + 1)).map(|_| None).collect(),
+        wide: Box::new(std::array::from_fn(|_| block(1))),
         rate,
         smoothing: 1.0 - (-(RAMP as f32) / (RAMP_SECONDS * rate as f32)).exp(),
         gains: Gains::new(),
@@ -286,6 +320,7 @@ impl Engine {
                     }
                     Change::Bus(i, std::mem::replace(&mut self.taps[i], new))
                 }
+                Change::Converter(i, new) => Change::Converter(i, std::mem::replace(&mut self.converters[i], new)),
                 Change::Insert(i, new) => Change::Insert(i, self.strips[i].insert.replace(new)),
                 Change::Out(i, new) => Change::Out(i, std::mem::replace(&mut self.outs[i], new)),
                 Change::Back(i, new) => {
@@ -445,9 +480,19 @@ impl Engine {
             }
             for bus in bits((strip.routes.bits() | state.sounding) & open) {
                 let to = &mut self.mix[bus][..controls.buses[bus].width.pairs()];
-                let grid = grid(&strip.routes, bus, input.len(), to.len());
-                let target = gain * strip.routes.target(bus);
+                let mut target = gain * strip.routes.target(bus);
                 let mixed = &mut state.sends[bus];
+                let converter = self.converters[way(i, Some(bus))].as_deref_mut();
+                let now = (&mut state.mixes[bus], &*mixed, &self.gains);
+                let (input, grid) = convert(
+                    now,
+                    converter,
+                    (&strip.routes, bus),
+                    &mut target,
+                    input,
+                    &mut self.wide[..to.len()],
+                    frames,
+                );
                 let mut send = |target, part| send(mixed, &grid, &self.gains, target, self.smoothing, input, to, part);
                 let sounds = match ducks.filter(|_| ducking.acts_on(bus)) {
                     Some(ducks) => (0..frames)
@@ -578,17 +623,12 @@ impl Engine {
             let mixed = &mut state.sends[to];
             if left & 1 << to != 0 {
                 let out = &mut self.mix[to][..self.controls.buses[to].width.pairs()];
-                let grid = grid(&bus.routes, to, mix.len(), out.len());
-                sounds = send(
-                    mixed,
-                    &grid,
-                    &self.gains,
-                    bus.routes.target(to) * device,
-                    self.smoothing,
-                    mix,
-                    out,
-                    0..frames,
-                );
+                let mut target = bus.routes.target(to) * device;
+                let converter = self.converters[way(INPUTS + b, Some(to))].as_deref_mut();
+                let now = (&mut state.mixes[to], &*mixed, &self.gains);
+                let (mix, grid) =
+                    convert(now, converter, (&bus.routes, to), &mut target, mix, &mut self.wide[..out.len()], frames);
+                sounds = send(mixed, &grid, &self.gains, target, self.smoothing, mix, out, 0..frames);
             } else {
                 *mixed = Default::default();
             }
@@ -603,11 +643,24 @@ impl Engine {
         for (i, tap) in self.taps.iter().enumerate() {
             let Some((_, tap)) = tap.as_ref().filter(|t| t.0 == output) else { continue };
             let b = i % BUSES;
-            let mix = &self.mix[b];
+            let mut mix = &self.mix[b][..];
             if i < BUSES {
                 let how = (tap, &self.gains, self.smoothing);
-                let mix = &mix[..self.controls.buses[b].width.pairs()];
-                if let Some(ours) = self.crossed[b].run(&self.controls.buses[b].outputs, how, mix, out, pairs) {
+                mix = &mix[..self.controls.buses[b].width.pairs()];
+                let outputs = &self.controls.buses[b].outputs;
+                let converter = self.converters[way(INPUTS + b, None)].as_deref_mut();
+                let wide = &mut self.wide[..];
+                match self.folded[b].run(outputs, how, converter, mix, wide, out, pairs) {
+                    Fold::Usual => {}
+                    Fold::Fading => mix = &self.wide[..mix.len()],
+                    Fold::Done(ours) => {
+                        used |= ours;
+                        // when it's that one's turn, nothing is heard yet
+                        self.crossed[b].restart();
+                        continue;
+                    }
+                }
+                if let Some(ours) = self.crossed[b].run(outputs, how, mix, out, pairs) {
                     used |= ours;
                     continue;
                 }
@@ -634,6 +687,56 @@ impl Engine {
         }
         used
     }
+}
+
+/// What a strip sends to a bus: its own channels, or others made of them. From one to the other it's silent for a moment.
+/// `now` is what it does now, and how much of that is heard.
+fn convert<'a>(
+    (now, mixed, gains): (&mut Mix, &Mixed, &Gains),
+    converter: Option<&mut Converter>,
+    (routes, bus): (&crate::Routes, usize),
+    target: &mut f32,
+    input: &'a [Box<[Frame]>],
+    wide: &'a mut [Box<[Frame]>],
+    frames: usize,
+) -> (&'a [Box<[Frame]>], Grid) {
+    let (from, to) = (input.len(), wide.len());
+    let wanted = Some(routes.mix(bus)).filter(|m| converter.is_some() && m.fits(2 * from, 2 * to)).unwrap_or_default();
+    if *now == Mix::Plain && wanted == Mix::Plain {
+        return (input, grid(routes, bus, from, to));
+    }
+    let silent = mixed.iter().flatten().all(|gain| *gain == 0.0);
+    if silent {
+        *now = wanted;
+    }
+    if *now != wanted {
+        *target = 0.0;
+    }
+    let Some(converter) = converter.filter(|_| *now != Mix::Plain) else {
+        // it's gone only when nobody wanted it for a while
+        *now = Mix::Plain;
+        return (input, grid(routes, bus, from, to));
+    };
+    let own = routes.grid(bus);
+    let levels = match *now {
+        Mix::Adaptive => Grid::usual(2 * to, 2 * to),
+        now => own.unwrap_or_else(|| now.grid(2 * from, 2 * to)),
+    };
+    if silent && *target == 0.0 {
+        return (wide, levels);
+    }
+    if silent {
+        converter.start(*now, 2 * from, 2 * to);
+    }
+    let mut parts: Parts = [[0.0; CHANNELS]; CHANNELS];
+    if *now == Mix::Adaptive {
+        let grid = grid(routes, bus, from, to);
+        for (i, row) in parts.iter_mut().enumerate().take(2 * from) {
+            row.iter_mut().enumerate().take(2 * to).for_each(|(j, gain)| *gain = gains.of(grid.byte(i, j)));
+        }
+    }
+    converter.run(&parts, routes.centre(bus) as f32 / 100.0, input, wide, frames);
+    (wide, levels)
 }
 
 fn grid(routes: &crate::Routes, bus: usize, from: usize, to: usize) -> Grid {

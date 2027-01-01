@@ -82,7 +82,53 @@ fn cost(inputs: usize, buses: usize, channels: usize, effects: bool, bands: bool
     (0..5).map(|_| run(4)).fold(f64::MAX, f64::min)
 }
 
+/// The same for ways between strips with so many channels, for each of them
+fn cost_of(mix: Mix, from: usize, to: usize) -> f64 {
+    const WAYS: usize = 4;
+    let run = |mix: Mix| {
+        let controls = Arc::new(Controls::default());
+        let (mut engine, mut patch) = engine(RATE, controls.clone());
+        controls.open_bus(0);
+        controls.buses[0].width.set(to);
+        patch.bus(0, Some((0, Tap::to_device(to, &(0..to).collect::<Vec<_>>())))).unwrap();
+        let (mut tx, rx) = link_wide(RATE, RATE, from / 2);
+        patch.feed(0, Some(rx)).unwrap();
+        for i in 0..WAYS {
+            patch.source(i, Some((i, 0, Tap::from_device(&(0..from).collect::<Vec<_>>(), from)))).unwrap();
+            controls.inputs[i].width.set(from);
+            controls.inputs[i].routes.set_mix(0, mix);
+            controls.inputs[i].route(0, true);
+            patch.converter(i, Some(0), Some(Box::new(Converter::new(RATE)))).unwrap();
+        }
+        let mut out = vec![[0.0; 2]; BLOCK * to / 2];
+        let (mut now, mut best) = (0, f64::MAX);
+        for _ in 0..5 {
+            let mut spent = 0.0;
+            for n in 0..2 * RATE as usize / BLOCK {
+                now += BLOCK as u64 * 1_000_000_000 / RATE as u64;
+                tx.push((0..BLOCK * from / 2).map(|i| [((n * 7919 + i * i) as f32 * 0.05).sin() * 0.3; 2]), now);
+                let started = Instant::now();
+                engine.render(Some(0), &mut out, to / 2, now);
+                spent += started.elapsed().as_secs_f64();
+            }
+            best = best.min(spent / 2.0 * 100.0);
+        }
+        best
+    };
+    (run(mix) - run(Mix::Plain)) / WAYS as f64
+}
+
 fn main() {
+    for (mix, from, to) in [
+        (Mix::Adaptive, 6, 2),
+        (Mix::Adaptive, 8, 2),
+        (Mix::Everywhere, 2, 8),
+        (Mix::Surround, 2, 6),
+        (Mix::Surround, 2, 8),
+        (Mix::Surround, 6, 8),
+    ] {
+        println!("{mix:?}, {from} to {to} channels: {:.2} % more", cost_of(mix, from, to));
+    }
     for (inputs, buses, channels) in [(4, 3, 2), (16, 8, 2), (4, 3, 8)] {
         for (effects, bands, with) in [
             (false, false, "without effects"),

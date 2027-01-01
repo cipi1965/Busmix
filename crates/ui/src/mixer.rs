@@ -128,6 +128,8 @@ pub enum Held {
     Plugin(u64),
     /// The delay of a source that's a VBAN stream
     Delay(usize),
+    /// How much of the middle the centre gets, on the way from a strip to a bus
+    Centre(Fader, usize),
 }
 
 pub struct Drag {
@@ -1020,6 +1022,7 @@ impl Mixer {
             Held::Plugin(key) => self.session.move_plugin(key, (-up).round().max(0.0) as usize),
             Held::Point(strip, band) => band.move_to(strip.effects(self.controls()), across, up),
             Held::Delay(source) => self.drag_delay(source, across),
+            Held::Centre(from, to) => self.set_centre(from, to, 100.0 * across, cx),
         }
         cx.notify();
     }
@@ -2254,6 +2257,75 @@ mod tests {
         assert_eq!((config(&view, cx).inputs[0].channels, kept(cx)), (2, 0));
         cx.simulate_keystrokes("escape");
         assert!(cx.debug_bounds("channels-bus-0").is_none(), "nothing is known of a device that isn't there");
+    }
+
+    #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "GPUI knows where things are only in debug builds")]
+    fn channels_become_more_and_fewer(cx: &mut TestAppContext) {
+        use busmix_io::{
+            Way,
+            engine::{Downmix, Mix},
+        };
+        let (view, main) = open(None, cx);
+        let tone = Fader::Input(0);
+        read(&view, main, |m| {
+            m.session.set_channels(Strip::Bus(1), 6).unwrap();
+            m.session.set_channels(Strip::Bus(2), 6).unwrap();
+        });
+        view.update(main, |m, cx| {
+            m.update();
+            cx.notify();
+        });
+        let cx = &mut tab(&view, main, "options-input-0", "tab-matrix");
+        let kept = |cx: &mut VisualTestContext| config(&view, cx).inputs[0].clone();
+        assert!(cx.debug_bounds("cell-2-1").is_some() && cx.debug_bounds("downmix-film").is_none());
+        click(cx, "upmix-all");
+        assert_eq!(kept(cx).mixes["a"].to, Way::Everywhere);
+        assert!(cx.debug_bounds("centre").is_none());
+        click(cx, "upmix-surround");
+        // a level for each speaker, and no more crossings
+        assert!(cx.debug_bounds("cell-6-6").is_some() && cx.debug_bounds("cell-2-1").is_none());
+        let centre = |cx: &mut VisualTestContext| read(&view, cx, |m| m.controls().inputs[0].routes.centre(1));
+        assert_eq!(centre(cx), 70);
+        let at = cx.debug_bounds("centre").unwrap().center();
+        cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(point(at.x - px(79.), at.y), MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(point(at.x - px(79.), at.y), MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(centre(cx), 20);
+        cx.simulate_keystrokes("right");
+        assert_eq!(centre(cx), 25);
+        click(cx, "cell-4-4");
+        assert_eq!(kept(cx).grids["a"][3], Crossing(4, 4, -10.0));
+        // the one that's chosen already changes nothing
+        click(cx, "upmix-surround");
+        assert_eq!(kept(cx).grids.len(), 1);
+        click(cx, "matrix-reset");
+        assert!(kept(cx).mixes.is_empty() && kept(cx).grids.is_empty() && centre(cx) == 70);
+
+        read(&view, cx, |m| {
+            m.session.set_channels(Strip::Input(0), 6).unwrap();
+            m.session.set_channels(Strip::Bus(1), 2).unwrap();
+        });
+        view.update(cx, |m, cx| {
+            m.update();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("upmix-all").is_none());
+        let levels =
+            |cx: &mut VisualTestContext| read(&view, cx, |m| m.layout.downmix(m.controls(), Strip::Input(0), 1));
+        assert_eq!(levels(cx), Some(Downmix::Film));
+        click(cx, "downmix-voices");
+        click(cx, "adaptive");
+        assert_eq!((levels(cx), kept(cx).mixes["a"].to), (Some(Downmix::ClearVoices), Way::Adaptive));
+        click(cx, "cell-1-2");
+        assert_eq!(levels(cx), None);
+        click(cx, "adaptive");
+        assert_eq!(read(&view, cx, |m| m.mix(tone, 1)), Mix::Plain);
+        assert_eq!(kept(cx).grids.len(), 1, "levels by hand stay");
+        click(cx, "downmix-film");
+        assert!(kept(cx).grids.is_empty());
     }
 
     #[gpui::test]

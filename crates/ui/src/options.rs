@@ -6,7 +6,7 @@ use crate::look::*;
 use crate::mixer::{Fader, List, Menu, Mixer};
 use crate::plugins::Picker;
 use busmix_io::Strip;
-use busmix_io::engine::Level;
+use busmix_io::engine::{Level, Mix};
 use gpui::{
     AnyElement, App, Bounds, Context, Div, Entity, MouseButton, MouseDownEvent, Role, Stateful, TitlebarOptions,
     Toggled, Window, WindowBounds, WindowOptions, deferred, div, point, prelude::*, px, rgb, size,
@@ -67,7 +67,9 @@ impl Mixer {
             }
         }
         let routes = fader.routes(controls);
-        let on = routes.is_some_and(|r| self.layout.buses.iter().any(|b| r.grid(b.index).is_some()));
+        let on = routes.is_some_and(|r| {
+            self.layout.buses.iter().any(|b| r.grid(b.index).is_some() || r.mix(b.index) != Mix::Plain)
+        });
         let panel = List::Matrix(fader);
         uses.push(Use { id: "matrix", short: "Matrix", name: "Changed channels", panel, on, wrong: false });
         uses

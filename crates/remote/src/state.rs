@@ -3,7 +3,8 @@
 use busmix_io::Strip as Of;
 use busmix_io::engine::{Controls, Level};
 use busmix_io::{
-    BusPlace, Condition, Crossing, From, InputPlace, Layout, PluginPlace, Session, SlotStatus, SourcePlace, crossings,
+    BusPlace, Condition, Conversion, Crossing, From, InputPlace, Layout, PluginPlace, Session, SlotStatus, SourcePlace,
+    crossings,
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -55,6 +56,9 @@ pub struct Send {
     /// Which channels go where. Not there if that's 1 to 1 and 2 to 2, and there are no others.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub crossings: Option<Vec<Crossing>>,
+    /// How they become more or fewer, if they aren't only added up. With more, the crossings are the speakers' levels.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conversion: Option<Conversion>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -241,7 +245,7 @@ fn sends(layout: &Layout, controls: &Controls, from: Of) -> BTreeMap<String, Sen
         };
         let plain = layout.channels(from) == 2 && b.channels == 2 && routes.grid(b.index).is_none();
         let crossings = (!plain).then(|| crossings(&layout.grid(controls, from, b.index)));
-        Send { on, level: round(routes.db(b.index)), crossings }
+        Send { on, level: round(routes.db(b.index)), crossings, conversion: Conversion::of(routes, b.index) }
     };
     others.map(|b| (bus_id(b), send(b))).collect()
 }

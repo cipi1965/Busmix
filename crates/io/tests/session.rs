@@ -1,6 +1,6 @@
 //! Sessions with devices that come and go. Everything played is silent.
 
-use busmix_io::engine::{Cell, Grid, Matrix};
+use busmix_io::engine::{Cell, Downmix, Grid, Matrix, Mix};
 use busmix_io::{Bus, Config, Crossing, From, Goes, Input, Session, SlotStatus, Sound, Source, Strip, new_id};
 use std::time::{Duration, Instant};
 
@@ -227,6 +227,76 @@ fn strips_get_wider_and_grids_change() {
         peaks(0)[..2] == [1.0, 1.0] && s.status().sources[source].problem.is_none()
     });
     assert_eq!(session.status().sources[source].opened, 1, "it ran all the time");
+}
+
+#[test]
+fn stereo_becomes_surround_and_back() {
+    let session = Session::start(&setup(&[TONE], &["channels = 6\nto = [\"b1\"]", "device = \"busmix-none\""]), None);
+    let session = session.unwrap();
+    let c = session.controls().clone();
+    let peaks = |bus: usize| {
+        c.buses[bus].level.take_peaks();
+        std::thread::sleep(Duration::from_millis(50));
+        c.buses[bus].level.take_peaks().map(|p| (p / LEVEL * 10.0).round() / 10.0)
+    };
+    let (tone, wide) = (Strip::Input(0), Strip::Bus(0));
+    until(&session, "only the front has it", |_| peaks(0) == [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    // the tone is in the middle: all of it is in the centre, 3 dB louder than each side was
+    session.set_mix(tone, 0, Mix::Surround).unwrap();
+    c.inputs[0].routes.set_centre(0, 100);
+    until(&session, "the centre has it", |_| peaks(0) == [0.0, 0.0, 1.4, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    until(&session, "and both sides have it again", |_| peaks(1)[..3] == [1.0, 1.0, 0.0]);
+    session.set_mix(wide, 1, Mix::Adaptive).unwrap();
+    until(&session, "so they have", |_| peaks(1)[..3] == [1.0, 1.0, 0.0]);
+    assert!(session.set_mix(tone, 1, Mix::Surround).is_err() && session.set_mix(wide, 1, Mix::Surround).is_err());
+
+    // a level that's as at first isn't kept
+    let set = |db| session.layout().set_cell(&c, tone, 0, (2, 2), Cell { on: true, db });
+    set(-6.0);
+    session.set_adaptive(1, true);
+    let saved = session.config();
+    assert_eq!(saved.inputs[0].grids["b0"].len(), 5);
+    assert_eq!((saved.inputs[0].mixes.len(), saved.buses[0].mixes.len(), saved.buses[1].adaptive), (1, 1, true));
+    assert_eq!(Config::parse(&toml::to_string(&saved).unwrap()).unwrap(), saved);
+    let again = Session::start(&saved, None).unwrap();
+    assert_eq!(again.config(), saved);
+    drop(again);
+    set(0.0);
+    assert!(session.config().inputs[0].grids.is_empty());
+    let copy = session.duplicate_bus(0).unwrap();
+    let routes = &c.inputs[0].routes;
+    assert_eq!((routes.mix(copy), routes.centre(copy)), (Mix::Surround, 100));
+
+    // another rate, and it's still there
+    session.set_sound(Sound { rate: 96_000, buffer: 256 }).unwrap();
+    until(&session, "at the new rate too", |_| peaks(0) == [0.0, 0.0, 1.4, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    session.set_mix(tone, 0, Mix::Plain).unwrap();
+    until(&session, "as before", |_| peaks(0) == [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    // with other channels there's nothing of it
+    session.set_channels(Strip::Bus(copy), 2).unwrap();
+    assert_eq!((routes.mix(copy), routes.centre(copy)), (Mix::Plain, 70));
+}
+
+#[test]
+fn levels_for_fewer_channels_can_be_chosen() {
+    let device = "channels = 6\ndevice = \"busmix-none\"";
+    let session = Session::start(&setup(&[TONE], &[device, ""]), None).unwrap();
+    session.set_channels(Strip::Input(0), 6).unwrap();
+    let (c, layout) = (session.controls().clone(), session.layout());
+    let (film, two) = (Strip::Input(0), &[1, 2][..]);
+    assert_eq!(layout.downmix(&c, film, 1), Some(Downmix::Film));
+    c.inputs[0].routes.set_grid(1, Some(Downmix::Standard.grid(6, 2)));
+    assert_eq!(layout.downmix(&c, film, 1), Some(Downmix::Standard));
+    layout.set_cell(&c, film, 1, (0, 1), Cell { on: true, db: -20.0 });
+    assert_eq!(layout.downmix(&c, film, 1), None);
+
+    for levels in [Downmix::Standard, Downmix::ClearVoices, Downmix::Film] {
+        layout.set_output_downmix(&c, 0, two, levels);
+        assert_eq!(layout.output_downmix(&c, 0, two), Some(levels));
+    }
+    assert!(c.buses[0].outputs.get().is_none(), "the usual one is no matrix at all");
+    layout.set_output_cell(&c, 0, two, (0, 1), Cell { on: true, db: -20.0 });
+    assert_eq!(layout.output_downmix(&c, 0, two), None);
 }
 
 #[test]

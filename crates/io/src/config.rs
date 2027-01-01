@@ -1,5 +1,5 @@
 use crate::{Compressor, Ducking, Equalizer, Gate, Limiter, NoiseRemoval, Result, Shape, old, vban};
-use busmix_engine::{BUSES, CHANNELS, Cell, Grid, INPUTS, Level, Matrix, SOURCES};
+use busmix_engine::{BUSES, CHANNELS, Cell, Grid, INPUTS, Level, Matrix, Mix, Routes, SOURCES};
 use busmix_plugin_link::Kind;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -160,6 +160,54 @@ pub(crate) fn grid(crossings: &[Crossing]) -> Grid {
     grid
 }
 
+/// How a strip's channels become those of a bus.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Conversion {
+    pub to: Way,
+    /// For surround, how much of the middle the centre gets, in percent
+    #[serde(default = "usual_centre", skip_serializing_if = "is_usual_centre")]
+    pub centre: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Way {
+    /// Fewer channels, where nothing cancels itself
+    Adaptive,
+    /// The same from every speaker
+    Everywhere,
+    /// The middle in the centre, and the room behind
+    Surround,
+}
+
+fn usual_centre() -> u8 {
+    Routes::CENTRE
+}
+fn is_usual_centre(centre: &u8) -> bool {
+    *centre == Routes::CENTRE
+}
+
+impl Conversion {
+    /// None if they're only added up
+    pub fn of(routes: &Routes, bus: usize) -> Option<Self> {
+        let to = match routes.mix(bus) {
+            Mix::Plain => return None,
+            Mix::Adaptive => Way::Adaptive,
+            Mix::Everywhere => Way::Everywhere,
+            Mix::Surround => Way::Surround,
+        };
+        Some(Self { to, centre: routes.centre(bus) })
+    }
+    pub(crate) fn mix(self) -> Mix {
+        match self.to {
+            Way::Adaptive => Mix::Adaptive,
+            Way::Everywhere => Mix::Everywhere,
+            Way::Surround => Mix::Surround,
+        }
+    }
+}
+
 /// The same for the device of a bus
 pub(crate) fn matrix(crossings: &[Crossing]) -> Matrix {
     let mut matrix = Matrix::default();
@@ -257,6 +305,10 @@ pub struct Input {
     /// Which of its channels go to which of theirs, where that's not as usual, by their IDs. Others are off.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub grids: BTreeMap<String, Vec<Crossing>>,
+    /// How they become more or fewer channels, if they aren't only added up. Then the grid of more channels has the
+    /// level of each, from its number to the same.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mixes: BTreeMap<String, Conversion>,
     /// Its effects, in the order the sound goes through them
     #[serde(default, skip_serializing_if = "is_default")]
     pub noise: NoiseRemoval,
@@ -291,6 +343,7 @@ impl Input {
             to: vec![],
             levels: BTreeMap::new(),
             grids: BTreeMap::new(),
+            mixes: BTreeMap::new(),
             noise: NoiseRemoval::default(),
             gate: Gate::default(),
             equalizer: Equalizer::default(),
@@ -325,6 +378,9 @@ pub struct Bus {
     /// Instead of that, which of its channels go to which of the device's. Others are off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matrix: Option<Vec<Crossing>>,
+    /// Whether nothing cancels itself when a device gets fewer channels
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub adaptive: bool,
     /// Whether applications see a virtual bus as a microphone with its name
     #[serde(default, skip_serializing_if = "is_default")]
     pub microphone: bool,
@@ -353,6 +409,10 @@ pub struct Bus {
     /// Which of its channels go to which of theirs, where that's not as usual, by their IDs. Others are off.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub grids: BTreeMap<String, Vec<Crossing>>,
+    /// How they become more or fewer channels, if they aren't only added up. Then the grid of more channels has the
+    /// level of each, from its number to the same.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mixes: BTreeMap<String, Conversion>,
     /// Its effects, in the order the sound goes through them. The limiter comes last, after the plugins and the fader.
     #[serde(default, skip_serializing_if = "is_default")]
     pub noise: NoiseRemoval,
@@ -382,6 +442,7 @@ impl Bus {
             device: None,
             outputs: vec![],
             matrix: None,
+            adaptive: false,
             microphone: false,
             daw: false,
             sendspin: false,
@@ -392,6 +453,7 @@ impl Bus {
             to: vec![],
             levels: BTreeMap::new(),
             grids: BTreeMap::new(),
+            mixes: BTreeMap::new(),
             noise: NoiseRemoval::default(),
             equalizer: Equalizer::default(),
             compressor: Compressor::default(),
@@ -638,12 +700,24 @@ impl Config {
         self.buses.iter().try_for_each(|b| check_chosen(&b.outputs, b.channels).and_then(|()| check_matrix(b)))?;
         let places: HashMap<&str, usize> = self.buses.iter().enumerate().map(|(i, b)| (b.id.as_str(), i)).collect();
         let place = |id: &String| places.get(id.as_str()).copied().ok_or(format!("there is no bus with the ID {id}"));
-        let grids = self.inputs.iter().map(|i| (&i.name, i.channels, &i.grids));
-        for (name, channels, grids) in grids.chain(self.buses.iter().map(|b| (&b.name, b.channels, &b.grids))) {
+        let strips = self.inputs.iter().map(|i| (&i.name, i.channels, &i.grids, &i.mixes));
+        let strips = strips.chain(self.buses.iter().map(|b| (&b.name, b.channels, &b.grids, &b.mixes)));
+        for (name, channels, grids, mixes) in strips {
+            for (id, conversion) in mixes {
+                let bus = &self.buses[place(id)?];
+                if !conversion.mix().fits(channels, bus.channels) {
+                    let widths = format!("{channels} channels can't become {}", bus.channels);
+                    return Err(format!("{name} to {}: {widths} in that way", bus.name));
+                }
+                if conversion.centre > 100 {
+                    return Err(format!("{name} to {}: centre is 0 to 100", bus.name));
+                }
+            }
             for (id, crossings) in grids {
                 let bus = &self.buses[place(id)?];
+                let levels = mixes.get(id).is_some_and(|m| m.mix().is_up());
                 let fits = |Crossing(from, to, db): &Crossing| {
-                    (1..=channels).contains(from)
+                    (if levels { from == to } else { (1..=channels).contains(from) })
                         && (1..=bus.channels).contains(to)
                         && (Level::MIN_DB..=0.0).contains(db)
                 };

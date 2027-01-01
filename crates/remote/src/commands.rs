@@ -150,7 +150,7 @@ impl Spot {
     }
 }
 
-fn find(set: &Set, layout: &Layout) -> Result<Spot> {
+fn find(set: &Set, layout: &Layout, controls: &Controls) -> Result<Spot> {
     let bus = |id: &str| {
         let bus = layout.buses.iter().find(|b| bus_id(b) == id);
         bus.ok_or_else(|| format!("there is no bus with the ID {id}"))
@@ -182,6 +182,13 @@ fn find(set: &Set, layout: &Layout) -> Result<Spot> {
                 None => Ok(Spot::Send(side, to)),
                 Some([i, j]) => {
                     let widths = (layout.channels(side), layout.channels(Side::Bus(to)));
+                    if side.routes(controls).mix(to).is_up() {
+                        // each speaker has a level, whatever it's made of
+                        if i != j || !(1..=widths.1).contains(&i) {
+                            return Err(format!("its speakers have levels from 1, 1 to {0}, {0}", widths.1));
+                        }
+                        return Ok(Spot::Crossing(side, to, (i - 1, j - 1)));
+                    }
                     if !(1..=widths.0).contains(&i) || !(1..=widths.1).contains(&j) {
                         return Err(format!(
                             "these have {} and {} channels, so there's no crossing {i}, {j}",
@@ -238,7 +245,7 @@ impl Fades {
         }
         let (layout, controls) = (session.layout(), session.controls());
         fades.retain_mut(|f| {
-            let here = find(&f.what, &layout) == Ok(f.spot) && f.spot.strips(&layout) == f.strips;
+            let here = find(&f.what, &layout, controls) == Ok(f.spot) && f.spot.strips(&layout) == f.strips;
             if !here || f.spot.db(&layout, controls).is_none_or(|now| (now - f.last).abs() > 0.02) {
                 return false;
             }
@@ -252,7 +259,7 @@ impl Fades {
 
 pub fn set(set: &Set, session: &Session, fades: &Fades) -> Result<()> {
     let (layout, controls) = (session.layout(), session.controls());
-    let spot = find(set, &layout)?;
+    let spot = find(set, &layout, controls)?;
     let has_level = !matches!(spot, Spot::Effect(..) | Spot::Plugin(..));
     let allowed = |given: bool, can: bool, what: &str| {
         if given && !can { Err(format!("this has no {what}")) } else { Ok(()) }

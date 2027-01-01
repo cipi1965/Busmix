@@ -1,7 +1,7 @@
 //! Runs a mixer: opens what the configuration names, and reopens whatever fails or comes back.
 
 use crate::catalog::{Catalog, Found};
-use crate::config::{self, Bus, Config, Crossing, Faders, From, Input, Sound, Source, check_name, new_id};
+use crate::config::{self, Bus, Config, Conversion, Crossing, Faders, From, Input, Sound, Source, check_name, new_id};
 use crate::files::{self, Only};
 use crate::plugins::{Event, Manager, PluginPlace, PluginStatus, Strip};
 use crate::stream::{Activity, InputFn, OutputFn, Shape, Stream};
@@ -11,11 +11,11 @@ use crate::{
 };
 use busmix_daw_link::{Name, Server};
 use busmix_engine::{
-    BUSES, Cell, Controls, Effects, Engine, Grid, INPUTS, LinkStats, Master, Matrix, Patch, Routes, SOURCES, STRIPS,
-    Tap, direct, engine, link_wide,
+    BUSES, Cell, Controls, Converter, Downmix, Effects, Engine, Grid, INPUTS, LinkStats, Master, Matrix, Mix, Patch,
+    Routes, SOURCES, STRIPS, Tap, direct, engine, link_wide,
 };
 use busmix_sendspin::Role;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
@@ -237,14 +237,42 @@ impl Layout {
 
     /// How a strip's channels go into those of a bus now.
     pub fn grid(&self, controls: &Controls, from: Strip, to: usize) -> Grid {
-        let usual = Grid::usual(self.channels(from), self.channels(Strip::Bus(to)));
-        from.routes(controls).grid(to).unwrap_or(usual)
+        from.routes(controls).grid(to).unwrap_or_else(|| self.usual_grid(controls, from, to))
+    }
+    fn usual_grid(&self, controls: &Controls, from: Strip, to: usize) -> Grid {
+        from.routes(controls).mix(to).grid(self.channels(from), self.channels(Strip::Bus(to)))
+    }
+    /// Which levels for fewer channels it has, if it's one of those
+    pub fn downmix(&self, controls: &Controls, from: Strip, to: usize) -> Option<Downmix> {
+        let (now, widths) = (self.grid(controls, from, to), (self.channels(from), self.channels(Strip::Bus(to))));
+        let same = |d: &Downmix| config::crossings(&d.grid(widths.0, widths.1)) == config::crossings(&now);
+        Downmix::ALL.into_iter().find(same)
+    }
+    /// The same for a bus and its device
+    pub fn output_downmix(&self, controls: &Controls, bus: usize, usual: &[usize]) -> Option<Downmix> {
+        let now = self.matrix(controls, bus, usual);
+        Downmix::ALL.into_iter().find(|d| self.output_levels(bus, usual, *d).sounds_like(&now))
+    }
+    /// The outputs of a bus that nobody has changed by hand, counted from 1
+    pub fn outputs<'a>(&'a self, bus: usize, usual: &'a [usize]) -> &'a [usize] {
+        self.bus(bus).map(|b| &b.outputs[..]).filter(|o| !o.is_empty()).unwrap_or(usual)
+    }
+    fn output_levels(&self, bus: usize, usual: &[usize], levels: Downmix) -> Matrix {
+        if levels == Downmix::Film {
+            return self.usual_matrix(bus, usual);
+        }
+        let outputs: Vec<_> = self.outputs(bus, usual).iter().map(|c| c - 1).collect();
+        Matrix::of(&levels.grid(self.channels(Strip::Bus(bus)), outputs.len()), &outputs)
+    }
+    pub fn set_output_downmix(&self, controls: &Controls, bus: usize, usual: &[usize], levels: Downmix) {
+        let matrix = (levels != Downmix::Film).then(|| self.output_levels(bus, usual, levels));
+        controls.buses[bus].outputs.set(matrix);
     }
     /// Changes a crossing, with both channels counted from 0. A grid that's as at first isn't kept as a changed one.
     pub fn set_cell(&self, controls: &Controls, from: Strip, to: usize, (i, j): (usize, usize), cell: Cell) {
         let mut now = self.grid(controls, from, to);
         now.set(i, j, cell);
-        let usual = Grid::usual(self.channels(from), self.channels(Strip::Bus(to)));
+        let usual = self.usual_grid(controls, from, to);
         let same = config::crossings(&now) == config::crossings(&usual);
         from.routes(controls).set_grid(to, (!same).then_some(now));
     }
@@ -255,7 +283,7 @@ impl Layout {
         controls.buses[bus].outputs.get().unwrap_or_else(|| self.usual_matrix(bus, usual))
     }
     fn usual_matrix(&self, bus: usize, usual: &[usize]) -> Matrix {
-        let chosen = self.bus(bus).map(|b| &b.outputs[..]).filter(|o| !o.is_empty()).unwrap_or(usual);
+        let chosen = self.outputs(bus, usual);
         Matrix::usual(self.channels(Strip::Bus(bus)), &chosen.iter().map(|c| c - 1).collect::<Vec<_>>())
     }
     /// Changes a crossing of that, with both channels counted from 0. One that's as at first isn't kept as a changed one.
@@ -611,12 +639,16 @@ fn free(used: impl Iterator<Item = usize> + Clone, most: usize, what: &str) -> R
 fn set_routes(
     routes: &Routes,
     levels: &BTreeMap<String, f32>,
-    grids: &BTreeMap<String, Vec<Crossing>>,
+    (grids, mixes): (&BTreeMap<String, Vec<Crossing>>, &BTreeMap<String, Conversion>),
     layout: &Layout,
 ) {
     for bus in &layout.buses {
         if let Some(db) = levels.get(&bus.id) {
             routes.set_db(bus.index, *db);
+        }
+        if let Some(conversion) = mixes.get(&bus.id) {
+            routes.set_mix(bus.index, conversion.mix());
+            routes.set_centre(bus.index, conversion.centre);
         }
         if let Some(crossings) = grids.get(&bus.id) {
             routes.set_grid(bus.index, Some(config::grid(crossings)));
@@ -786,7 +818,7 @@ impl Session {
         input.ducking.apply(&strip.effects.ducking);
         self.listen(Strip::Input(index), &input.ducking);
         input.detour.apply(&strip.detour);
-        set_routes(&strip.routes, &input.levels, &input.grids, &layout);
+        set_routes(&strip.routes, &input.levels, (&input.grids, &input.mixes), &layout);
         layout.buses.iter().filter(|b| input.to.contains(&b.id)).for_each(|b| strip.route(b.index, true));
         let plugins = self.places(&input.plugins);
         let (id, name, channels) = (input.id.clone(), input.name.clone(), input.channels);
@@ -893,23 +925,38 @@ impl Session {
                 Strip::Input(index) => (&controls.inputs[index].width, &controls.inputs[index].routes),
                 Strip::Bus(index) => (&controls.buses[index].width, &controls.buses[index].routes),
             };
-            (0..BUSES).for_each(|b| routes.set_grid(b, None));
+            (0..BUSES).for_each(|b| routes.set_usual(b));
             match strip {
                 Strip::Input(index) => {
                     let sources = l.inputs.iter_mut().filter(|i| i.index == index).flat_map(|i| &mut i.sources);
                     sources.filter(|s| s.channels.len() > channels).for_each(|s| s.channels.clear());
                 }
                 Strip::Bus(index) => {
-                    controls.inputs.iter().for_each(|i| i.routes.set_grid(index, None));
-                    controls.buses.iter().for_each(|b| b.routes.set_grid(index, None));
+                    controls.inputs.iter().for_each(|i| i.routes.set_usual(index));
+                    controls.buses.iter().for_each(|b| b.routes.set_usual(index));
                     let bus = l.buses.iter_mut().filter(|b| b.index == index && b.outputs.len() > channels);
                     bus.for_each(|b| b.outputs.clear());
                     controls.buses[index].outputs.set(None);
+                    controls.buses[index].outputs.set_adaptive(false);
                 }
             }
             width.set(channels);
             Ok(())
         })
+    }
+    /// How a strip's channels become more or fewer on the way to a bus. Levels for other numbers aren't kept.
+    pub fn set_mix(&self, strip: Strip, bus: usize, mix: Mix) -> Result<()> {
+        self.edit(|l| {
+            if !mix.fits(l.channels(strip), l.channels(Strip::Bus(bus))) {
+                return Err("these don't have the channels for that".into());
+            }
+            strip.routes(self.controls()).set_mix(bus, mix);
+            Ok(())
+        })
+    }
+    /// The same for the device of a bus
+    pub fn set_adaptive(&self, bus: usize, on: bool) {
+        self.edit(|_| self.controls().buses[bus].outputs.set_adaptive(on));
     }
     /// Whether an application is also heard directly.
     pub fn set_direct(&self, source: usize, direct: bool) {
@@ -933,6 +980,7 @@ impl Session {
         self.controls().open_bus(index);
         self.controls().buses[index].width.set(bus.channels);
         self.controls().buses[index].outputs.set(bus.matrix.as_deref().map(config::matrix));
+        self.controls().buses[index].outputs.set_adaptive(bus.adaptive);
         let effects = &self.controls().buses[index].effects;
         effects.reset();
         bus.equalizer.apply(&effects.equalizer);
@@ -974,7 +1022,7 @@ impl Session {
     }
     fn send(&self, from: usize, bus: &Bus) {
         let layout = self.layout();
-        set_routes(&self.controls().buses[from].routes, &bus.levels, &bus.grids, &layout);
+        set_routes(&self.controls().buses[from].routes, &bus.levels, (&bus.grids, &bus.mixes), &layout);
         let to = layout.buses.iter().filter(|b| bus.to.contains(&b.id));
         // checked before, or a copy of a bus that makes no loop
         to.for_each(|b| {
@@ -1000,6 +1048,7 @@ impl Session {
                     // another device has other channels
                     bus.outputs.clear();
                     self.controls().buses[index].outputs.set(None);
+                    self.controls().buses[index].outputs.set_adaptive(false);
                 }
                 bus.goes = goes.clone();
             }
@@ -1212,6 +1261,8 @@ impl Session {
         let routes = inputs.chain(layout.buses.iter().map(|b| &controls.buses[b.index].routes));
         routes.for_each(|r| {
             r.set_db(copy, r.db(index));
+            r.set_mix(copy, r.mix(index));
+            r.set_centre(copy, r.centre(index));
             r.set_grid(copy, r.grid(index));
         });
         layout.inputs.iter().filter(|i| controls.inputs[i.index].routed(index)).for_each(|i| {
@@ -1256,6 +1307,10 @@ impl Session {
                 layout.buses.iter().filter_map(|b| Some((b.id.clone(), config::crossings(&routes.grid(b.index)?))));
             grids.collect()
         };
+        let mixes = |routes: &Routes| {
+            let mixes = layout.buses.iter().filter_map(|b| Some((b.id.clone(), Conversion::of(routes, b.index)?)));
+            mixes.collect()
+        };
         let ducking = |ducking: &busmix_engine::Ducking| {
             let (listens, only) = (ducking.listens.load(Relaxed), ducking.only.load(Relaxed));
             let inputs = layout.inputs.iter().filter(|i| listens & 1 << i.index != 0);
@@ -1299,6 +1354,7 @@ impl Session {
                 to: to(&|b| strip.routed(b)),
                 levels: levels(&strip.routes),
                 grids: grids(&strip.routes),
+                mixes: mixes(&strip.routes),
                 noise: NoiseRemoval::of(&strip.effects.noise),
                 gate: Gate::of(&strip.effects.gate),
                 equalizer: Equalizer::of(&strip.effects.equalizer),
@@ -1324,6 +1380,7 @@ impl Session {
                 device,
                 outputs: b.outputs.clone(),
                 matrix: device_matrix.map(|m| config::matrix_crossings(&m)),
+                adaptive: bus.outputs.adaptive() && b.goes.is_physical(),
                 microphone,
                 daw,
                 sendspin: b.sendspin,
@@ -1334,6 +1391,7 @@ impl Session {
                 to: to(&|t| bus.routed(t)),
                 levels: levels(&bus.routes),
                 grids: grids(&bus.routes),
+                mixes: mixes(&bus.routes),
                 noise: NoiseRemoval::of(&bus.effects.noise),
                 equalizer: Equalizer::of(&bus.effects.equalizer),
                 compressor: Compressor::of(&bus.effects.compressor),
@@ -1506,6 +1564,8 @@ struct Supervisor {
     daw_problem: Option<String>,
     /// The engine has both ends of it
     daw_joined: bool,
+    /// The ways that have a converter, and when that was last wanted
+    converters: HashMap<(usize, Option<usize>), Instant>,
 }
 
 /// Which channels a strip uses of a device with so many, counted from 0.
@@ -1669,6 +1729,7 @@ impl Supervisor {
             daw,
             daw_problem: None,
             daw_joined: false,
+            converters: HashMap::new(),
         }
     }
 
@@ -1765,6 +1826,7 @@ impl Supervisor {
             }
             self.slots.iter_mut().for_each(|s| s.patched = None);
             self.daw_joined = false;
+            self.converters.clear();
             self.timer = Some(Timer::start(self.shared.clone(), sound.rate));
             self.forget_blocks();
         }
@@ -1930,6 +1992,7 @@ impl Supervisor {
             }
         }
         (0..self.slots.len()).for_each(|i| self.patch(i));
+        self.set_converters(&layout);
         while lock(&self.shared.patch).collect().is_some() {}
         self.report();
     }
@@ -1958,6 +2021,36 @@ impl Supervisor {
                 self.lines[i].iter_mut().for_each(|l| l.retry = None);
             }
         }
+    }
+
+    /// Gives the engine what it needs to make more or fewer channels.
+    fn set_converters(&mut self, layout: &Layout) {
+        // it may still be heard for a moment after it was turned off
+        const KEEP: Duration = Duration::from_secs(1);
+        let controls = &self.shared.controls;
+        let inputs = layout.inputs.iter().map(|i| Strip::Input(i.index));
+        let mut wanted = HashSet::new();
+        for strip in inputs.chain(layout.buses.iter().map(|b| Strip::Bus(b.index))) {
+            let to = layout.buses.iter().map(|b| b.index);
+            let to = to.filter(|b| strip.routes(controls).mix(*b) != Mix::Plain);
+            wanted.extend(to.map(|b| (strip.place(), Some(b))));
+        }
+        let buses = layout.buses.iter().filter(|b| controls.buses[b.index].outputs.adaptive());
+        wanted.extend(buses.map(|b| (Strip::Bus(b.index).place(), None)));
+        let now = Instant::now();
+        for way in &wanted {
+            if let Some(last) = self.converters.get_mut(way) {
+                *last = now;
+                continue;
+            }
+            let converter = Box::new(Converter::new(self.sound.rate));
+            // the engine takes nothing while it doesn't run: then it's told later
+            if lock(&self.shared.patch).converter(way.0, way.1, Some(converter)).is_ok() {
+                self.converters.insert(*way, now);
+            }
+        }
+        let patch = &self.shared.patch;
+        self.converters.retain(|way, last| now - *last < KEEP || lock(patch).converter(way.0, way.1, None).is_err());
     }
 
     /// Tells the engine what a source or bus is connected to, if that has changed.

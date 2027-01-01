@@ -1,6 +1,6 @@
-use crate::engine::{RAMP, step};
+use crate::engine::{RAMP, bits, step};
 use crate::grid::Gains;
-use crate::{CHANNELS, Cell, DEVICE_PAIRS, Frame, Grid, Tap};
+use crate::{CHANNELS, Cell, Converter, DEVICE_PAIRS, Frame, Grid, Mix, Tap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 /// Channels of a device
@@ -26,6 +26,14 @@ impl Matrix {
         });
         matrix
     }
+    /// One for these of a device, counted from 0, with a grid that has a column for each
+    pub fn of(grid: &Grid, channels: &[usize]) -> Self {
+        let mut matrix = Self::default();
+        for (j, channel) in channels.iter().enumerate().take(CHANNELS) {
+            (0..CHANNELS).for_each(|i| matrix.set(i, *channel, grid.cell(i, j)));
+        }
+        matrix
+    }
     pub fn cell(&self, from: usize, to: usize) -> Cell {
         self.0[to / CHANNELS].cell(from, to % CHANNELS)
     }
@@ -47,6 +55,7 @@ impl Matrix {
 #[derive(Default)]
 pub struct Outputs {
     changed: AtomicBool,
+    adaptive: AtomicBool,
     banks: [[AtomicU64; CHANNELS]; BANKS],
 }
 
@@ -63,6 +72,13 @@ impl Outputs {
         let grid = |bank: &[AtomicU64; CHANNELS]| Grid(std::array::from_fn(|i| bank[i].load(Relaxed)));
         self.is_changed().then(|| Matrix(self.banks.each_ref().map(grid)))
     }
+    /// Whether fewer channels are made as by [`crate::Mix::Adaptive`]. It needs a [`crate::Converter`].
+    pub fn set_adaptive(&self, on: bool) {
+        self.adaptive.store(on, Relaxed);
+    }
+    pub fn adaptive(&self) -> bool {
+        self.adaptive.load(Relaxed)
+    }
     fn is_changed(&self) -> bool {
         self.changed.load(Relaxed)
     }
@@ -78,6 +94,119 @@ pub(crate) struct Crossed {
     gains: Box<Wide>,
 }
 type Wide = [[f32; WIDE]; CHANNELS];
+
+/// What each channel of a device gets of those of its bus
+fn targets(matrix: Option<&Matrix>, tap: &Tap, bank: &Gains) -> Wide {
+    let mut all = [[0.0; WIDE]; CHANNELS];
+    match matrix {
+        Some(matrix) => {
+            for (i, row) in all.iter_mut().enumerate() {
+                let bytes = matrix.0.iter().flat_map(|grid| (0..CHANNELS).map(move |j| grid.byte(i, j)));
+                row.iter_mut().zip(bytes).for_each(|(gain, byte)| *gain = bank.of(byte));
+            }
+        }
+        None => tap.each(|from, to, sides, gain| match sides {
+            None => (0..2).for_each(|side| all[2 * from + side][2 * to + side] = gain),
+            Some((a, b)) => all[2 * from + a][2 * to + b] = gain,
+        }),
+    }
+    all
+}
+
+/// What [`Folded`] did
+pub(crate) enum Fold {
+    /// Nothing: the usual way is to do it
+    Usual,
+    /// The same, with what's in `wide` now, as the bus isn't to be heard fully
+    Fading,
+    /// All of it, with these pairs of the device, a bit each
+    Done(u32),
+}
+
+/// Makes fewer channels of a bus for its device with a [`Converter`], or lets the usual way do it. From one to the other
+/// it's silent for a moment.
+pub(crate) struct Folded {
+    /// The device's channels it's made for, a bit each, or none for the usual way
+    now: u64,
+    gain: f32,
+}
+
+impl Folded {
+    pub fn new() -> Self {
+        Self { now: 0, gain: 1.0 }
+    }
+
+    /// Adds the bus to what goes to its device, unless the usual way is to do that.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run(
+        &mut self,
+        outputs: &Outputs,
+        (tap, bank, smoothing): (&Tap, &Gains, f32),
+        converter: Option<&mut Converter>,
+        mix: &[Box<[Frame]>],
+        wide: &mut [Box<[Frame]>],
+        out: &mut [Frame],
+        pairs: usize,
+    ) -> Fold {
+        let frames = out.len() / pairs;
+        let ready = converter.is_some() && outputs.adaptive();
+        if !ready && self.now == 0 && self.gain == 1.0 {
+            return Fold::Usual;
+        }
+        let parts = targets(outputs.get().as_ref(), tap, bank);
+        let heard = (0..(2 * pairs).min(WIDE)).filter(|j| parts[..2 * mix.len()].iter().any(|row| row[*j] != 0.0));
+        let all = heard.fold(0u64, |all, j| all | 1 << j);
+        let wanted = if ready && Mix::Adaptive.fits(2 * mix.len(), all.count_ones() as usize) { all } else { 0 };
+        let mut fresh = false;
+        if self.now != wanted && self.gain == 0.0 {
+            (self.now, fresh) = (wanted, true);
+        }
+        let target = if self.now == wanted { 1.0 } else { 0.0 };
+        let gain = &mut self.gain;
+        let fade = |gain: &mut f32, pair: &mut [Frame]| {
+            for part in pair.chunks_mut(RAMP) {
+                let (first, last) = step(gain, target, smoothing);
+                let slope = (last - first) / part.len() as f32;
+                part.iter_mut().enumerate().for_each(|(n, f)| *f = f.map(|x| x * (first + slope * (n + 1) as f32)));
+            }
+        };
+        let before = *gain;
+        let Some(converter) = converter.filter(|_| self.now != 0) else {
+            // it's gone only when nobody wanted it for a while
+            self.now = 0;
+            if before == 1.0 && target == 1.0 {
+                return Fold::Usual;
+            }
+            for (from, to) in mix.iter().zip(wide.iter_mut()) {
+                *gain = before;
+                to[..frames].copy_from_slice(&from[..frames]);
+                fade(gain, &mut to[..frames]);
+            }
+            return Fold::Fading;
+        };
+        let (from, to) = (2 * mix.len(), self.now.count_ones() as usize);
+        if fresh {
+            converter.start(Mix::Adaptive, from, to);
+        }
+        let mut some = [[0.0; CHANNELS]; CHANNELS];
+        for (row, all) in some.iter_mut().zip(&parts) {
+            row.iter_mut().zip(bits(self.now)).for_each(|(gain, j)| *gain = all[j]);
+        }
+        let made = &mut wide[..to.div_ceil(2)];
+        converter.run(&some, 0.0, mix, made, frames);
+        for pair in made.iter_mut() {
+            *gain = before;
+            fade(gain, &mut pair[..frames]);
+        }
+        let mut used = 0;
+        for (n, j) in bits(self.now).enumerate() {
+            used |= 1 << (j / 2);
+            let to = out[j / 2..].iter_mut().step_by(pairs);
+            to.zip(made[n / 2].iter()).for_each(|(y, x)| y[j % 2] += x[n % 2]);
+        }
+        Fold::Done(used)
+    }
+}
 
 impl Crossed {
     pub fn new() -> Self {
@@ -103,26 +232,10 @@ impl Crossed {
         if !self.runs && matrix.is_none() {
             return None;
         }
-        let mut targets = [[0.0; WIDE]; CHANNELS];
-        let usual = |to: &mut Wide| {
-            tap.each(|from, to_pair, sides, gain| match sides {
-                None => (0..2).for_each(|side| to[2 * from + side][2 * to_pair + side] = gain),
-                Some((a, b)) => to[2 * from + a][2 * to_pair + b] = gain,
-            });
-        };
-        match &matrix {
-            Some(matrix) => {
-                for (i, row) in targets.iter_mut().enumerate() {
-                    let bytes = matrix.0.iter().flat_map(|grid| (0..CHANNELS).map(move |j| grid.byte(i, j)));
-                    row.iter_mut().zip(bytes).for_each(|(gain, byte)| *gain = bank.of(byte));
-                }
-            }
-            None => usual(&mut targets),
-        }
+        let targets = targets(matrix.as_ref(), tap, bank);
         if !self.runs {
             self.runs = true;
-            *self.gains = [[0.0; WIDE]; CHANNELS];
-            if fresh { *self.gains = targets } else { usual(&mut self.gains) }
+            *self.gains = if fresh { targets } else { self::targets(None, tap, bank) };
         }
         // what the bus or the device doesn't have isn't heard
         for (i, (row, targets)) in self.gains.iter_mut().zip(&targets).enumerate() {

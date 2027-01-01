@@ -1,4 +1,4 @@
-use crate::{BUSES, CHANNELS, Detour, Effects, Frame, Grid, INPUTS, Outputs, PAIRS, SOURCES, Scope};
+use crate::{BUSES, CHANNELS, Detour, Effects, Frame, Grid, INPUTS, Mix, Outputs, PAIRS, SOURCES, Scope};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 /// Everything a user interface sets and reads, from any thread. Inputs, buses and sources that aren't in use have a
@@ -38,11 +38,12 @@ impl Controls {
         self.buses[bus].effects.reset();
         self.buses[bus].detour.reset();
         self.buses[bus].outputs.set(None);
+        self.buses[bus].outputs.set_adaptive(false);
         let to = self.inputs.iter().map(|i| &i.routes).chain(self.buses.iter().map(|b| &b.routes));
         to.for_each(|r| {
             r.set(bus, false);
             r.set_db(bus, 0.0);
-            r.set_grid(bus, None);
+            r.set_usual(bus);
         });
         self.inputs.iter().for_each(|i| {
             i.effects.ducking.only.fetch_and(!(1 << bus), Relaxed);
@@ -105,6 +106,10 @@ pub struct Routes {
     /// Those with a grid of their own, instead of the usual one
     changed: AtomicU64,
     grids: Box<[[AtomicU64; CHANNELS]]>,
+    /// How the channels become others, as in [`Mix::ALL`]
+    mixes: [AtomicU8; BUSES],
+    /// For surround, how much of the middle the centre gets, in percent
+    centres: [AtomicU8; BUSES],
 }
 
 impl Default for Routes {
@@ -114,6 +119,8 @@ impl Default for Routes {
             gains: std::array::from_fn(|_| AtomicU32::new(1f32.to_bits())),
             changed: AtomicU64::new(0),
             grids: (0..BUSES).map(|_| Default::default()).collect(),
+            mixes: std::array::from_fn(|_| AtomicU8::new(0)),
+            centres: std::array::from_fn(|_| AtomicU8::new(Self::CENTRE)),
         }
     }
 }
@@ -144,10 +151,38 @@ impl Routes {
         let changed = self.changed.load(Relaxed) & 1 << bus != 0;
         changed.then(|| Grid(std::array::from_fn(|i| self.grids[bus][i].load(Relaxed))))
     }
+    /// How much of the middle the centre gets at first, in percent: the voices are there, and the front stays one
+    pub const CENTRE: u8 = 70;
+
+    /// How the channels become those of a bus. It needs a [`crate::Converter`], and until that's there it's as before.
+    /// The grid is another one's: what it was isn't kept.
+    pub fn set_mix(&self, bus: usize, mix: Mix) {
+        if self.mix(bus).is_up() || mix.is_up() {
+            self.set_grid(bus, None);
+        }
+        self.mixes[bus].store(mix as u8, Relaxed);
+    }
+    pub fn mix(&self, bus: usize) -> Mix {
+        Mix::ALL[self.mixes[bus].load(Relaxed) as usize]
+    }
+    pub fn set_centre(&self, bus: usize, percent: u8) {
+        self.centres[bus].store(percent.min(100), Relaxed);
+    }
+    pub fn centre(&self, bus: usize) -> u8 {
+        self.centres[bus].load(Relaxed)
+    }
+    /// The channels go to a bus as if nobody had changed that.
+    pub fn set_usual(&self, bus: usize) {
+        self.set_mix(bus, Mix::Plain);
+        self.set_grid(bus, None);
+        self.set_centre(bus, Self::CENTRE);
+    }
     fn reset(&self) {
         self.on.store(0, Relaxed);
-        self.changed.store(0, Relaxed);
-        (0..BUSES).for_each(|b| self.set_db(b, 0.0));
+        (0..BUSES).for_each(|b| {
+            self.set_db(b, 0.0);
+            self.set_usual(b);
+        });
     }
     fn set(&self, bus: usize, on: bool) {
         assert!(bus < BUSES);

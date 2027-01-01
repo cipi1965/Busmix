@@ -25,7 +25,9 @@ pub use busmix_plugin_link::{Kind, Plugin as FoundPlugin};
 pub use busmix_sendspin::{Paired, Status as Sendspin};
 pub use busmix_vban::{address as vban_address, stream_name};
 pub use catalog::{Found, Unusable};
-pub use config::{Bus, Config, Crossing, Detour, Faders, From, Input, Plugin, Sound, Source, crossings, new_id};
+pub use config::{
+    Bus, Config, Conversion, Crossing, Detour, Faders, From, Input, Plugin, Sound, Source, Way, crossings, new_id,
+};
 pub use effects::{Compressor, Ducking, Equalizer, Gate, Limiter, NoiseRemoval};
 pub use plugins::{Condition, PluginPlace, PluginStatus, Strip};
 pub use session::{BusPlace, DetourPlace, Goes, InputPlace, Layout, Session, SlotStatus, SourcePlace, Status};

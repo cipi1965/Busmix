@@ -181,6 +181,10 @@ fn channels_and_grids_are_checked() {
         ("channels = 4\ngrids = { b = [] }", "channels = 6\noutputs = [1]"),
         ("", "channels = 4\nmatrix = [[1, 1, 0.0], [4, 64, -12.5]]"),
         ("", "matrix = []"),
+        ("channels = 6\nmixes = { b = { to = \"adaptive\" } }", ""),
+        ("", "channels = 6\nadaptive = true"),
+        ("mixes = { b = { to = \"surround\", centre = 30 } }\ngrids = { b = [[6, 6, 0.0]] }", "channels = 6"),
+        ("mixes = { b = { to = \"everywhere\" } }", "channels = 8"),
         (&source("[64]"), "channels = 2"),
     ];
     for (input, bus) in good {
@@ -206,6 +210,12 @@ fn channels_and_grids_are_checked() {
         ("grids = { b = [[1, 1, 3.0]] }", ""),
         ("grids = { b = [[1, 1, nan]] }", ""),
         ("grids = { x = [[1, 1, 0.0]] }", ""),
+        ("mixes = { x = { to = \"surround\" } }", ""),
+        ("mixes = { b = { to = \"surround\" } }", "channels = 4"),
+        ("mixes = { b = { to = \"adaptive\" } }", "channels = 6"),
+        ("mixes = { b = { to = \"surround\", centre = 101 } }", "channels = 6"),
+        ("mixes = { b = { to = \"surround\" } }\ngrids = { b = [[1, 2, 0.0]] }", "channels = 6"),
+        ("mixes = { b = { to = \"surround\" } }\ngrids = { b = [[7, 7, 0.0]] }", "channels = 6"),
     ];
     for (input, bus) in bad {
         assert!(Config::parse(&text(input, bus)).is_err(), "{input} {bus}");
@@ -214,7 +224,7 @@ fn channels_and_grids_are_checked() {
     let plain = Config::parse(&text("", "")).unwrap();
     assert_eq!((plain.inputs[0].channels, plain.buses[0].channels), (2, 2));
     let saved = toml::to_string(&plain).unwrap();
-    assert!(!saved.contains("channels") && !saved.contains("matrix"));
+    assert!(!["channels", "matrix", "mixes", "adaptive"].iter().any(|new| saved.contains(new)));
     let ours = text("", "matrix = []").replace("\ndevice = \"d\"\n", "\n");
     assert!(Config::parse(&ours).is_err(), "one without a device has no outputs: {ours}");
 }

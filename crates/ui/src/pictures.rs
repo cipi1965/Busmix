@@ -4,7 +4,7 @@ use crate::effects::Reach;
 use crate::login;
 use crate::mixer::{End, Fader, List, Mixer};
 use crate::updates;
-use busmix_io::engine::Cell;
+use busmix_io::engine::{Cell, Mix};
 use busmix_io::{Config, DetourPlace, Paired, Session, Strip};
 use gpui::{AppContext, Bounds, HeadlessAppContext, Point, WindowBounds, px, size};
 use std::path::Path;
@@ -31,6 +31,11 @@ pub fn draw(folder: &Path) -> busmix_io::Result<()> {
         ("strips", None),
         ("matrix", Some(List::Matrix(Fader::Input(2)))),
         ("wide", Some(List::Matrix(Fader::Input(3)))),
+        ("adaptive", Some(List::Matrix(Fader::Input(2)))),
+        ("everywhere", Some(List::Matrix(Fader::Input(1)))),
+        ("surround", Some(List::Matrix(Fader::Input(1)))),
+        ("shared", Some(List::Matrix(Fader::Input(2)))),
+        ("fewer", Some(List::Channels(Fader::Bus(0)))),
         ("menu", Some(List::Strip(Fader::Bus(1)))),
         ("device", Some(List::Channels(Fader::Bus(0)))),
         ("outputs", Some(List::Channels(Fader::Bus(0)))),
@@ -93,12 +98,32 @@ pub fn draw(folder: &Path) -> busmix_io::Result<()> {
                 mixer.pretend = match name {
                     "outputs" => Some(8),
                     "many" => Some(32),
+                    "fewer" => Some(2),
                     "main" | "sound" | "buffer" | "insert" | "insert-daw" => Some(2),
                     _ => None,
                 };
                 if let ("buffer", Some(menu)) = (name, &mut mixer.menu) {
                     let _ = mixer.session.set_buffer("decklink", Some(64));
                     menu.device = Some("decklink".into());
+                }
+                let mix = |input: usize, bus, mix| _ = mixer.session.set_mix(Strip::Input(input), bus, mix);
+                match name {
+                    "adaptive" => mix(2, 0, Mix::Adaptive),
+                    "everywhere" => mix(1, 1, Mix::Everywhere),
+                    "surround" => mix(1, 1, Mix::Surround),
+                    "shared" => mix(2, 1, Mix::Surround),
+                    "fewer" => {
+                        let _ = mixer.session.set_bus_outputs(0, &[]);
+                        let _ = mixer.session.set_channels(Strip::Bus(0), 6);
+                        mixer.session.set_adaptive(0, true);
+                    }
+                    "menu" => [(1, 1), (2, 0), (2, 1)].into_iter().for_each(|(i, b)| mix(i, b, Mix::Plain)),
+                    _ => {}
+                }
+                match name {
+                    "everywhere" | "surround" | "shared" => mixer.matrix_to = Some(1),
+                    "matrix" | "adaptive" => mixer.matrix_to = Some(0),
+                    _ => {}
                 }
                 if name == "insert-daw" {
                     let place = DetourPlace { daw: true, ..Default::default() };

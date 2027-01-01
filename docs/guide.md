@@ -67,6 +67,35 @@ They're only worked out while one of the two is open, so the spectrogram starts 
 
 A bell of the equalizer can have a width (Q) of 0.3 to 16, where more is narrower. A shelf gets no steeper than 4.
 
+## Upmix and downmix
+
+Strips and buses can have 2, 4, 6 (5.1) or 8 (7.1) channels, set in the menu beside their name. Where a strip goes to a bus
+with other channels, the tab "Matrix" of its options says how. Each way from a strip to a bus has its own choice.
+
+Downmix, from 6 or 8 channels to fewer, has three sets of levels. The matrix shows them, and each can still be changed.
+
+- **Film**, as it is at first: centre and surrounds at -3 dB, LFE at -6 dB.
+- **Standard**: the levels of ITU-R BS.775, without LFE.
+- **Clear voices**: the centre louder than the rest.
+
+"Adaptive" keeps the sound of each channel where the same sound is in several of them: what would cancel or sound hollow is
+lined up first, band by band. It delays this way by about 11 ms. Without it, channels are only added up. A bus with 6 or 8
+channels has the same choices for a device with fewer outputs, such as headphones: click the outputs beside its name.
+
+Upmix, to 6 or 8 channels from fewer, is off at first.
+
+- **All speakers** plays the same from each, without a delay.
+- **Surround** moves voices and what else is in the middle to the centre, and half of the room around them to the sides and
+  back. "Centre" says how much of the middle moves: at 0 % it stays left and right. It delays this way by about 21 ms. From
+  6 to 8 channels it only shares the surround between the sides and the back, without a delay.
+
+Each speaker then has a level. LFE is off at first, as the others have all the bass; turned on, it gets a copy of what's
+below 120 Hz. In the setup file these are `mixes` of an input or bus, and `adaptive` of a bus for its device:
+
+```toml
+mixes = { living-room = { to = "surround", centre = 50 } }  # or "everywhere", "adaptive"
+```
+
 ## Noise removal and ducking
 
 Noise removal is RNNoise, a small neural network that knows voices, from the library `nnnoiseless`. It also takes music
