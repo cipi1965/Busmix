@@ -21,12 +21,18 @@ A device can have a buffer of its own, chosen in the same place (`[sound.devices
 main output, so that one's size counts for the delay of everything. Versions up to 0.10.1 can't read such a file.
 
 The other button there chooses the main output (`main = "<ID of a physical bus>"` in `[sound]`). It has the least delay,
-and so have the inputs of the same device if that runs at the mixer's rate. A chosen one that returns becomes the main
-output again, which stops the sound for a moment.
+and so have the inputs of the same device if that runs at the mixer's rate. A chosen one that returns becomes the main output
+again.
+
+Devices that come and go don't interrupt the others. An application that's recorded, and an input that has to be opened
+another way, are opened a second time before the first one ends (not with ASIO, where a driver has only one user).
 
 The main output is the clock: its audio callback runs the engine. It's the chosen physical bus or, without a choice or
 while that one isn't connected, the first with a connected device. Every other device is joined by a `link`,
-which resamples very slightly faster or slower to keep a constant delay. Nothing on an audio thread locks, allocates or
+which resamples very slightly faster or slower to keep a constant delay. When another device becomes the main output, it
+goes on exactly where the last one stopped, so the others don't notice; the two that change fade over to their new delay.
+Should the main output not ask for sound in time, as when it's unplugged, a thread of the mixer's own stands in for it
+about a millisecond later. Nothing on an audio thread locks, allocates or
 waits.
 
 ## The window

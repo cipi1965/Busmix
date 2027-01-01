@@ -12,6 +12,9 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::*, fence};
 const SETTLE_SECONDS: f64 = 5.0;
 /// Real clocks are within 0.02 % of each other. More than this means something else is wrong.
 const MAX_CORRECTION: f64 = 0.005;
+/// With this much too little, a link could run dry soon: it fills up at a rate that nobody hears yet.
+const SHORT_SECONDS: f64 = 0.001;
+const FILLING: f64 = 0.003;
 /// How far apart the two sides may be for the correction to learn from it at full speed.
 const CLOCK_SECONDS: f64 = 0.0005;
 /// Room for callbacks that come late, to begin with and at most.
@@ -186,6 +189,15 @@ impl Sender {
     pub(crate) fn set_used(&self, pairs: u32) {
         self.shared.used.store(pairs, Relaxed);
     }
+    /// The blocks will be at least this large.
+    pub(crate) fn make_room(&self, frames: u32) {
+        self.shared.largest_block.fetch_max(frames, Relaxed);
+    }
+    /// The next blocks say how large they are.
+    pub(crate) fn forget_blocks(&self, now: u32) {
+        let before = self.shared.largest_block.load(Relaxed);
+        self.shared.largest_block.store(now.max(before / 4), Relaxed);
+    }
     /// Sends a block that was complete at `now_ns`. With several pairs, those of each frame come one after the other.
     pub fn push(&mut self, frames: impl ExactSizeIterator<Item = Frame>, now_ns: u64) {
         let count = frames.len() / self.pairs;
@@ -218,6 +230,14 @@ impl Receiver {
     }
     pub fn pairs(&self) -> usize {
         self.pairs
+    }
+
+    /// It will be asked for at least this many frames at once.
+    pub(crate) fn make_room(&mut self, frames: u32) {
+        self.largest_pull = self.largest_pull.max(frames as usize);
+    }
+    pub(crate) fn forget_blocks(&mut self, now: u32) {
+        self.largest_pull = (now as usize).max(self.largest_pull / 4);
     }
 
     /// The sender's last block: frames sent until then, and when.
@@ -302,6 +322,8 @@ impl Receiver {
         }
         let gain = 1.0 / (SETTLE_SECONDS * self.in_rate);
         let correction = (self.smoothed * gain + self.integral).clamp(-MAX_CORRECTION, MAX_CORRECTION);
+        let short = self.smoothed < -SHORT_SECONDS * self.in_rate;
+        let correction = if short { correction.min(-FILLING) } else { correction };
         self.shared.correction.store(self.integral.to_bits(), Relaxed);
         self.shared.delay.store((delay + self.resampler.delay() as f64).to_bits(), Relaxed);
 

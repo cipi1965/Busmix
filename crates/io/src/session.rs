@@ -18,8 +18,9 @@ use crate::{
 };
 use busmix_daw_link::{Name, Server};
 use busmix_engine::{
-    BUSES, Cell, Controls, Converter, Downmix, Effects, Engine, Grid, INPUTS, Line as LagLine, LinkStats, Master,
-    Matrix, Measured, Mix, Patch, Routes, SOURCES, STRIPS, Steps, Tap, direct, engine, link_wide,
+    BUSES, Baton, Cell, Conductor, Controls, Converter, Downmix, Effects, Grid, INPUTS, Line as LagLine, LinkStats,
+    Matrix, Measured, Mix, NOBODY, Patch, Player, Routes, SOURCES, STRIPS, Steps, Tap, direct, engine, link_wide,
+    now_ns,
 };
 use busmix_sendspin::Role;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -31,6 +32,14 @@ use std::time::{Duration, Instant};
 
 const CHECK: Duration = Duration::from_millis(500);
 const RETRY: Duration = Duration::from_secs(1);
+/// How often to look while something is being handed over
+const SOON: Duration = Duration::from_millis(10);
+/// Until something that was opened beside what it replaces has filled its link
+const WARM: Duration = Duration::from_millis(80);
+/// How long both are open after that, as one fades into the other
+const OVERLAP: Duration = Duration::from_millis(80);
+/// How long a new main output with larger blocks may wait until links have room for them
+const ROOM: Duration = Duration::from_secs(20);
 
 /// Feeds for devices and the like: there are as many as sources and inserts. The engine's last one, and its last output,
 /// are for DAWs.
@@ -589,7 +598,7 @@ pub struct Status {
     /// Both ends of the inserts of inputs, then of buses
     pub sends: Vec<SlotStatus>,
     pub returns: Vec<SlotStatus>,
-    /// The bus whose device is the clock. Without one, the computer's own clock is used.
+    /// The bus whose device is the clock, or is about to be. Without one, the computer's own clock is used.
     pub master: Option<usize>,
     /// Why the virtual devices aren't as they should be
     pub cables: Option<String>,
@@ -602,16 +611,18 @@ pub(crate) struct Shared {
     changed: Condvar,
     status: Mutex<Status>,
     stop: AtomicBool,
-    engine: Mutex<Engine>,
+    conductor: Arc<Mutex<Conductor>>,
+    /// Which opening runs the engine: [`NOBODY`] is the timer
+    baton: Arc<Baton>,
+    /// The system says that devices or applications came or went
+    nudged: AtomicBool,
     pub patch: Mutex<Patch>,
     /// Goes up when there's another engine, which has none of what the last one was given
     pub engines: AtomicU64,
     /// By key, as text
     pub plugin_states: Mutex<HashMap<u64, String>>,
     pub plugin_status: Mutex<PluginStatus>,
-    /// Which stream runs the engine: 0 is the timer
-    clock: AtomicU64,
-    /// What that one reports, and how long the sound takes to get to it from the engine, in nanoseconds
+    /// What the main output reports, and how long the sound takes to get to it from the engine, in nanoseconds
     main: Mutex<Option<(Arc<Activity>, f64)>>,
     sendspin: sendspin::Devices,
     vban: Arc<vban::Network>,
@@ -703,6 +714,8 @@ impl Session {
         let controls = Arc::new(Controls::default());
         controls.set_most(config.faders.most);
         let (engine, patch) = engine(config.sound.rate, controls.clone());
+        let baton = Arc::new(Baton::default());
+        let conductor = Conductor::new(engine, config.sound.rate, baton.clone(), now_ns());
         let shared = Arc::new(Shared {
             layout: Mutex::new(Layout {
                 sound: config.sound,
@@ -724,12 +737,13 @@ impl Session {
                 daws: (0, 0),
             }),
             stop: AtomicBool::new(false),
-            engine: Mutex::new(engine),
+            conductor: Arc::new(Mutex::new(conductor)),
+            baton,
+            nudged: AtomicBool::new(false),
             patch: Mutex::new(patch),
             engines: AtomicU64::new(0),
             plugin_states: Mutex::default(),
             plugin_status: Mutex::default(),
-            clock: AtomicU64::new(0),
             main: Mutex::default(),
             // others may have the same strips
             sendspin: sendspin::Devices::new(controls.clone(), only.is_none()),
@@ -773,6 +787,15 @@ impl Session {
         for (place, bus) in layout.buses.iter().zip(&config.buses) {
             session.listen(Strip::Bus(place.index), &Ducking { acts_on: None, ..bus.ducking.clone() });
         }
+        let nudged = Arc::downgrade(&shared);
+        platform::watch(Box::new(move || {
+            let Some(shared) = nudged.upgrade() else { return false };
+            shared.nudged.store(true, SeqCst);
+            // not between looking at that and waiting
+            drop(lock(&shared.layout));
+            shared.changed.notify_all();
+            true
+        }));
         let volumes = shared.clone();
         let (run, sound) = (shared, config.sound);
         let supervisor = std::thread::Builder::new().name("supervisor".into());
@@ -1584,21 +1607,18 @@ impl Drop for Session {
 struct Timer(Arc<AtomicBool>, Option<JoinHandle<()>>);
 
 impl Timer {
-    fn start(shared: Arc<Shared>, rate: u32) -> Self {
+    fn start(shared: Arc<Shared>) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
         let run = move || {
-            let frames = rate as usize / 100;
-            let mut out = vec![[0.0; 2]; frames];
-            clock::every_block(frames, rate, &stopped, |now| {
-                if shared.clock.load(Acquire) == 0
-                    && let Ok(mut engine) = shared.engine.try_lock()
-                {
-                    engine.render(None, &mut out, 1, now);
-                }
-            });
+            platform::audio_thread(4_000_000);
+            while !stopped.load(Relaxed) {
+                let next = lock(&shared.conductor).stand_in(now_ns());
+                let wait = Duration::from_nanos(next.saturating_sub(now_ns()));
+                platform::sleep(wait.clamp(Duration::from_micros(50), Duration::from_millis(20)));
+            }
         };
-        // without it only the case it's for doesn't work
+        // without it, sound goes on only while no main output leaves
         Self(stop, std::thread::Builder::new().name("timer".into()).spawn(run).ok())
     }
 }
@@ -1661,9 +1681,38 @@ struct Line {
     opening: u64,
     /// It has the clock's own blocks, without anything between
     direct: bool,
+    /// For an output: how long sound takes through it if it's the clock, in nanoseconds
+    before: f64,
+    part: Part,
+}
+
+/// What a line is for. Inputs can be opened a second time before the first one is closed.
+#[derive(Clone, Copy, PartialEq)]
+enum Part {
+    InUse,
+    /// It will take another line's place
+    Spare(usize, Instant),
+    /// Another one took its place, and it's closed then
+    Leaving(Instant),
 }
 
 impl Line {
+    fn new(plug: Plug, stereo: [usize; 2]) -> Self {
+        Self {
+            plug,
+            name: String::new(),
+            stereo,
+            stream: None,
+            sound: Sound::default(),
+            link: None,
+            problem: None,
+            retry: None,
+            opening: 0,
+            direct: false,
+            before: 0.0,
+            part: Part::InUse,
+        }
+    }
     fn glitches(&self) -> u64 {
         let lost = self.stream.as_ref().map_or(0, |s| s.activity.lost.load(Relaxed));
         lost + self.link.as_ref().map_or(0, |l| l.underruns() + l.resyncs())
@@ -1703,6 +1752,8 @@ struct Supervisor {
     lines: Vec<Option<Line>>,
     /// The line whose device is the clock
     master: Option<usize>,
+    /// The one that will be, and since when
+    heir: Option<(usize, Instant)>,
     only: Option<Only>,
     /// The layout's version that `slots` follow
     version: u64,
@@ -1868,7 +1919,7 @@ impl Supervisor {
             None => Err("not without the virtual devices".into()),
         };
         Self {
-            timer: Some(Timer::start(shared.clone(), sound.rate)),
+            timer: Some(Timer::start(shared.clone())),
             shared,
             sound,
             buffers: BTreeMap::new(),
@@ -1876,6 +1927,7 @@ impl Supervisor {
             slots: (0..SLOTS).map(|_| Slot::default()).collect(),
             lines: (0..FEEDS + OUTPUTS).map(|_| None).collect(),
             master: None,
+            heir: None,
             only,
             version: u64::MAX,
             cables: None,
@@ -1896,8 +1948,14 @@ impl Supervisor {
         while !self.shared.stop.load(SeqCst) {
             self.step();
             let layout = lock(&self.shared.layout);
-            let same = |l: &mut Layout| l.version == self.version && !self.shared.stop.load(SeqCst);
-            drop(self.shared.changed.wait_timeout_while(layout, CHECK, same));
+            let shared = &self.shared;
+            let same =
+                |l: &mut Layout| l.version == self.version && !shared.stop.load(SeqCst) && !shared.nudged.load(SeqCst);
+            drop(shared.changed.wait_timeout_while(layout, self.patience(), same));
+            if self.shared.nudged.swap(false, SeqCst) {
+                // what didn't work may do now
+                self.lines.iter_mut().flatten().for_each(|l| l.retry = None);
+            }
         }
         self.shared.sendspin.close();
         // applications leave before their devices do
@@ -1983,16 +2041,17 @@ impl Supervisor {
             // no audio thread is left that uses the engine
             self.timer = None;
             let (engine, patch) = engine(sound.rate, self.shared.controls.clone());
+            let conductor = Conductor::new(engine, sound.rate, self.shared.baton.clone(), now_ns());
             {
                 let mut last = lock(&self.shared.patch);
-                (*lock(&self.shared.engine), *last) = (engine, patch);
+                (*lock(&self.shared.conductor), *last) = (conductor, patch);
                 self.shared.engines.fetch_add(1, Release);
             }
             self.slots.iter_mut().for_each(|s| s.patched = None);
             self.daw_joined = false;
             self.converters.clear();
             self.lags.clear();
-            self.timer = Some(Timer::start(self.shared.clone(), sound.rate));
+            self.timer = Some(Timer::start(self.shared.clone()));
             self.forget_blocks();
         }
     }
@@ -2046,8 +2105,12 @@ impl Supervisor {
             slot.want = want.cloned();
         }
         let plugs: Vec<_> = wants.iter().map(|(i, want)| (*i, plug(*i, want, &devices))).collect();
+        self.change_over();
         for i in 0..self.lines.len() {
             let Some(line) = &mut self.lines[i] else { continue };
+            if line.part != Part::InUse {
+                continue;
+            }
             let wanted = plugs.iter().any(|(_, plug)| plug.as_ref().is_ok_and(|p| p.0 == line.plug));
             let problem = line.stream.as_mut().and_then(|s| s.failure());
             if !wanted {
@@ -2064,26 +2127,14 @@ impl Supervisor {
             let line = match plug {
                 Ok((plug, name, stereo)) => {
                     let range = if plug.plays() { FEEDS..FEEDS + OUTPUTS } else { 0..FEEDS };
-                    let same = |l: &Option<Line>| l.as_ref().is_some_and(|l| l.plug == plug);
+                    let same = |l: &Option<Line>| l.as_ref().is_some_and(|l| l.plug == plug && l.part == Part::InUse);
                     let mut places = range.clone();
                     // there are as many as sources, buses and inserts
                     let place =
                         places.find(|l| same(&self.lines[*l])).or(range.clone().find(|l| self.lines[*l].is_none()));
                     let line = place.map(|l| (l, &mut self.lines[l]));
                     let line = line.map(|(l, line)| {
-                        let new = || Line {
-                            plug,
-                            name: String::new(),
-                            stereo,
-                            stream: None,
-                            sound: Sound::default(),
-                            link: None,
-                            problem: None,
-                            retry: None,
-                            opening: 0,
-                            direct: false,
-                        };
-                        let line = line.get_or_insert_with(new);
+                        let line = line.get_or_insert_with(|| Line::new(plug, stereo));
                         (line.name, line.stereo) = (name, stereo);
                         l
                     });
@@ -2097,6 +2148,12 @@ impl Supervisor {
                 }
             };
             self.slots[i].line = line;
+        }
+        if self.lines.iter().flatten().all(|l| l.stream.is_none()) {
+            let chosen = layout.main.into_iter().chain(0..BUSES).filter_map(|b| self.slots[SOURCES + b].line);
+            let main = chosen.filter_map(|l| self.lines[l].as_ref()).find(|l| matches!(l.plug, Plug::Output(_)));
+            let sound = main.map_or(Sound::default(), |l| self.sound_of(&l.plug));
+            self.shared.baton.start_with(sound.frames_at(self.sound.rate));
         }
         // after closing what's removed, and before opening what's new
         if self.version != layout.version || self.cables.is_some_and(|t| Instant::now() >= t) {
@@ -2115,27 +2172,22 @@ impl Supervisor {
         if let Some(at) = order.iter().position(|l| Some(*l) == chosen) {
             order[..=at].rotate_right(1);
         }
-        self.follow_main(&layout, chosen, &order);
-        // what only inserts go to can't be the clock: it isn't the main output of anything
-        let of_bus = |s: &Self, line: usize| s.slots[SOURCES..SOURCES + BUSES].iter().any(|b| b.line == Some(line));
-        if let Some(old) = self.master.filter(|m| !of_bus(self, *m)) {
-            self.close(old);
-            self.lines[old].iter_mut().for_each(|l| l.retry = None);
-        }
-        if self.master.is_none() {
-            // an output that follows the clock can't become it while it runs
-            let line = |i: &usize| self.lines[*i].as_ref();
-            let follows = |i: &&usize| line(i).is_some_and(|l| matches!(l.plug, Plug::Output(_)) && l.stream.is_some());
-            if let Some(i) = order.iter().filter(|i| of_bus(self, **i)).find(follows).copied() {
-                self.close(i);
-                self.lines[i].iter_mut().for_each(|l| l.retry = None);
-            }
-        }
+        self.choose_clock(&layout, chosen, &order);
         for i in order {
             let clock = self.has_clock(i);
-            if let Some(line) = self.lines[i].as_mut().filter(|l| l.stream.is_some() && l.direct != clock) {
-                line.retry = None;
-                self.close(i);
+            if let Some(line) = self.lines[i].as_mut().filter(|l| l.stream.is_some()) {
+                let old = line.direct != clock || line.stream.as_mut().is_some_and(Stream::is_old);
+                let twice = match &line.plug {
+                    Plug::Input(id) => platform::opens_twice(id),
+                    Plug::App { .. } => true,
+                    _ => false,
+                };
+                if old && twice {
+                    self.open_beside(i);
+                } else if old {
+                    line.retry = None;
+                    self.close(i);
+                }
             }
             let due = |l: &&Line| l.stream.is_none() && l.retry.is_none_or(|t| Instant::now() >= t);
             let Some(plug) = self.lines[i].as_ref().filter(due).map(|l| l.plug.clone()) else { continue };
@@ -2169,28 +2221,130 @@ impl Supervisor {
         self.report();
     }
 
-    /// Makes way for another main output if one was chosen, or if the chosen one is back. That has to run already, so
-    /// that nothing stops for a device that doesn't work.
-    fn follow_main(&mut self, layout: &Layout, chosen: Option<usize>, order: &[usize]) {
+    /// Finds out who's the clock, and passes that on if another main output was chosen, if the chosen one is back, or if
+    /// there is none. The new one has to run already, so that nothing stops for a device that doesn't work.
+    fn choose_clock(&mut self, layout: &Layout, chosen: Option<usize>, order: &[usize]) {
+        let baton = self.shared.baton.clone();
+        let leader = baton.leader();
+        let leads = |l: &Option<Line>| l.as_ref().is_some_and(|l| l.stream.is_some() && l.opening == leader);
+        let master = self.lines.iter().position(leads).filter(|_| leader != NOBODY);
+        if master != self.master {
+            self.master = master;
+            let line = master.and_then(|m| self.lines[m].as_ref());
+            *lock(&self.shared.main) =
+                line.and_then(|l| l.stream.as_ref().map(|stream| (stream.activity.clone(), l.before)));
+            self.forget_blocks();
+        }
+        // what only inserts go to can't be the clock: it isn't the main output of anything
+        let of_bus = |l: usize| self.slots[SOURCES..SOURCES + BUSES].iter().any(|b| b.line == Some(l));
         let runs = |l: &usize| {
             let line = self.lines[*l].as_ref().filter(|l| matches!(l.plug, Plug::Output(_)));
-            line.and_then(|l| l.stream.as_ref()).is_some_and(|s| s.activity.frames.load(Relaxed) > 0)
+            let frames = line.and_then(|l| l.stream.as_ref()).map(|s| s.activity.frames.load(Relaxed));
+            of_bus(*l) && frames.is_some_and(|f| f > 0)
         };
+        let first = || order.iter().copied().find(runs);
+        let keeps = master.filter(|m| of_bus(*m));
+        let heir = self.heir.map(|h| h.0).filter(runs);
         let next = match layout.main {
-            Some(_) => chosen.filter(runs),
+            Some(_) if chosen.as_ref().is_some_and(runs) => chosen,
             // without a choice, nothing changes by itself
-            None if self.main.is_some() => {
-                let buses = &self.slots[SOURCES..SOURCES + BUSES];
-                order.iter().copied().filter(|l| buses.iter().any(|b| b.line == Some(*l))).find(runs)
-            }
-            None => None,
+            None if self.main.is_some() => first(),
+            _ => heir.or(keeps).or_else(first),
         };
         self.main = layout.main;
-        if self.master.is_some() && next.is_some() && next != self.master {
-            // links never forget the largest block there was
-            for i in 0..self.lines.len() {
-                self.close(i);
-                self.lines[i].iter_mut().for_each(|l| l.retry = None);
+        let next = next.filter(|n| Some(*n) != master);
+        if next != self.heir.map(|h| h.0) {
+            self.heir = next.map(|n| (n, Instant::now()));
+            baton.expect(next.map_or(0, |n| self.block_of(n)));
+        }
+        let Some((next, since)) = self.heir else {
+            if master.is_some() && keeps.is_none() {
+                baton.release();
+            }
+            return;
+        };
+        // an input that has the clock's blocks needs a link first
+        let bound = self.lines.iter().flatten().any(|l| l.direct && l.stream.is_some());
+        let larger = self.block_of(next) > baton.block() + 2;
+        if !bound && (!larger || since.elapsed() > ROOM || since.elapsed() > 2 * WARM && self.have_room()) {
+            baton.pass_to(self.lines[next].as_ref().map_or(NOBODY, |l| l.opening));
+        }
+    }
+    /// How many of the engine's frames a device's blocks have
+    fn block_of(&self, line: usize) -> u32 {
+        let stream = self.lines[line].as_ref().and_then(|l| l.stream.as_ref());
+        stream.map_or(0, |s| (s.block as f64 * self.sound.rate as f64 / s.shape.rate as f64).ceil() as u32)
+    }
+    /// Whether all links have as much sound as they'd like
+    fn have_room(&self) -> bool {
+        let links =
+            self.lines.iter().flatten().filter(|l| l.stream.is_some() && !l.direct).filter_map(|l| l.link.as_ref());
+        links.into_iter().all(|l| l.delay() >= l.target() - self.sound.rate as f64 * 0.001)
+    }
+    /// How long nothing has to be looked at
+    fn patience(&self) -> Duration {
+        let starts = |l: &Line| match (&l.stream, &l.plug) {
+            (Some(stream), Plug::Output(_)) => self.master.is_none() && stream.activity.frames.load(Relaxed) == 0,
+            _ => l.part != Part::InUse,
+        };
+        let waits = self.heir.is_some_and(|(next, _)| self.block_of(next) > self.shared.baton.block() + 2);
+        match self.lines.iter().flatten().any(starts) || self.shared.baton.next() != NOBODY || self.heir.is_some() {
+            true if waits => 10 * SOON,
+            true => SOON,
+            false => CHECK,
+        }
+    }
+
+    /// Opens an input again beside the one that's open. Later, it takes its place.
+    fn open_beside(&mut self, i: usize) {
+        let takes = |l: &Line| matches!(l.part, Part::Spare(old, _) if old == i);
+        if self.lines.iter().flatten().any(takes) {
+            return;
+        }
+        let free = (0..FEEDS).find(|l| self.lines[*l].is_none());
+        let Some(line) = self.lines[i].as_mut().filter(|l| l.retry.is_none_or(|t| Instant::now() >= t)) else { return };
+        let Some(free) = free else {
+            line.retry = None;
+            return self.close(i);
+        };
+        let (plug, name, stereo) = (line.plug.clone(), line.name.clone(), line.stereo);
+        // should this one not work
+        line.retry = Some(Instant::now() + RETRY);
+        let part = Part::Spare(i, Instant::now());
+        self.lines[free] = Some(Line { part, name, ..Line::new(plug.clone(), stereo) });
+        if self.open(free, &plug).is_err() {
+            self.lines[free] = None;
+        }
+    }
+    /// Lets lines take the place of others, and closes those.
+    fn change_over(&mut self) {
+        for i in 0..FEEDS {
+            let Some(line) = &mut self.lines[i] else { continue };
+            match line.part {
+                Part::InUse => {}
+                Part::Leaving(until) if Instant::now() < until => {}
+                Part::Leaving(_) => {
+                    self.close(i);
+                    self.lines[i] = None;
+                }
+                Part::Spare(old, since) => {
+                    let fails = line.stream.as_mut().is_none_or(|s| s.failure().is_some());
+                    let ready = line.stream.as_ref().is_some_and(|s| s.activity.frames.load(Relaxed) > 0);
+                    let (plug, direct) = (line.plug.clone(), line.direct);
+                    let same = |l: &&mut Line| l.plug == plug && l.part == Part::InUse;
+                    let still = self.lines[old].as_mut().filter(same);
+                    if fails || still.is_none() || direct != self.has_clock(i) {
+                        self.close(i);
+                        self.lines[i] = None;
+                    } else if ready && since.elapsed() > WARM {
+                        if let Some(old) = &mut self.lines[old] {
+                            old.part = Part::Leaving(Instant::now() + OVERLAP);
+                        }
+                        if let Some(line) = &mut self.lines[i] {
+                            line.part = Part::InUse;
+                        }
+                    }
+                }
             }
         }
     }
@@ -2339,7 +2493,8 @@ impl Supervisor {
 
     /// Whether a line is the input of the device that's the clock, so that both have the same blocks.
     fn has_clock(&self, i: usize) -> bool {
-        let master = self.master.and_then(|m| self.lines[m].as_ref());
+        // one that's about to leave has nobody with its blocks
+        let master = self.master.filter(|_| self.heir.is_none()).and_then(|m| self.lines[m].as_ref());
         match (self.lines[i].as_ref().map(|l| &l.plug), master.map(|m| (&m.plug, m.stream.as_ref()))) {
             (Some(Plug::Input(input)), Some((Plug::Output(output), Some(stream)))) => {
                 input == output && stream.shape.rate == self.sound.rate
@@ -2357,12 +2512,13 @@ impl Supervisor {
         }
         let was_open = line.stream.take().is_some();
         line.link = None;
+        // until now, somebody stood in
+        self.shared.baton.leave(line.opening);
         if self.master == Some(i) {
             self.master = None;
-            self.shared.clock.store(0, Release);
             *lock(&self.shared.main) = None;
-            self.forget_blocks();
-        } else if was_open {
+        }
+        if was_open {
             // if the engine doesn't take it, the link just stays silent until it's replaced
             let mut patch = lock(&self.shared.patch);
             let _ = if i < FEEDS { patch.feed(i, None) } else { patch.output(i - FEEDS, None) };
@@ -2373,31 +2529,24 @@ impl Supervisor {
         self.openings += 1;
         let (sound, opening) = (self.sound_of(plug), self.openings);
         let busy = |e| format!("the mixer isn't running: {e:?}");
-        let mut link = None;
+        let link;
         let clock = self.has_clock(i);
-        let stream = if matches!(plug, Plug::Output(_))
-            && self.master.is_none()
-            && self.slots[SOURCES..SOURCES + BUSES].iter().any(|b| b.line == Some(i))
-        {
+        let mut before = 0.0;
+        let stream = if matches!(plug, Plug::Output(_)) {
             let (shared, output) = (self.shared.clone(), i - FEEDS);
-            let mut before = 0.0;
+            let mut sender = None;
             let make = |shape: Shape| -> OutputFn {
-                let mut master = Master::new(sound.rate, shape.rate, shape.pairs());
-                before = master.delay() as f64 / sound.rate as f64 * 1e9;
-                Box::new(move |out, now| {
-                    // the timer stops when the device really runs
-                    shared.clock.store(opening, Release);
-                    match shared.engine.try_lock() {
-                        Ok(mut engine) => master.render(&mut engine, output, out, now),
-                        Err(_) => out.fill([0.0; 2]),
-                    }
-                })
+                let (s, receiver) = link_wide(sound.rate, shape.rate, shape.pairs());
+                sender = Some(s);
+                let (rates, conductor) = ((sound.rate, shape.rate), shared.conductor.clone());
+                let mut player = Player::new(opening, output, rates, receiver, conductor, shared.baton.clone());
+                before = player.delay() as f64 / sound.rate as f64 * 1e9;
+                Box::new(move |out, now| player.play(out, now))
             };
-            // it may have run before it failed
-            let stream = open_output(plug, sound, make).inspect_err(|_| self.shared.clock.store(0, Release))?;
-            self.master = Some(i);
-            *lock(&self.shared.main) = Some((stream.activity.clone(), before));
-            self.forget_blocks();
+            let stream = open_output(plug, sound, make)?;
+            let sender = sender.ok_or("the device didn't start")?;
+            link = Some(sender.stats());
+            lock(&self.shared.patch).output(output, Some(sender)).map_err(busy)?;
             stream
         } else if plug.plays() {
             // it has its own clock
@@ -2447,7 +2596,7 @@ impl Supervisor {
         };
         if let Some(line) = &mut self.lines[i] {
             (line.stream, line.link, line.opening) = (Some(stream), link, opening);
-            (line.sound, line.direct) = (sound, clock);
+            (line.sound, line.direct, line.before) = (sound, clock, before);
         }
         Ok(())
     }
@@ -2463,6 +2612,8 @@ impl Supervisor {
             let line = slot.line.and_then(|l| self.lines[l].as_ref());
             let (stream, link) = (line.and_then(|l| l.stream.as_ref()), line.and_then(|l| l.link.as_ref()));
             let rate = stream.map_or(0, |s| s.shape.rate);
+            // it has a link only for when it isn't the clock any more
+            let leads = slot.line.is_some() && slot.line == self.master;
             let link_rate = if brings(i) { rate } else { self.sound.rate };
             let network = line.and_then(|l| match &l.plug {
                 Plug::Sendspin(id, _) => self.shared.sendspin.status(id).problem,
@@ -2485,7 +2636,7 @@ impl Supervisor {
                 silent: brings(i) && stream.is_some_and(|s| !s.activity.heard.load(Relaxed)),
                 glitches: slot.glitches + since.map_or(0, |(line, (_, before))| line.glitches() - before),
                 drift_ppm: link.map_or(0.0, |l| l.drift_ppm()),
-                delay_ms: link.map_or(0.0, |l| l.delay() / link_rate.max(1) as f64 * 1e3),
+                delay_ms: link.filter(|_| !leads).map_or(0.0, |l| l.delay() / link_rate.max(1) as f64 * 1e3),
                 opened: slot.opened,
             }
         };
@@ -2497,6 +2648,7 @@ impl Supervisor {
             // several can share it
             master: self
                 .master
+                .or(self.heir.map(|h| h.0))
                 .and_then(|m| self.main.into_iter().chain(0..BUSES).find(|b| self.slots[SOURCES + b].line == Some(m))),
             cables: self.cable_problem.clone(),
             daws: self.daw.as_ref().map_or((0, 0), |d| (d.programs(), d.late())),

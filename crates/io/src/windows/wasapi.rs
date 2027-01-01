@@ -5,9 +5,9 @@ use crate::stream::{Activity, Backend, InputFn, OutputFn, Shape, Stream, scratch
 use crate::volume::{NONE, Turns, Volume};
 use crate::{Device, Result, Sound};
 use busmix_engine::{Frame, MAX_BLOCK, now_ns};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, Sender, channel, sync_channel};
+use std::sync::{Arc, Mutex, MutexGuard, Once};
 use std::thread::JoinHandle;
 use windows::Win32::Devices::DeviceAndDriverInstallation::*;
 use windows::Win32::Devices::FunctionDiscovery::{PKEY_Device_DeviceDesc, PKEY_Device_FriendlyName};
@@ -31,6 +31,54 @@ const DEVICE_FORMAT: PROPERTYKEY =
 pub(super) fn enumerator() -> Result<IMMDeviceEnumerator> {
     com();
     unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.map_err(at("MMDeviceEnumerator"))
+}
+
+type Watcher = Box<dyn Fn() -> bool + Send>;
+static WATCHERS: Mutex<Vec<Watcher>> = Mutex::new(vec![]);
+
+fn watchers() -> MutexGuard<'static, Vec<Watcher>> {
+    WATCHERS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[implement(IMMNotificationClient)]
+struct Changes;
+impl Changes {
+    fn tell() -> windows::core::Result<()> {
+        watchers().retain(|watcher| watcher());
+        Ok(())
+    }
+}
+impl IMMNotificationClient_Impl for Changes_Impl {
+    fn OnDeviceStateChanged(&self, _: &PCWSTR, _: DEVICE_STATE) -> windows::core::Result<()> {
+        Changes::tell()
+    }
+    fn OnDeviceAdded(&self, _: &PCWSTR) -> windows::core::Result<()> {
+        Changes::tell()
+    }
+    fn OnDeviceRemoved(&self, _: &PCWSTR) -> windows::core::Result<()> {
+        Changes::tell()
+    }
+    fn OnDefaultDeviceChanged(&self, _: EDataFlow, _: ERole, _: &PCWSTR) -> windows::core::Result<()> {
+        Changes::tell()
+    }
+    fn OnPropertyValueChanged(&self, _: &PCWSTR, _: &PROPERTYKEY) -> windows::core::Result<()> {
+        // volumes and names, many times a second
+        Ok(())
+    }
+}
+
+pub(super) fn watch(watcher: Watcher) {
+    static LISTENS: Once = Once::new();
+    watchers().push(watcher);
+    LISTENS.call_once(|| {
+        // without it, changes are found a little later
+        let Ok(enumerator) = enumerator() else { return };
+        let changes: IMMNotificationClient = Changes.into();
+        if unsafe { enumerator.RegisterEndpointNotificationCallback(&changes) }.is_ok() {
+            // for as long as the program runs
+            std::mem::forget((enumerator, changes));
+        }
+    });
 }
 
 pub(super) fn id(device: &IMMDevice) -> Option<String> {

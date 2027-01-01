@@ -426,7 +426,7 @@ pub fn main_output(layout: &Layout, status: &Status) -> Vec<Row> {
     let instead = layout.main.filter(|m| gone(*m) && status.master != Some(*m));
     rows.push(Row::Note(match (instead.and_then(name), status.master.and_then(name)) {
         (Some(chosen), Some(other)) => format!("{other} is used until {chosen} is back."),
-        _ => "It has the least delay, as the mixer follows it. Changing it stops all sound for a moment.".into(),
+        _ => "It has the least delay, as the mixer follows it.".into(),
     }));
     rows
 }

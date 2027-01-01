@@ -32,8 +32,13 @@ impl Master {
     /// Fills `out` with what goes to an output, making the engine mix exactly as much as that takes. The pairs of each
     /// frame come one after the other.
     pub fn render(&mut self, engine: &mut Engine, output: usize, out: &mut [Frame], now_ns: u64) {
+        let pairs = self.pairs;
+        self.render_with(out, |out| engine.render(Some(output), out, pairs, now_ns));
+    }
+    /// The same, if `mix` makes the engine do it.
+    pub(crate) fn render_with(&mut self, out: &mut [Frame], mut mix: impl FnMut(&mut [Frame])) {
         let Some(resampler) = &mut self.resampler else {
-            return engine.render(Some(output), out, self.pairs, now_ns);
+            return mix(out);
         };
         for out in out.chunks_mut(MAX_BLOCK * self.pairs) {
             // counted the same way as below, so that rounding can't make them differ
@@ -45,7 +50,7 @@ impl Master {
                 fraction = fraction.fract();
             }
             let rendered = &mut self.rendered[..needed * self.pairs];
-            engine.render(Some(output), rendered, self.pairs, now_ns);
+            mix(rendered);
             let mut next = rendered.chunks_exact(self.pairs);
             for frame in out.chunks_exact_mut(self.pairs) {
                 self.fraction += self.step;

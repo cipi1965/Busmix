@@ -447,8 +447,7 @@ mod unplugging {
         let bus = |n| format!("device = \"busmix-test-{n}\"\nmute = true");
         let session = Session::start(&setup(&[TONE], &[&bus(1), &bus(2)]), None).unwrap();
         let both = |s: &Session| running(&s.status().buses[0]) && running(&s.status().buses[1]);
-        until(&session, "both outputs run", both);
-        assert_eq!(session.status().master, Some(0));
+        until(&session, "both outputs run", |s| both(s) && s.status().master == Some(0));
 
         drop(one);
         until(&session, "A2 becomes the clock", |s| {
@@ -469,6 +468,193 @@ mod unplugging {
         for (b, a) in before.sources.iter().chain(&before.buses).zip(after.sources.iter().chain(&after.buses)) {
             assert_eq!(b.glitches, a.glitches, "{a:?}");
         }
+    }
+
+    /// How long the others hear nothing while devices come and go: cargo test -p busmix-io --features probe
+    #[cfg(feature = "probe")]
+    #[test]
+    #[ignore = "opens the Mac's default output (silently)"]
+    fn others_play_on_while_devices_come_and_go() {
+        use busmix_io::probe::HEARD;
+        let pause = |ms| std::thread::sleep(Duration::from_millis(ms));
+        // what a device was given: the longest silence in ms, and how many samples don't go on with the tone
+        let heard = |device: &Fake| {
+            let all = HEARD.lock().unwrap().replace(vec![]).unwrap_or_default();
+            let blocks: Vec<_> = all.iter().filter(|b| b.device == device.0).collect();
+            let k = 2.0 * (440.0 / 48_000.0 * std::f32::consts::TAU).cos();
+            let (mut last, mut longest, mut jumps, mut a, mut b) = (None, 0.0f64, 0, 0.0, 0.0);
+            for block in &blocks {
+                for (i, x) in block.samples.iter().enumerate() {
+                    let at = block.at_ns as f64 / 1e6 + i as f64 / 48.0;
+                    if x.abs() > 0.002 {
+                        longest = longest.max(at - last.replace(at).unwrap_or(at));
+                    }
+                    jumps += ((k * b - a - x).abs() > 0.001) as usize;
+                    (a, b) = (b, *x);
+                }
+            }
+            assert!(blocks.len() > 50, "it hardly ran");
+            (longest, jumps)
+        };
+        let steady = |what: &str, (silence, jumps): (f64, usize)| {
+            println!("{what}: silent for {silence:.2} ms, {jumps} jumps");
+            // two are where listening began
+            assert!(silence < 3.0 && jumps <= 2, "{what}: silent for {silence} ms, {jumps} jumps");
+        };
+        // the main output's, and that of others
+        for (main, buffer) in [(480, 480), (128, 128), (64, 480)] {
+            let one = Fake::plug_in("busmix-test-20");
+            let two = Fake::plug_in("busmix-test-21");
+            let bus = |n| format!("device = \"busmix-test-{n}\"");
+            let mut config = setup(&[TONE], &[&bus(20), &bus(21)]);
+            config.inputs[0].to.push("b1".into());
+            config.main = Some("b0".into());
+            config.sound.buffer = buffer;
+            config.buffers = [("busmix-test-20".to_owned(), main)].into();
+            let straight =
+                |s: &Session, bus: usize| s.status().master == Some(bus) && s.status().buses[bus].delay_ms == 0.0;
+            let buffer = format!("{main} and {buffer}");
+            *HEARD.lock().unwrap() = Some(vec![]);
+            let session = Session::start(&config, None).unwrap();
+            let both = |s: &Session| running(&s.status().buses[0]) && running(&s.status().buses[1]);
+            until(&session, "both run", |s| both(s) && straight(s, 0));
+            pause(1500);
+            heard(&two);
+            pause(1500);
+            steady(&format!("{buffer}: nothing changes"), heard(&two));
+            drop(one);
+            until(&session, "the other is the clock", |s| straight(s, 1));
+            pause(1500);
+            steady(&format!("{buffer}: the main output leaves"), heard(&two));
+            let one = Fake::plug_in("busmix-test-20");
+            until(&session, "it returns", |s| both(s) && straight(s, 0));
+            pause(1500);
+            steady(&format!("{buffer}: the main output returns"), heard(&two));
+            pause(1000);
+            heard(&one);
+            drop(two);
+            pause(1500);
+            steady(&format!("{buffer}: another leaves"), heard(&one));
+            let _two = Fake::plug_in("busmix-test-21");
+            until(&session, "it returns too", both);
+            pause(1000);
+            steady(&format!("{buffer}: another returns"), heard(&one));
+        }
+        *HEARD.lock().unwrap() = None;
+    }
+
+    /// An input of the main output's device, which has to change with it
+    #[cfg(feature = "probe")]
+    #[test]
+    #[ignore = "opens the Mac's default input and output (silently)"]
+    fn an_input_plays_on_while_its_device_hands_over() {
+        use busmix_io::probe::HEARD;
+        let (one, two) = (Fake::interface("busmix-test-23"), Fake::plug_in("busmix-test-24"));
+        let source = "{ from = { device = \"busmix-test-23\" } }";
+        let bus = |n| format!("device = \"busmix-test-{n}\"");
+        let mut config = setup(&[source], &[&bus(23), &bus(24)]);
+        config.inputs[0].to.push("b1".into());
+        config.main = Some("b0".into());
+        *HEARD.lock().unwrap() = Some(vec![]);
+        let session = Session::start(&config, None).unwrap();
+        for (n, (main, direct)) in [(0, true), (1, false), (0, true), (1, false)].into_iter().enumerate() {
+            HEARD.lock().unwrap().replace(vec![]);
+            session.set_main(Some(main)).unwrap();
+            until(&session, "it's the clock, and the input has what it should", |s| {
+                let s = s.status();
+                s.master == Some(main) && running(&s.sources[0]) && (s.sources[0].delay_ms == 0.0) == direct
+            });
+            std::thread::sleep(Duration::from_millis(700));
+            let all = HEARD.lock().unwrap().replace(vec![]).unwrap();
+            for device in [&one, &two] {
+                // a microphone always has some noise
+                let samples = all.iter().filter(|b| b.device == device.0).flat_map(|b| &b.samples);
+                let (mut now, mut longest) = (0, 0);
+                for x in samples {
+                    now = if *x == 0.0 { now + 1 } else { 0 };
+                    longest = longest.max(now);
+                }
+                println!("to {main}: nothing for {:.1} ms at most", longest as f64 / 48.0);
+                assert!(n == 0 || longest < 48);
+            }
+        }
+        *HEARD.lock().unwrap() = None;
+    }
+
+    /// What an application plays, while it starts and ends other processes that play.
+    #[cfg(feature = "probe")]
+    #[test]
+    #[ignore = "records what a program plays (nobody hears it), which the Mac has to allow"]
+    fn an_application_is_recorded_without_a_pause() {
+        use busmix_io::probe::HEARD;
+        use std::process::{Child, Command};
+        struct Player(Child);
+        impl Drop for Player {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let folder = std::env::temp_dir().join(format!("busmix-app-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        // it begins once it's recorded, which mutes it
+        let file = |name: &str, level: f64| {
+            let sample = |i: u32| match i {
+                0..192_000 => 0,
+                _ => ((i as f64 * 440.0 / 48_000.0 * std::f64::consts::TAU).sin() * level * 32_767.0) as i16,
+            };
+            let samples: Vec<u8> = (0..48_000 * 30).flat_map(|i| sample(i).to_le_bytes()).collect();
+            let mut wav = b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0".to_vec();
+            wav.extend([48_000u32, 96_000].iter().flat_map(|n| n.to_le_bytes()));
+            wav.extend(b"\x02\0\x10\0data");
+            wav.extend((samples.len() as u32).to_le_bytes());
+            wav.extend(samples);
+            let size = (wav.len() as u32 - 8).to_le_bytes();
+            wav[4..8].copy_from_slice(&size);
+            let file = folder.join(name);
+            std::fs::write(&file, wav).unwrap();
+            file
+        };
+        let (tone, nothing) = (file("tone.wav", 0.05), file("nothing.wav", 0.0));
+        let play = |file| Player(Command::new("afplay").arg(file).spawn().unwrap());
+        let first = play(&tone);
+        std::thread::sleep(Duration::from_millis(500));
+        let one = Fake::plug_in("busmix-test-22");
+        let source = "{ from = { app = \"afplay\" } }";
+        *HEARD.lock().unwrap() = Some(vec![]);
+        let session = Session::start(&setup(&[source], &["device = \"busmix-test-22\""]), None).unwrap();
+        until(&session, "both run", |s| running(&s.status().sources[0]) && running(&s.status().buses[0]));
+        std::thread::sleep(Duration::from_secs(5));
+        let silence = || {
+            let all = HEARD.lock().unwrap().replace(vec![]).unwrap();
+            let blocks = all.iter().filter(|b| b.device == one.0);
+            let samples = blocks
+                .flat_map(|b| b.samples.iter().enumerate().map(|(i, x)| (b.at_ns as f64 / 1e6 + i as f64 / 48.0, *x)));
+            let (mut last, mut longest) = (None, 0.0f64);
+            for (at, _) in samples.filter(|(_, x)| x.abs() > 0.002) {
+                longest = longest.max(at - last.replace(at).unwrap_or(at));
+            }
+            last.map(|_| longest)
+        };
+        silence();
+        std::thread::sleep(Duration::from_secs(1));
+        println!("nothing changes: {:?}", silence().expect("nothing is recorded: isn't it allowed?"));
+        let opened = || session.status().sources[0].opened;
+        for what in ["another process", "and another"] {
+            let before = opened();
+            let _second = play(&nothing);
+            until(&session, "it's opened again", |_| opened() > before);
+            std::thread::sleep(Duration::from_millis(1200));
+            let longest = silence().unwrap();
+            println!("{what}: silent for {longest:.2} ms");
+            assert!(longest < 3.0);
+        }
+        std::thread::sleep(Duration::from_millis(1200));
+        println!("that one ended: {:?}", silence());
+        drop(first);
+        *HEARD.lock().unwrap() = None;
+        drop(session);
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     /// An insert's devices run beside the others, and don't set the clock.
@@ -524,9 +710,9 @@ mod unplugging {
         let config = setup(&[TONE], &[&bus("outputs = [1]"), &bus("outputs = [2]"), &bus("")]);
         let session = Session::start(&config, None).unwrap();
         let all = |s: &Session| (0..3).all(|b| running(&s.status().buses[b]));
-        until(&session, "all run", all);
+        let leads = |s: &Session| s.status().master == Some(0) && s.status().buses[0].delay_ms == 0.0;
+        until(&session, "all run", |s| all(s) && leads(s));
         let status = session.status();
-        assert_eq!(status.master, Some(0));
         assert_eq!(
             status.buses[..3].iter().map(|b| b.using.clone()).collect::<Vec<_>>(),
             [vec![1], vec![2], vec![1, 2]]
@@ -671,8 +857,8 @@ mod unplugging {
             println!("{what}: {:.1} ms later, {} glitches", bus.delay_ms, bus.glitches);
             bus.delay_ms
         };
-        until(&session, "both have their size", runs([64, 480]));
-        assert_eq!(session.status().master, Some(0));
+        let first = |s: &Session| s.status().master == Some(0);
+        until(&session, "both have their size", |s| runs([64, 480])(s) && first(s));
         assert_eq!(session.status().buses[1].device.as_deref(), Some("busmix-test-6"));
         let mixed = delay("64 and 480");
         // the one that follows, alone

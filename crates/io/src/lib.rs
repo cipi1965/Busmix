@@ -11,6 +11,8 @@ mod loudness;
 mod midi;
 mod old;
 mod plugins;
+#[cfg(all(feature = "probe", target_os = "macos"))]
+pub mod probe;
 mod recorder;
 mod scenes;
 pub mod sendspin;

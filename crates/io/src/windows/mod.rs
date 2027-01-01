@@ -43,6 +43,14 @@ pub fn open_input(id: &str, sound: Sound, make: impl FnOnce(Shape) -> InputFn) -
 pub fn open_output(id: &str, sound: Sound, make: impl FnOnce(Shape) -> OutputFn) -> Result<Stream> {
     if id.starts_with(ASIO) { asio::open_output(id, sound, make) } else { wasapi::open_output(id, sound, make) }
 }
+/// Whether the inputs of a device can be opened again while they're open. An ASIO driver has only one user.
+pub fn opens_twice(id: &str) -> bool {
+    !id.starts_with(ASIO)
+}
+/// Calls this whenever devices come or go, until it returns false.
+pub fn watch(watcher: Box<dyn Fn() -> bool + Send>) {
+    wasapi::watch(watcher);
+}
 /// Whether any program plays to a virtual output now. It isn't asked here: inserts have the ASIO device.
 pub fn is_played(_id: &str) -> bool {
     true

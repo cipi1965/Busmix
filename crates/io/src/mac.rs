@@ -87,6 +87,10 @@ fn stereo(device: AudioObjectID, scope: u32) -> [usize; 2] {
 /// Only Windows has ASIO devices.
 pub fn try_device(_id: &str) {}
 pub fn try_devices() {}
+/// Whether the inputs of a device can be opened again while they're open.
+pub fn opens_twice(_id: &str) -> bool {
+    true
+}
 pub fn show_panel(_id: &str) -> Result<()> {
     Err("the device has no such window".into())
 }
@@ -319,7 +323,8 @@ struct Joint {
     rate: u32,
     /// Known once it runs
     proc_id: OnceLock<AudioDeviceIOProcID>,
-    side: Mutex<Option<Side>>,
+    /// One more than there are for long: a new one comes before the old one leaves
+    sides: Mutex<[Option<Side>; 2]>,
 }
 
 /// The devices whose outputs run
@@ -341,6 +346,8 @@ struct Client {
     latency: f64,
     /// Nanoseconds in each tick of the system's clock
     tick: f64,
+    #[cfg(feature = "probe")]
+    device: AudioObjectID,
 }
 
 /// Where a channel is: its first sample, the distance to the next one, and how many there are.
@@ -406,7 +413,8 @@ unsafe extern "C-unwind" fn callback(
             }
             Direction::Output(f, joint) => {
                 // it's held only while the inputs join or leave
-                if let Some(side) = joint.side.try_lock().ok().as_deref_mut().and_then(Option::as_mut) {
+                let mut sides = joint.sides.try_lock().ok();
+                for side in sides.iter_mut().flat_map(|s| s.iter_mut()).flatten() {
                     let pairs = side.channels.div_ceil(2);
                     let block = &mut side.block[..frames * pairs];
                     record(buffers(input), block, side.channels, frames);
@@ -414,6 +422,8 @@ unsafe extern "C-unwind" fn callback(
                     (side.make)(block, now);
                 }
                 f(block, now);
+                #[cfg(feature = "probe")]
+                crate::probe::hear(client.device, block, pairs, now);
                 for c in 0..channels {
                     if let Some((to, step, _)) = channel(list, c).filter(|to| to.2 >= frames) {
                         let from = block.iter().skip(c / 2).step_by(pairs).map(|f| f[c % 2]);
@@ -482,17 +492,20 @@ impl Backend for Running {
         if get::<f64>(self.device, kAudioDevicePropertyNominalSampleRate, GLOBAL) != Some(self.rate) {
             return Some("the sample rate changed".into());
         }
-        let (app, processes, output) = self.app.as_ref()?;
-        if *processes != app_processes(app) {
-            return Some("the application started or ended a process".into());
-        }
-        (get(SYSTEM, kAudioHardwarePropertyDefaultOutputDevice, GLOBAL) != Some(*output))
-            .then(|| "the default output changed".into())
+        let (app, ..) = self.app.as_ref()?;
+        app_processes(app).is_empty().then(|| "the application ended".into())
+    }
+    /// The application started or ended a process, or the default output changed.
+    fn is_old(&mut self) -> bool {
+        self.app.as_ref().is_some_and(|(app, processes, output)| {
+            *processes != app_processes(app)
+                || get(SYSTEM, kAudioHardwarePropertyDefaultOutputDevice, GLOBAL) != Some(*output)
+        })
     }
 }
 
-/// Inputs that have joined the outputs. Those may end first.
-struct Joined(Weak<Joint>);
+/// Inputs that have joined the outputs, and which of those they are. The outputs may end first.
+struct Joined(Weak<Joint>, usize);
 
 impl Backend for Joined {
     fn failure(&mut self) -> Option<String> {
@@ -503,10 +516,15 @@ impl Backend for Joined {
 impl Drop for Joined {
     fn drop(&mut self) {
         let Some(joint) = self.0.upgrade() else { return };
-        let side = lock(&joint.side).take();
+        let mut sides = lock(&joint.sides);
+        let side = sides[self.1].take();
+        let last = sides.iter().all(Option::is_none);
+        drop(sides);
         // freed without keeping the callback waiting
         drop(side);
-        use_streams(joint.device, joint.proc_id.get().copied().flatten(), INPUT, 0);
+        if last {
+            use_streams(joint.device, joint.proc_id.get().copied().flatten(), INPUT, 0);
+        }
     }
 }
 
@@ -515,7 +533,7 @@ fn joint(device: AudioObjectID, sound: Sound) -> Option<Arc<Joint>> {
     let mut all = lock(&JOINTS);
     all.retain(|j| j.strong_count() > 0);
     let mut fit = all.iter().filter_map(Weak::upgrade);
-    fit.find(|j| j.device == device && j.rate == sound.rate && lock(&j.side).is_none())
+    fit.find(|j| j.device == device && j.rate == sound.rate && lock(&j.sides).iter().any(Option::is_none))
 }
 
 fn join(joint: &Arc<Joint>, make: impl FnOnce(Shape) -> InputFn) -> Result<Stream> {
@@ -526,10 +544,13 @@ fn join(joint: &Arc<Joint>, make: impl FnOnce(Shape) -> InputFn) -> Result<Strea
     let side =
         Side { make: make(shape), activity: activity.clone(), block: scratch(shape.pairs()), channels: shape.channels };
     use_streams(device, joint.proc_id.get().copied().flatten(), INPUT, 1);
-    *lock(&joint.side) = Some(side);
+    let mut sides = lock(&joint.sides);
+    let place = sides.iter().position(Option::is_none).ok_or("the device's inputs are in use")?;
+    sides[place] = Some(side);
+    drop(sides);
     let block = get(device, kAudioDevicePropertyBufferFrameSize, GLOBAL).unwrap_or(0);
     let [least, most] = limits(device);
-    Ok(Stream::new(shape, activity, Box::new(Joined(Arc::downgrade(joint)))).blocks(block, least, most))
+    Ok(Stream::new(shape, activity, Box::new(Joined(Arc::downgrade(joint), place))).blocks(block, least, most))
 }
 
 /// Turns off the streams the callback doesn't need. Otherwise, playing to a Bluetooth headset would also open its
@@ -617,6 +638,8 @@ fn start(
         last_only,
         latency: if input { 0.0 } else { latency(device) / rate * 1e9 },
         tick: tick(),
+        #[cfg(feature = "probe")]
+        device,
     }));
     let mut proc_id = None;
     let status =
@@ -639,7 +662,7 @@ fn start(
 
 fn plays(device: AudioObjectID, make: impl FnOnce(Shape) -> OutputFn) -> impl FnOnce(Shape) -> Direction {
     move |shape| {
-        let joint = Joint { device, rate: shape.rate, proc_id: OnceLock::new(), side: Mutex::new(None) };
+        let joint = Joint { device, rate: shape.rate, proc_id: OnceLock::new(), sides: Mutex::default() };
         Direction::Output(make(shape), Arc::new(joint))
     }
 }
@@ -742,6 +765,44 @@ pub fn open_app(app: &str, mute: bool, sound: Sound, make: impl FnOnce(Shape) ->
         Some(tap),
         Some((app.to_owned(), processes, output)),
     )
+}
+
+type Watcher = Box<dyn Fn() -> bool + Send>;
+static WATCHERS: Mutex<Vec<Watcher>> = Mutex::new(vec![]);
+
+unsafe extern "C-unwind" fn something_changed(
+    _: AudioObjectID,
+    _: u32,
+    _: NonNull<AudioObjectPropertyAddress>,
+    _: *mut c_void,
+) -> i32 {
+    lock(&WATCHERS).retain(|watcher| watcher());
+    0
+}
+
+/// Calls this whenever devices or the applications that use audio come or go, until it returns false.
+pub fn watch(watcher: Watcher) {
+    static LISTENS: std::sync::Once = std::sync::Once::new();
+    lock(&WATCHERS).push(watcher);
+    LISTENS.call_once(|| {
+        for what in [
+            kAudioHardwarePropertyDevices,
+            kAudioHardwarePropertyDefaultOutputDevice,
+            kAudioHardwarePropertyDefaultInputDevice,
+            kAudioHardwarePropertyProcessObjectList,
+        ] {
+            let what = address(what, GLOBAL);
+            // without it, changes are found a little later
+            unsafe {
+                AudioObjectAddPropertyListener(
+                    SYSTEM,
+                    NonNull::from(&what),
+                    Some(something_changed),
+                    std::ptr::null_mut(),
+                )
+            };
+        }
+    });
 }
 
 const NOT_INSTALLED: &str = "the Busmix driver isn't installed (see crates/mac-driver/install.sh)";

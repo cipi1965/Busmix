@@ -74,6 +74,10 @@ impl Activity {
 pub(crate) trait Backend: Send {
     /// Why the stream has ended or has to be reopened.
     fn failure(&mut self) -> Option<String>;
+    /// It still runs, but should be opened again to have everything.
+    fn is_old(&mut self) -> bool {
+        false
+    }
 }
 
 /// A running stream.
@@ -110,6 +114,9 @@ impl Stream {
             return Some("the device stopped responding".into());
         }
         self.backend.failure()
+    }
+    pub(crate) fn is_old(&mut self) -> bool {
+        self.backend.is_old()
     }
 }
 

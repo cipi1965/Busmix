@@ -152,6 +152,10 @@ pub struct Engine {
     /// The sources of each feed, a bit each
     members: Box<[u128]>,
     source_gains: [f32; SOURCES],
+    /// The feeds that sources are on their way out of, as they have another one now, and how much of them is still heard
+    leaving: Box<[Option<Leaving>]>,
+    /// The sources that leave each feed, a bit each
+    leavers: Box<[u128]>,
     /// Of the inputs, then of the buses: their ways out and back, with the output and the feed
     detours: Box<[Detoured]>,
     outs: Box<[Option<(usize, Tap)>]>,
@@ -195,6 +199,9 @@ pub struct Engine {
     out: Box<[Frame]>,
 }
 
+/// The input, the feed and the channels a source had, and its gain
+type Leaving = (usize, usize, Tap, f32);
+
 struct Strip {
     insert: Inserted,
     /// Its pairs in the last block
@@ -236,6 +243,8 @@ pub fn engine(rate: u32, controls: Arc<Controls>) -> (Engine, Patch) {
         sources: vec![None; SOURCES].into(),
         members: vec![0; FEEDS].into(),
         source_gains: [0.0; SOURCES],
+        leaving: vec![None; SOURCES].into(),
+        leavers: vec![0; FEEDS].into(),
         detours: (0..STRIPS).map(|_| Detoured::new()).collect(),
         outs: vec![None; STRIPS].into(),
         backs: vec![None; STRIPS].into(),
@@ -291,10 +300,34 @@ impl Engine {
         self.take_changes();
         self.effects[0].prepare();
         for block in out.chunks_mut(MAX_BLOCK * pairs) {
-            self.block(block.len() / pairs, now_ns);
             block.fill([0.0; 2]);
-            if let Some(master) = master {
-                self.collect(master, block, pairs);
+            self.block(block.len() / pairs, now_ns, master.map(|master| (master, &mut *block, pairs)));
+        }
+    }
+    /// Links get ready for blocks of so many frames.
+    pub(crate) fn make_room(&mut self, frames: u32) {
+        for output in self.outputs.iter().flatten() {
+            if let Output::Link(sender) = output {
+                sender.make_room(frames);
+            }
+        }
+        for feed in self.feeds.iter_mut().flatten() {
+            if let Feed::Link(receiver) = feed {
+                receiver.make_room(frames);
+            }
+        }
+    }
+    /// From now on, blocks have so many frames. Links that had room for much larger ones keep some of it: with too much
+    /// less at once, they'd have to jump.
+    pub(crate) fn forget_blocks(&mut self, now: u32) {
+        for output in self.outputs.iter().flatten() {
+            if let Output::Link(sender) = output {
+                sender.forget_blocks(now);
+            }
+        }
+        for feed in self.feeds.iter_mut().flatten() {
+            if let Feed::Link(receiver) = feed {
+                receiver.forget_blocks(now);
             }
         }
     }
@@ -308,11 +341,28 @@ impl Engine {
             let old = match change {
                 Change::Feed(i, new) => {
                     let old = Change::Feed(i, std::mem::replace(&mut self.feeds[i], new));
+                    for n in 0..SOURCES {
+                        if self.leavers[i] & 1 << n != 0 {
+                            self.leaving[n] = None;
+                        }
+                    }
+                    self.leavers[i] = 0;
                     self.use_pairs(i);
                     old
                 }
                 Change::Source(i, new) => {
                     let old = std::mem::replace(&mut self.sources[i], new);
+                    let moves = |(input, feed, _): &(usize, usize, Tap)| {
+                        new.is_some_and(|n| n.0 == *input && n.1 != *feed) && self.feeds[*feed].is_some()
+                    };
+                    let moves = old.filter(moves);
+                    if let Some((_, feed, _, _)) = self.leaving[i].take() {
+                        self.leavers[feed] &= !(1 << i);
+                    }
+                    if let Some((input, feed, tap)) = moves {
+                        self.leaving[i] = Some((input, feed, tap, self.source_gains[i]));
+                        self.leavers[feed] |= 1 << i;
+                    }
                     if let Some((_, feed, _)) = old {
                         self.members[feed] &= !(1 << i);
                         self.use_pairs(feed);
@@ -321,7 +371,7 @@ impl Engine {
                         self.members[feed] |= 1 << i;
                         self.use_pairs(feed);
                         // jump: it wasn't heard before
-                        self.source_gains[i] = self.controls.sources[i].target();
+                        self.source_gains[i] = if moves.is_some() { 0.0 } else { self.controls.sources[i].target() };
                     }
                     Change::Source(i, old)
                 }
@@ -357,9 +407,10 @@ impl Engine {
     /// Tells a feed which of its pairs the sources want.
     fn use_pairs(&mut self, feed: usize) {
         if let Some(from) = &mut self.feeds[feed] {
-            let taps = self.sources.iter().flatten().filter(|s| s.1 == feed);
+            let taps = self.sources.iter().flatten().filter(|s| s.1 == feed).map(|s| s.2.used);
+            let leaving = self.leaving.iter().flatten().filter(|s| s.1 == feed).map(|s| s.2.used);
             let backs = self.backs.iter().flatten().filter(|b| b.0 == feed);
-            *from.used() = taps.map(|s| s.2.used).chain(backs.map(|b| b.1.used)).fold(0, |used, u| used | u);
+            *from.used() = taps.chain(leaving).chain(backs.map(|b| b.1.used)).fold(0, |used, u| used | u);
         }
     }
 
@@ -368,8 +419,10 @@ impl Engine {
         let controls = &*self.controls;
         let mut live = 0u64;
         self.detours.iter_mut().for_each(Detoured::begin);
-        for ((from, members), returns) in self.feeds.iter_mut().zip(&self.members).zip(&self.returns) {
-            let Some(from) = from.as_mut().filter(|_| *members != 0 || *returns != 0) else { continue };
+        let all = self.feeds.iter_mut().zip(&self.members).zip(&self.returns).zip(&mut self.leavers);
+        for (((from, members), returns), leavers) in all {
+            let needed = *members != 0 || *returns != 0 || *leavers != 0;
+            let Some(from) = from.as_mut().filter(|_| needed) else { continue };
             let (pairs, used) = (from.pairs(), *from.used());
             let feed = &mut self.feed;
             from.run(frames, now_ns, feed, MAX_BLOCK);
@@ -402,28 +455,34 @@ impl Engine {
                         );
                     }
                 });
-                let now = &mut self.source_gains[n];
-                if *now == 0.0 && target == 0.0 {
-                    continue;
+                add_source(feed, pairs, tap, mixed, (&mut self.source_gains[n], target, self.smoothing), frames);
+            }
+            let mut left = *leavers;
+            while left != 0 {
+                let n = left.trailing_zeros() as usize;
+                left &= left - 1;
+                if let Some((input, _, tap, gain)) = &mut self.leaving[n] {
+                    let mixed = &mut self.inputs[*input];
+                    if live & 1 << *input == 0 {
+                        live |= 1 << *input;
+                        mixed[..controls.inputs[*input].width.pairs()]
+                            .iter_mut()
+                            .for_each(|p| p[..frames].fill([0.0; 2]));
+                    }
+                    add_source(feed, pairs, tap, mixed, (gain, 0.0, self.smoothing), frames);
+                    if *gain != 0.0 {
+                        continue;
+                    }
                 }
-                for start in (0..frames).step_by(RAMP) {
-                    let length = RAMP.min(frames - start);
-                    let (first, last) = step(now, target, self.smoothing);
-                    let slope = (last - first) / length as f32;
-                    tap.each(|from, to, sides, gain| {
-                        if from < pairs {
-                            let from = &feed[from * MAX_BLOCK + start..][..length];
-                            let to = mixed[to][start..start + length].iter_mut();
-                            add_part(from, to, sides, |i| (first + slope * (i + 1) as f32) * gain);
-                        }
-                    });
-                }
+                self.leaving[n] = None;
+                *leavers &= !(1 << n);
             }
         }
         live
     }
 
-    fn block(&mut self, frames: usize, now_ns: u64) {
+    /// `master` is an output, where its sound goes, and how many pairs that has.
+    fn block(&mut self, frames: usize, now_ns: u64, mut master: Option<(usize, &mut [Frame], usize)>) {
         self.note_widths();
         let live = self.take_feeds(frames, now_ns);
         let controls = &*self.controls;
@@ -548,10 +607,20 @@ impl Engine {
         // taking an empty one's place costs no memory
         let mut out = std::mem::take(&mut self.out);
         for i in 0..OUTPUTS {
-            let Some(pairs) = self.outputs[i].as_ref().map(Output::pairs) else { continue };
+            let leads = master.as_mut().filter(|m| m.0 == i).map(|m| (&mut *m.1, m.2));
+            let Some(pairs) = self.outputs[i].as_ref().map(Output::pairs) else {
+                if let Some((to, pairs)) = leads {
+                    self.collect(i, to, pairs);
+                }
+                continue;
+            };
             let out = &mut out[..frames * pairs];
             out.fill([0.0; 2]);
+            // only once: some of it goes on from block to block
             let used = self.collect(i, out, pairs);
+            if let Some((to, _)) = leads.filter(|(_, theirs)| *theirs == pairs) {
+                to.copy_from_slice(out);
+            }
             if let Some(output) = &mut self.outputs[i] {
                 output.send(out, used, now_ns);
             }
@@ -785,6 +854,32 @@ fn grid(routes: &crate::Routes, bus: usize, from: usize, to: usize) -> Grid {
         all
     };
     routes.grid(bus).unwrap_or(USUAL[from - 1][to - 1])
+}
+
+/// Mixes what a source has of its feed into its input, on the way from its gain now to the one it should have.
+fn add_source(
+    feed: &[Frame],
+    pairs: usize,
+    tap: &Tap,
+    mixed: &mut Wide,
+    (now, target, smoothing): (&mut f32, f32, f32),
+    frames: usize,
+) {
+    if *now == 0.0 && target == 0.0 {
+        return;
+    }
+    for start in (0..frames).step_by(RAMP) {
+        let length = RAMP.min(frames - start);
+        let (first, last) = step(now, target, smoothing);
+        let slope = (last - first) / length as f32;
+        tap.each(|from, to, sides, gain| {
+            if from < pairs {
+                let from = &feed[from * MAX_BLOCK + start..][..length];
+                let to = mixed[to][start..start + length].iter_mut();
+                add_part(from, to, sides, |i| (first + slope * (i + 1) as f32) * gain);
+            }
+        });
+    }
 }
 
 /// Moves a gain one step towards its target; returns the old and new values.
