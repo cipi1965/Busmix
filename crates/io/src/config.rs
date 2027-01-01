@@ -1,5 +1,5 @@
 use crate::{Compressor, Ducking, Equalizer, Gate, Limiter, NoiseRemoval, Recorder, Result, Shape, old, vban};
-use busmix_engine::{BUSES, CHANNELS, Cell, Grid, INPUTS, Level, Matrix, Mix, Routes, SOURCES};
+use busmix_engine::{BUSES, CHANNELS, Cell, Grid, INPUTS, Lag, Level, Matrix, Mix, Routes, SOURCES};
 use busmix_plugin_link::Kind;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -324,6 +324,9 @@ pub struct Input {
     pub detour: Detour,
     #[serde(default, rename = "plugin", skip_serializing_if = "Vec::is_empty")]
     pub plugins: Vec<Plugin>,
+    /// How loud it should be, in LUFS, for its loudness tab
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loudness_target: Option<f32>,
     /// All mixed together
     #[serde(default, rename = "source", skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<Source>,
@@ -351,6 +354,7 @@ impl Input {
             ducking: Ducking::default(),
             detour: Detour::default(),
             plugins: vec![],
+            loudness_target: None,
             sources: vec![],
         }
     }
@@ -432,6 +436,58 @@ pub struct Bus {
     /// What its sound goes through, before the fader
     #[serde(default, rename = "plugin", skip_serializing_if = "Vec::is_empty")]
     pub plugins: Vec<Plugin>,
+    /// The last thing on the way to its device, to applications and to the network
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub delay: Delay,
+    /// How loud it should be, in LUFS, for its loudness tab
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loudness_target: Option<f32>,
+}
+
+/// How much later a bus plays, in milliseconds.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Delay {
+    pub on: bool,
+    /// All of it
+    pub all: f32,
+    /// More for each of its channels, in their order. The others have none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub channels: Vec<f32>,
+}
+
+impl Delay {
+    pub(crate) fn check(&self, channels: usize) -> Result<()> {
+        if !(0.0..=Lag::MOST).contains(&self.all) {
+            return Err(format!("a delay can be 0 to {} ms, not {}", Lag::MOST, self.all));
+        }
+        if self.channels.len() > channels {
+            return Err(format!("there are {} delays for {channels} channels", self.channels.len()));
+        }
+        match self.channels.iter().find(|ms| !(0.0..=Lag::MOST_MORE).contains(*ms)) {
+            Some(ms) => Err(format!("a channel's delay can be 0 to {} ms, not {ms}", Lag::MOST_MORE)),
+            None => Ok(()),
+        }
+    }
+    pub(crate) fn of(lag: &Lag) -> Self {
+        let round = |ms: f32| (ms * 10.0).round() / 10.0;
+        let mut channels: Vec<_> = lag.channels.iter().map(|c| round(c.get())).collect();
+        channels.truncate(channels.iter().rposition(|ms| *ms > 0.0).map_or(0, |last| last + 1));
+        Self { on: lag.on.load(Relaxed), all: round(lag.all.get()), channels }
+    }
+    pub(crate) fn apply(&self, lag: &Lag) {
+        lag.reset();
+        lag.all.set(self.all);
+        self.channels.iter().zip(&lag.channels).for_each(|(ms, channel)| channel.set(*ms));
+        lag.on.store(self.on, Relaxed);
+    }
+}
+
+pub(crate) fn check_target(target: Option<f32>) -> Result<()> {
+    match target {
+        Some(lufs) if !(-60.0..0.0).contains(&lufs) => Err(format!("{lufs} LUFS can't be a target: use -60 to -1")),
+        _ => Ok(()),
+    }
 }
 
 impl Bus {
@@ -465,6 +521,8 @@ impl Bus {
             limiter: Limiter::default(),
             detour: Detour::default(),
             plugins: vec![],
+            delay: Delay::default(),
+            loudness_target: None,
         }
     }
 }
@@ -707,6 +765,9 @@ impl Config {
         }
         let widths = self.inputs.iter().map(|i| i.channels).chain(self.buses.iter().map(|b| b.channels));
         widths.into_iter().try_for_each(check_channels)?;
+        self.buses.iter().try_for_each(|b| b.delay.check(b.channels).map_err(|e| format!("{}: {e}", b.name)))?;
+        let targets = self.inputs.iter().map(|i| i.loudness_target);
+        targets.chain(self.buses.iter().map(|b| b.loudness_target)).try_for_each(check_target)?;
         for input in &self.inputs {
             input.sources.iter().try_for_each(|s| check_chosen(&s.channels, input.channels))?;
         }

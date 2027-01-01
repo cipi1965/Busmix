@@ -717,6 +717,8 @@ impl Mixer {
             | List::Picker(_)
             | List::Matrix(_)
             | List::Analyzer(_)
+            | List::Delay(_)
+            | List::Loudness(_)
             | List::Insert(_)
             | List::Sendspin(_)
             | List::Streams(_)

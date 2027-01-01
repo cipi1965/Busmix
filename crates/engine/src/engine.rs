@@ -4,6 +4,8 @@ use crate::duck::{Ducked, Heard, listen};
 use crate::effects::{Chain, Limiting};
 use crate::grid::{Gains, Grid};
 use crate::insert::{Insert, Inserted};
+use crate::lag::Line;
+use crate::loudness::{Weighing, all_weighing};
 use crate::matrix::{Crossed, Fold, Folded};
 use crate::shared::{Drain, Feed, Output, Supply};
 use crate::tap::{Tap, add_part};
@@ -31,6 +33,8 @@ enum Change {
     Bus(usize, Option<(usize, Tap)>),
     /// For the way from a strip to a bus, or to a bus's device: as in [`way`]
     Converter(usize, Option<Box<Converter>>),
+    /// Of a bus
+    Line(usize, Option<Box<Line>>),
     /// Inputs, then buses
     Insert(usize, Option<Box<dyn Insert>>),
     /// Where the sound of those goes out, and where it comes back
@@ -93,6 +97,10 @@ impl Patch {
         let valid = strip < STRIPS && bus.map_or(strip >= INPUTS, |b| b < BUSES);
         self.send(valid, Change::Converter(way(strip, bus), converter))
     }
+    /// Gives a bus what it needs to play later, or takes that back. To be taken back only when it isn't in use.
+    pub fn line(&mut self, bus: usize, line: Option<Box<Line>>) -> Result<(), PatchError> {
+        self.send(bus < BUSES, Change::Line(bus, line))
+    }
     /// Sets what an input's sound goes through, after its effects. Not while it has more than 2 channels.
     pub fn input_insert(&mut self, index: usize, insert: Option<Box<dyn Insert>>) -> Result<(), PatchError> {
         self.send(index < INPUTS, Change::Insert(index, insert))
@@ -153,6 +161,9 @@ pub struct Engine {
     /// Of the inputs, then of the buses
     effects: Box<[Chain]>,
     limiters: Box<[Limiting]>,
+    lines: Box<[Option<Box<Line>>]>,
+    /// Of the inputs, then of the buses: how loud they are to people
+    weighing: Box<[Weighing]>,
     /// Of the inputs, then of the buses
     ducks: Box<[Ducked]>,
     /// How loud the inputs are for those
@@ -204,7 +215,7 @@ impl Strip {
 }
 
 pub fn engine(rate: u32, controls: Arc<Controls>) -> (Engine, Patch) {
-    const CHANGES: usize = 2 * (FEEDS + SOURCES + INPUTS + OUTPUTS + TAPS + BUSES + 3 * STRIPS);
+    const CHANGES: usize = 2 * (FEEDS + SOURCES + INPUTS + OUTPUTS + TAPS + 2 * BUSES + 3 * STRIPS);
     let (change, changes) = rtrb::RingBuffer::new(CHANGES);
     // room for everything that can be on its way back
     let (returned, collect) = rtrb::RingBuffer::new(2 * CHANGES);
@@ -231,6 +242,8 @@ pub fn engine(rate: u32, controls: Arc<Controls>) -> (Engine, Patch) {
         returns: vec![0; FEEDS].into(),
         effects: (0..STRIPS).map(|i| Chain::new(rate, i)).collect(),
         limiters: (0..BUSES).map(|_| Limiting::new(rate)).collect(),
+        lines: (0..BUSES).map(|_| None).collect(),
+        weighing: all_weighing(rate),
         ducks: (0..STRIPS).map(|_| Ducked::new(rate)).collect(),
         heard: vec![[0.0; MAX_BLOCK / RAMP]; INPUTS].into(),
         outputs: (0..OUTPUTS).map(|_| None).collect(),
@@ -321,6 +334,7 @@ impl Engine {
                     Change::Bus(i, std::mem::replace(&mut self.taps[i], new))
                 }
                 Change::Converter(i, new) => Change::Converter(i, std::mem::replace(&mut self.converters[i], new)),
+                Change::Line(i, new) => Change::Line(i, std::mem::replace(&mut self.lines[i], new)),
                 Change::Insert(i, new) => Change::Insert(i, self.strips[i].insert.replace(new)),
                 Change::Out(i, new) => Change::Out(i, std::mem::replace(&mut self.outs[i], new)),
                 Change::Back(i, new) => {
@@ -433,6 +447,10 @@ impl Engine {
                 self.strips[i].reset();
                 self.effects[i].rest(&strip.effects);
                 self.detours[i].rest(&strip.detour);
+                match strip.loudness.is_on() {
+                    true => self.weighing[i].silence(&strip.loudness, frames),
+                    false => self.weighing[i].rest(),
+                }
                 continue;
             }
             let state = &mut self.strips[i];
@@ -477,6 +495,14 @@ impl Engine {
                     let duck = shown.map_or(1.0, |d| d[n]);
                     controls.scope.add(input, start..(start + RAMP).min(frames), gain * duck);
                 }
+            }
+            if strip.loudness.is_on() {
+                for (n, start) in (0..frames).step_by(RAMP).enumerate() {
+                    let duck = shown.map_or(1.0, |d| d[n]);
+                    self.weighing[i].run(&strip.loudness, input, start..(start + RAMP).min(frames), gain * duck);
+                }
+            } else {
+                self.weighing[i].rest();
             }
             for bus in bits((strip.routes.bits() | state.sounding) & open) {
                 let to = &mut self.mix[bus][..controls.buses[bus].width.pairs()];
@@ -539,6 +565,8 @@ impl Engine {
             self.effects[INPUTS + b].reset();
             self.detours[INPUTS + b].rest(&self.controls.buses[b].detour);
             self.limiters[b] = Limiting::new(self.rate);
+            self.lines[b].iter_mut().for_each(|l| l.restart());
+            self.weighing[INPUTS + b].rest();
             self.ducks[INPUTS + b] = Ducked::new(self.rate);
             self.forget(b);
             self.mix[b].iter_mut().for_each(|p| p.fill([0.0; 2]));
@@ -618,6 +646,10 @@ impl Engine {
         if scope.watches(INPUTS + b, Spot::Level) {
             scope.add(mix, 0..frames, device);
         }
+        match bus.loudness.is_on() {
+            true => self.weighing[INPUTS + b].run(&bus.loudness, mix, 0..frames, device),
+            false => self.weighing[INPUTS + b].rest(),
+        }
         for to in bits((bus.routes.bits() | state.sounding) & open) {
             let mut sounds = false;
             let mixed = &mut state.sends[to];
@@ -633,6 +665,9 @@ impl Engine {
                 *mixed = Default::default();
             }
             state.sounding = state.sounding & !(1 << to) | (sounds as u64) << to;
+        }
+        if let Some(line) = &mut self.lines[b] {
+            line.run(&bus.lag, &mut whole[..state.pairs], frames);
         }
         self.mix[b] = whole;
     }

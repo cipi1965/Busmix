@@ -3,6 +3,7 @@
 use crate::catalog::{Catalog, Found};
 use crate::config::{self, Bus, Config, Conversion, Crossing, Faders, From, Input, Sound, Source, check_name, new_id};
 use crate::files::{self, Only};
+use crate::loudness::{Measure, Meters};
 use crate::plugins::{Event, Manager, PluginPlace, PluginStatus, Strip};
 use crate::recorder::{Recorder, RecorderStatus, Recorders};
 use crate::stream::{Activity, InputFn, OutputFn, Shape, Stream};
@@ -12,8 +13,8 @@ use crate::{
 };
 use busmix_daw_link::{Name, Server};
 use busmix_engine::{
-    BUSES, Cell, Controls, Converter, Downmix, Effects, Engine, Grid, INPUTS, LinkStats, Master, Matrix, Mix, Patch,
-    Routes, SOURCES, STRIPS, Tap, direct, engine, link_wide,
+    BUSES, Cell, Controls, Converter, Downmix, Effects, Engine, Grid, INPUTS, Line as LagLine, LinkStats, Master,
+    Matrix, Measured, Mix, Patch, Routes, SOURCES, STRIPS, Steps, Tap, direct, engine, link_wide,
 };
 use busmix_sendspin::Role;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -158,6 +159,12 @@ impl Strip {
             Strip::Bus(index) => &controls.buses[index].effects,
         }
     }
+    pub fn loudness(self, controls: &Controls) -> &Steps {
+        match self {
+            Strip::Input(index) => &controls.inputs[index].loudness,
+            Strip::Bus(index) => &controls.buses[index].loudness,
+        }
+    }
     pub fn detour(self, controls: &Controls) -> &busmix_engine::Detour {
         match self {
             Strip::Input(index) => &controls.inputs[index].detour,
@@ -209,6 +216,12 @@ impl Layout {
         match strip {
             Strip::Input(index) => self.input(index).map_or(0, |i| i.channels),
             Strip::Bus(index) => self.bus(index).map_or(0, |b| b.channels),
+        }
+    }
+    fn has(&self, strip: Strip) -> bool {
+        match strip {
+            Strip::Input(index) => self.input(index).is_some(),
+            Strip::Bus(index) => self.bus(index).is_some(),
         }
     }
     pub fn plugins(&self, strip: Strip) -> &[PluginPlace] {
@@ -594,6 +607,7 @@ pub(crate) struct Shared {
     turns: Mutex<HashMap<String, bool>>,
     /// To be locked before the layout and the patch
     recorders: Mutex<Recorders>,
+    loudness: Mutex<Meters>,
 }
 
 impl Shared {
@@ -702,6 +716,7 @@ impl Session {
             volumes: Mutex::new([None; BUSES]),
             turns: Mutex::default(),
             recorders: Mutex::new(Recorders::new(config.sound.rate)),
+            loudness: Mutex::default(),
         });
         let (events, heard) = channel();
         let catalog = Catalog::load();
@@ -811,6 +826,7 @@ impl Session {
     pub fn add_input(&self, input: &Input) -> Result<usize> {
         check_name(&input.name)?;
         config::check_channels(input.channels)?;
+        config::check_target(input.loudness_target)?;
         let layout = self.layout();
         let index = free(layout.inputs.iter().map(|i| i.index), INPUTS, "inputs")?;
         let strip = &self.controls().inputs[index];
@@ -826,6 +842,7 @@ impl Session {
         input.ducking.apply(&strip.effects.ducking);
         self.listen(Strip::Input(index), &input.ducking);
         input.detour.apply(&strip.detour);
+        strip.loudness.set_target(input.loudness_target);
         set_routes(&strip.routes, &input.levels, (&input.grids, &input.mixes), &layout);
         layout.buses.iter().filter(|b| input.to.contains(&b.id)).for_each(|b| strip.route(b.index, true));
         let plugins = self.places(&input.plugins);
@@ -848,6 +865,7 @@ impl Session {
         self.edit(|l| l.inputs.retain(|i| i.index != index));
         // unused, it must not keep others silent
         self.controls().close_input(index);
+        lock(&self.shared.loudness).forget(Strip::Input(index).place());
     }
     /// What a strip's ducking listens to and acts on. Inputs and buses that aren't there are left out.
     fn listen(&self, strip: Strip, ducking: &Ducking) {
@@ -955,6 +973,8 @@ impl Session {
                     recorder.into_iter().for_each(|r| r.fit(channels));
                     controls.buses[index].outputs.set(None);
                     controls.buses[index].outputs.set_adaptive(false);
+                    // the first two are always left and right, but others are for other speakers now
+                    controls.buses[index].lag.channels[2..].iter().for_each(|c| c.reset());
                 }
             }
             width.set(channels);
@@ -994,6 +1014,8 @@ impl Session {
         config::check_matrix(bus)?;
         config::check_recorder(bus)?;
         bus.vban.check()?;
+        bus.delay.check(bus.channels)?;
+        config::check_target(bus.loudness_target)?;
         let index = free(self.layout().buses.iter().map(|b| b.index), BUSES, "buses")?;
         self.controls().open_bus(index);
         self.controls().buses[index].width.set(bus.channels);
@@ -1008,6 +1030,8 @@ impl Session {
         self.listen(Strip::Bus(index), &Ducking { acts_on: None, ..bus.ducking.clone() });
         bus.limiter.apply(&effects.limiter);
         bus.detour.apply(&self.controls().buses[index].detour);
+        bus.delay.apply(&self.controls().buses[index].lag);
+        self.controls().buses[index].loudness.set_target(bus.loudness_target);
         let level = &self.controls().buses[index].level;
         level.set_db(bus.gain);
         level.mute.store(bus.mute, Relaxed);
@@ -1210,6 +1234,36 @@ impl Session {
             l.main = l.main.filter(|m| *m != index);
         });
         self.controls().close_bus(index);
+        lock(&self.shared.loudness).forget(Strip::Bus(index).place());
+    }
+
+    /// Whether a bus plays later, by what its [`busmix_engine::Lag`] says.
+    pub fn set_delayed(&self, bus: usize, on: bool) {
+        // the engine gets what it needs for that right away
+        self.edit(|_| self.controls().buses[bus].lag.on.store(on, Relaxed));
+    }
+
+    /// Measures how loud a strip's whole programme is, until it's stopped.
+    pub fn measure(&self, strip: Strip, what: Measure) {
+        if self.layout().has(strip) {
+            lock(&self.shared.loudness).measure(strip.place(), strip.loudness(self.controls()), what);
+        }
+    }
+    /// Keeps the momentary and short-term loudness going for a moment, for who looks at it.
+    pub fn watch_loudness(&self, strip: Strip) {
+        if self.layout().has(strip) {
+            lock(&self.shared.loudness).watch(strip.place(), strip.loudness(self.controls()));
+        }
+    }
+    pub fn loudness(&self, strip: Strip) -> Measured {
+        lock(&self.shared.loudness).measured(strip.place(), strip.loudness(self.controls()))
+    }
+    pub fn is_measured(&self, strip: Strip) -> bool {
+        lock(&self.shared.loudness).is_on(strip.place())
+    }
+    /// The momentary and short-term loudness of the last five minutes, each half second, oldest first
+    pub fn loudness_course(&self, strip: Strip) -> Vec<[f32; 2]> {
+        lock(&self.shared.loudness).course(strip.place())
     }
 
     /// Connects a strip's insert to something else.
@@ -1421,6 +1475,7 @@ impl Session {
                 ducking: ducking(&strip.effects.ducking),
                 detour: detour(&strip.detour, &i.detour),
                 plugins: i.plugins.iter().map(plugin).collect(),
+                loudness_target: strip.loudness.target(),
                 sources: i.sources.iter().map(source).collect(),
             }
         };
@@ -1459,6 +1514,8 @@ impl Session {
                 limiter: Limiter::of(&bus.effects.limiter),
                 detour: detour(&bus.detour, &b.detour),
                 plugins: b.plugins.iter().map(plugin).collect(),
+                delay: config::Delay::of(&bus.lag),
+                loudness_target: bus.loudness.target(),
             }
         };
         Config {
@@ -1627,6 +1684,8 @@ struct Supervisor {
     daw_joined: bool,
     /// The ways that have a converter, and when that was last wanted
     converters: HashMap<(usize, Option<usize>), Instant>,
+    /// The same for the buses that play later
+    lags: HashMap<usize, Instant>,
 }
 
 /// Which channels a strip uses of a device with so many, counted from 0.
@@ -1791,6 +1850,7 @@ impl Supervisor {
             daw_problem: None,
             daw_joined: false,
             converters: HashMap::new(),
+            lags: HashMap::new(),
         }
     }
 
@@ -1893,6 +1953,7 @@ impl Supervisor {
             self.slots.iter_mut().for_each(|s| s.patched = None);
             self.daw_joined = false;
             self.converters.clear();
+            self.lags.clear();
             self.timer = Some(Timer::start(self.shared.clone(), sound.rate));
             self.forget_blocks();
         }
@@ -2059,6 +2120,12 @@ impl Supervisor {
         }
         (0..self.slots.len()).for_each(|i| self.patch(i));
         self.set_converters(&layout);
+        self.set_lags(&layout);
+        lock(&self.shared.loudness).tidy(|place| {
+            let controls = &self.shared.controls;
+            let bus = place.checked_sub(INPUTS);
+            bus.map_or(Strip::Input(place), Strip::Bus).loudness(controls)
+        });
         lock(&self.shared.recorders).tidy(&self.shared.patch);
         while lock(&self.shared.patch).collect().is_some() {}
         self.report();
@@ -2088,6 +2155,25 @@ impl Supervisor {
                 self.lines[i].iter_mut().for_each(|l| l.retry = None);
             }
         }
+    }
+
+    /// Gives the engine what it needs to play buses later.
+    fn set_lags(&mut self, layout: &Layout) {
+        // it fades out after it was turned off
+        const KEEP: Duration = Duration::from_secs(1);
+        let (now, controls) = (Instant::now(), &self.shared.controls);
+        for bus in layout.buses.iter().map(|b| b.index).filter(|b| controls.buses[*b].lag.on.load(Relaxed)) {
+            if let Some(last) = self.lags.get_mut(&bus) {
+                *last = now;
+                continue;
+            }
+            let line = Box::new(LagLine::new(self.sound.rate));
+            if lock(&self.shared.patch).line(bus, Some(line)).is_ok() {
+                self.lags.insert(bus, now);
+            }
+        }
+        let patch = &self.shared.patch;
+        self.lags.retain(|bus, last| now - *last < KEEP || lock(patch).line(*bus, None).is_err());
     }
 
     /// Gives the engine what it needs to make more or fewer channels.

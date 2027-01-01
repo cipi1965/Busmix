@@ -1,8 +1,8 @@
 //! What controllers can do. A command is checked as a whole first: either all of it happens, or none.
 
 use crate::state::{bus_id, input_id, plugin_ids, source_id};
-use busmix_io::engine::{Cell, Controls, Level};
-use busmix_io::{Layout, Result, Session, Strip as Side};
+use busmix_io::engine::{Cell, Controls, Lag, Level, Param};
+use busmix_io::{Layout, Measure, Result, Session, Strip as Side};
 use serde::Deserialize;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard};
@@ -34,6 +34,14 @@ pub struct Set {
     pub on: Option<Switch>,
     /// Starts a new file of a recorder, or ends it
     pub record: Option<Switch>,
+    /// How much later a bus plays, in milliseconds, with the effect `delay`
+    pub ms: Option<f32>,
+    /// With that: more for one of its channels, counted from 1
+    pub channel: Option<usize>,
+    /// Measures how loud a strip's whole programme is, from nothing, or ends that
+    pub measure: Option<Switch>,
+    /// How loud it should be, in LUFS. 0 is no target.
+    pub target: Option<f32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
@@ -45,6 +53,8 @@ pub enum Effect {
     Compressor,
     Ducking,
     Limiter,
+    /// Of a bus, after all others
+    Delay,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
@@ -204,6 +214,7 @@ fn find(set: &Set, layout: &Layout, controls: &Controls) -> Result<Spot> {
         (None, None, Some(effect), None) => match (side, effect) {
             (Side::Bus(_), Effect::Gate) => Err("only inputs have a gate".into()),
             (Side::Input(_), Effect::Limiter) => Err("only buses have a limiter".into()),
+            (Side::Input(_), Effect::Delay) => Err("only buses have a delay".into()),
             _ => Ok(Spot::Effect(side, effect)),
         },
         (None, None, None, Some(id)) => {
@@ -275,6 +286,37 @@ pub fn set(set: &Set, session: &Session, fades: &Fades) -> Result<()> {
         _ => None,
     };
     allowed(set.record.is_some(), recorder.is_some(), "recorder")?;
+    let strip = match spot {
+        Spot::Strip(side) => Some(side),
+        _ => None,
+    };
+    allowed(set.measure.is_some() || set.target.is_some(), strip.is_some(), "loudness")?;
+    if set.target.is_some_and(|t| t != 0.0 && !(-60.0..0.0).contains(&t)) {
+        return Err("a target can be -60 to -1 LUFS, or 0 for none".into());
+    }
+    let delay = match spot {
+        Spot::Effect(Side::Bus(b), Effect::Delay) => Some(b),
+        _ => None,
+    };
+    allowed(set.ms.is_some() || set.channel.is_some(), delay.is_some(), "delay")?;
+    if set.channel.is_some() && set.ms.is_none() {
+        return Err("a channel needs ms".into());
+    }
+    let later: Option<(&Param, f32)> = match (delay, set.ms) {
+        (Some(bus), Some(ms)) => {
+            let (lag, channels) = (&controls.buses[bus].lag, layout.channels(Side::Bus(bus)));
+            let (param, most) = match set.channel {
+                None => (&lag.all, Lag::MOST),
+                Some(n) if (1..=channels).contains(&n) => (&lag.channels[n - 1], Lag::MOST_MORE),
+                Some(n) => return Err(format!("it has {channels} channels, so there's no {n}")),
+            };
+            if !(0.0..=most).contains(&ms) {
+                return Err(format!("that delay can be 0 to {most} ms"));
+            }
+            Some((param, ms))
+        }
+        _ => None,
+    };
     if set.level.is_some() && set.by.is_some() {
         return Err("either level or by".into());
     }
@@ -287,10 +329,10 @@ pub fn set(set: &Set, session: &Session, fades: &Fades) -> Result<()> {
     if set.fade.is_some_and(|s| !(0.0..=3600.0).contains(&s)) {
         return Err("a fade can take 0 to 3600 seconds".into());
     }
-    if [set.level, set.by, set.fade].iter().all(Option::is_none)
-        && [set.mute, set.solo, set.on, set.record].iter().all(Option::is_none)
+    if [set.level, set.by, set.fade, set.ms, set.target].iter().all(Option::is_none)
+        && [set.mute, set.solo, set.on, set.record, set.measure].iter().all(Option::is_none)
     {
-        return Err("say what to set: level, by, mute, solo, on or record".into());
+        return Err("say what to set: level, by, mute, solo, on, record, ms, measure or target".into());
     }
 
     // held until the end, so that toggles and loops are looked at by one controller at a time
@@ -298,6 +340,18 @@ pub fn set(set: &Set, session: &Session, fades: &Fades) -> Result<()> {
     if let (Some(bus), Some(record)) = (recorder, set.record) {
         // comes first, as the disk may not want it
         session.record(bus, record.from(session.recorder(bus).recording))?;
+    }
+    if let Some((param, ms)) = later {
+        param.set(ms);
+    }
+    if let Some(strip) = strip {
+        if let Some(target) = set.target {
+            strip.loudness(controls).set_target(Some(target));
+        }
+        if let Some(measure) = set.measure {
+            let on = measure.from(session.is_measured(strip));
+            session.measure(strip, if on { Measure::Start } else { Measure::Stop });
+        }
     }
     if let (Spot::Send(side, to), Some(on)) = (spot, set.on) {
         let on = on.from(routed(side, controls, to));
@@ -346,6 +400,10 @@ pub fn set(set: &Set, session: &Session, fades: &Fades) -> Result<()> {
             }
         }
         Spot::Source(s) => set.mute.iter().for_each(|m| m.set(&controls.sources[s].mute)),
+        Spot::Effect(Side::Bus(bus), Effect::Delay) => {
+            let now = controls.buses[bus].lag.on.load(Relaxed);
+            set.on.iter().for_each(|on| session.set_delayed(bus, on.from(now)));
+        }
         Spot::Effect(side, effect) => {
             let effects = side.effects(controls);
             let switch = match effect {
@@ -355,6 +413,8 @@ pub fn set(set: &Set, session: &Session, fades: &Fades) -> Result<()> {
                 Effect::Compressor => &effects.compressor.on,
                 Effect::Ducking => &effects.ducking.on,
                 Effect::Limiter => &effects.limiter.on,
+                // inputs have none
+                Effect::Delay => return Ok(()),
             };
             set.on.iter().for_each(|on| on.set(switch));
         }

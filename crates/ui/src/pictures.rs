@@ -5,7 +5,7 @@ use crate::login;
 use crate::mixer::{End, Fader, List, Mixer};
 use crate::updates;
 use busmix_io::engine::{Cell, Mix};
-use busmix_io::{Bus, Config, DetourPlace, FileKind, Paired, Recorder, Session, Strip};
+use busmix_io::{Bus, Config, DetourPlace, FileKind, Measure, Paired, Recorder, Session, Strip};
 use gpui::{AppContext, Bounds, HeadlessAppContext, Point, WindowBounds, px, size};
 use std::path::Path;
 use std::sync::Arc;
@@ -60,6 +60,12 @@ pub fn draw(folder: &Path) -> busmix_io::Result<()> {
         ("insert-bus", Some(List::Insert(Strip::Bus(0)))),
         ("analyzer-large", Some(List::Analyzer(Strip::Input(1)))),
         ("effects-large", Some(List::Effects(Strip::Input(1)))),
+        ("badges", None),
+        ("delay", Some(List::Delay(0))),
+        ("delay-wide", Some(List::Delay(1))),
+        ("loudness", Some(List::Loudness(Strip::Input(1)))),
+        ("loudness-first", Some(List::Loudness(Strip::Input(1)))),
+        ("loudness-stopped", Some(List::Loudness(Strip::Input(1)))),
         ("sendspin-code", Some(List::Sendspin(Strip::Input(4)))),
         ("sendspin", Some(List::Sendspin(Strip::Input(4)))),
         ("sendspin-bus", Some(List::Sendspin(Strip::Bus(0)))),
@@ -160,9 +166,35 @@ pub fn draw(folder: &Path) -> busmix_io::Result<()> {
                     _ => None,
                 };
                 (mixer.pretend_quiet, mixer.pretend_taken) = (name == "vban-quiet", name == "vban-taken");
+                let what = match name {
+                    "loudness" => Measure::Start,
+                    _ => Measure::Stop,
+                };
+                if apart {
+                    mixer.session.measure(Strip::Input(1), what);
+                }
+                mixer.pretend_loudness = name;
                 mixer.pretend_recorder = name.strip_prefix("recorder-");
                 mixer.update();
                 mixer.ends = [-14.0, -20.0];
+                if name == "delay" {
+                    let _ = mixer.session.set_channels(Strip::Bus(0), 4);
+                    let lag = &mixer.controls().buses[0].lag;
+                    lag.all.set(40.0);
+                    lag.channels[2..4].iter().for_each(|c| c.set(35.0));
+                    mixer.session.set_delayed(0, true);
+                }
+                if name.starts_with("loudness") {
+                    let target = (name == "loudness").then_some(-23.0);
+                    mixer.controls().inputs[1].loudness.set_target(target);
+                }
+                if name == "badges" {
+                    let (bus, strip) = (&mixer.controls().buses[0], Strip::Bus(0));
+                    bus.lag.on.store(true, Relaxed);
+                    mixer.set_cell(Fader::Bus(0), End::Bus(1), (0, 1), Cell { on: true, db: -6.0 });
+                    mixer.session.measure(strip, Measure::Start);
+                    mixer.session.measure(Strip::Input(0), Measure::Start);
+                }
                 mixer.reductions[0] = 6.0;
                 mixer.gates[0] = 0.0;
                 if let Some(source) = mixer.sendspin_source(4) {

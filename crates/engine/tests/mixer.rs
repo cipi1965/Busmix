@@ -394,6 +394,13 @@ fn the_audio_thread_never_allocates() {
         s.effects.ducking.everywhere.store(false, Relaxed);
         s.effects.ducking.only.store(0xff00, Relaxed);
     });
+    controls.inputs.iter().for_each(|s| s.loudness.set_on(true));
+    for (b, bus) in controls.buses.iter().enumerate() {
+        bus.loudness.set_on(true);
+        bus.lag.on.store(true, Relaxed);
+        bus.lag.channels[b % 8].set(20.0);
+        r.patch.line(b, Some(Box::new(Line::new(RATE)))).unwrap();
+    }
     let mut receivers = vec![];
     for b in 1..BUSES {
         let (tx, rx) = link(RATE, 44_100);
@@ -427,6 +434,8 @@ fn the_audio_thread_never_allocates() {
             r.controls.inputs[8].detour.on.store(false, Relaxed);
             r.controls.buses[3].level.mute.store(true, Relaxed);
             r.controls.close_bus(5);
+            r.controls.buses[6].lag.all.set(300.0);
+            r.controls.inputs[9].loudness.set_on(false);
             r.controls.inputs[7].width.set(2);
             r.controls.buses[9].width.set(8);
             r.controls.inputs[3].routes.set_grid(4, Some(Grid::default()));
@@ -697,4 +706,83 @@ fn a_strips_sound_can_be_watched() {
     let before = c.scope.latest(&mut out);
     r.run(3, Some(1));
     assert_eq!(c.scope.latest(&mut out), before);
+}
+
+#[test]
+fn a_bus_plays_later_but_others_get_it_at_once() {
+    let mut r = Rig::new(&[0.5]);
+    r.controls.inputs[0].route(0, true);
+    r.controls.send_bus(0, 1, true);
+    near(r.settled(0), 0.5);
+    // when each side ends once the input is muted, in milliseconds: the fader takes a moment itself
+    let ends = |r: &mut Rig| {
+        r.controls.inputs[0].level.mute.store(true, Relaxed);
+        let out = r.run(30, Some(0));
+        r.controls.inputs[0].level.mute.store(false, Relaxed);
+        [0, 1].map(|side| out.iter().rposition(|f| f[side].abs() > 1e-3).unwrap() as f32 / 48.0)
+    };
+    let usual = ends(&mut r);
+    near(r.settled(0), 0.5);
+    let bus = &r.controls.clone().buses[0];
+    bus.lag.on.store(true, Relaxed);
+    bus.lag.all.set(100.0);
+    near(r.settled(0), 0.5);
+    r.patch.line(0, Some(Box::new(Line::new(RATE)))).unwrap();
+    bus.lag.channels[1].set(50.0);
+    r.run(40, Some(0));
+    near(r.settled(0), 0.5);
+    let later = ends(&mut r);
+    assert_eq!([later[0] - usual[0], later[1] - usual[1]], [100.0, 150.0]);
+    // the other one gets the sound without that
+    near(r.run(8, Some(1))[7 * BLOCK], 0.5);
+    // and so does what follows in the place of a closed one
+    r.controls.close_bus(0);
+    assert!(!bus.lag.on.load(Relaxed) && bus.lag.all.get() == 0.0);
+}
+
+#[test]
+fn loudness_is_measured_after_the_fader() {
+    let mut r = Rig::new(&[0.1]);
+    let (input, bus) = (&r.controls.clone().inputs[0], &r.controls.clone().buses[0]);
+    input.route(0, true);
+    let tone = |r: &mut Rig, blocks: usize| {
+        let mut out = vec![[0.0; 2]; BLOCK];
+        for _ in 0..blocks {
+            r.blocks += 1;
+            let now = r.blocks * 10_000_000;
+            // whole periods of 1 kHz in each block
+            let wave = (0..BLOCK).map(|i| [0.1 * (i as f32 / 48.0 * std::f32::consts::TAU).sin(); 2]);
+            r.inputs[0].0.push(wave, now);
+            r.engine.render(Some(0), &mut out, 1, now);
+        }
+    };
+    let (mut of_input, mut of_bus) = (Loudness::new(&input.loudness), Loudness::new(&bus.loudness));
+    input.loudness.set_on(true);
+    bus.loudness.set_on(true);
+    input.level.set_db(-6.0);
+    bus.level.set_db(3.0);
+    tone(&mut r, 100);
+    of_input.start();
+    of_bus.start();
+    [(&mut of_input, &input.loudness), (&mut of_bus, &bus.loudness)].into_iter().for_each(|(l, s)| {
+        l.read(s);
+        l.start();
+    });
+    tone(&mut r, 400);
+    of_input.read(&input.loudness);
+    of_bus.read(&bus.loudness);
+    let (a, b) = (of_input.measured(), of_bus.measured());
+    // a tone of -20 dB on both sides is -20 LUFS
+    assert!((a.integrated.unwrap() + 26.0).abs() < 0.1 && (b.integrated.unwrap() + 23.0).abs() < 0.1, "{a:?} {b:?}");
+    assert!((b.peak.unwrap() + 23.0).abs() < 0.2 && (b.seconds - 4.0).abs() < 0.11, "{b:?}");
+    // nothing more comes once it's off, and a silent input still has time
+    bus.loudness.set_on(false);
+    r.controls.inputs[1].loudness.set_on(true);
+    let mut silent = Loudness::new(&r.controls.inputs[1].loudness);
+    silent.start();
+    tone(&mut r, 100);
+    of_bus.read(&bus.loudness);
+    silent.read(&r.controls.inputs[1].loudness);
+    assert_eq!(of_bus.measured(), b);
+    assert!((silent.measured().seconds - 1.0).abs() < 0.11 && silent.measured().integrated.is_none());
 }

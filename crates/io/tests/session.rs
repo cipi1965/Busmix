@@ -2,8 +2,8 @@
 
 use busmix_io::engine::{Cell, Downmix, Grid, Matrix, Mix};
 use busmix_io::{
-    Bus, Config, Crossing, FileKind, Format, From, Goes, Input, Recorder, Session, SlotStatus, Sound, Source, Strip,
-    new_id,
+    Bus, Config, Crossing, FileKind, Format, From, Goes, Input, Measure, Recorder, Session, SlotStatus, Sound, Source,
+    Strip, new_id,
 };
 use std::time::{Duration, Instant};
 
@@ -817,4 +817,59 @@ fn a_recorder_says_why_it_cannot_start() {
     ] {
         assert!(Config::parse(&format!("[[bus]]\nid = \"b\"\nname = \"B\"\n{bad}\n")).is_err(), "{bad}");
     }
+}
+
+#[test]
+fn a_bus_is_delayed_and_keeps_that() {
+    let wide = "channels = 6\ndelay = { on = true, all = 20.0, channels = [0.0, 5.0, 10.0] }";
+    let session = Session::start(&setup(&[TONE], &[wide]), None).unwrap();
+    until(&session, "the tone arrives", |s| near(peak(s, 0), LEVEL));
+    let saved = session.config();
+    assert_eq!(saved.buses[0].delay.channels, [0.0, 5.0, 10.0]);
+    // another rate has another engine, which needs its own
+    session.set_sound(Sound { rate: 44_100, ..session.layout().sound }).unwrap();
+    until(&session, "it goes on", |s| near(peak(s, 0), LEVEL));
+    let copy = session.duplicate_bus(0).unwrap();
+    assert_eq!(session.controls().buses[copy].lag.all.get(), 20.0);
+    session.set_delayed(0, false);
+    // other speakers than before have no delay
+    session.set_channels(Strip::Bus(0), 2).unwrap();
+    let now = session.config();
+    assert_eq!((now.buses[0].delay.on, &now.buses[0].delay.channels[..]), (false, &[0.0, 5.0][..]));
+    now.check().unwrap();
+}
+
+#[test]
+fn loudness_is_measured_until_stopped() {
+    let session = Session::start(&setup(&[TONE], &["loudness_target = -16.0"]), None).unwrap();
+    let (bus, input) = (Strip::Bus(0), Strip::Input(0));
+    until(&session, "the tone arrives", |s| near(peak(s, 0), LEVEL));
+    assert_eq!(session.loudness(bus), Default::default());
+    session.measure(bus, Measure::Start);
+    until(&session, "it's measured", |s| s.loudness(bus).integrated.is_some());
+    // it's -20 dB on both sides, and low notes count a bit less
+    until(&session, "it's as loud", |s| s.loudness(bus).short.is_some_and(|l| (-21.5..-19.5).contains(&l)));
+    assert!(session.is_measured(bus) && !session.is_measured(input));
+    assert!(session.loudness(input).momentary.is_none());
+    session.measure(bus, Measure::Stop);
+    let stopped = session.loudness(bus);
+    std::thread::sleep(Duration::from_millis(1200));
+    assert!(!session.controls().buses[0].loudness.is_on(), "nobody needs it");
+    assert_eq!(session.loudness(bus).integrated, stopped.integrated);
+    session.measure(bus, Measure::GoOn);
+    until(&session, "it goes on", |s| s.loudness(bus).seconds > stopped.seconds + 0.3);
+    session.measure(bus, Measure::Start);
+    assert!(session.loudness(bus).seconds < stopped.seconds);
+    // who only looks gets what's now
+    session.watch_loudness(input);
+    until(&session, "it's seen", |s| s.loudness(input).momentary.is_some());
+    assert!(session.loudness(input).seconds == 0.0 && !session.loudness_course(input).is_empty());
+    until(&session, "it rests", |s| !s.controls().inputs[0].loudness.is_on());
+    assert_eq!(session.config().buses[0].loudness_target, Some(-16.0));
+    // what's next in its place has nothing of it
+    session.remove_bus(0);
+    let next = session.add_bus(&Bus::new("next".into(), "Next".into())).unwrap();
+    assert_eq!((next, session.loudness(bus)), (0, Default::default()));
+    session.measure(Strip::Bus(5), Measure::Start);
+    assert!(!session.is_measured(Strip::Bus(5)), "it isn't there");
 }

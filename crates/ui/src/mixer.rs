@@ -4,8 +4,10 @@ use crate::analyzer::{Highest, History, Spectrum};
 use crate::choices::Act;
 use crate::effects::{Band, Dial, MOST, Reach, Shown};
 use crate::field::{Ended, Field};
+use crate::lag::{Late, Typing};
 use crate::login::{self, Login};
 use crate::look::ROUTE_WIDTH;
+use crate::loudness::Course;
 use crate::options::OPTIONS;
 use crate::plugins::Picker;
 use crate::recorder::Recorders;
@@ -131,6 +133,8 @@ pub enum Held {
     Delay(usize),
     /// How much of the middle the centre gets, on the way from a strip to a bus
     Centre(Fader, usize),
+    /// How much later a bus plays, or one of its channels
+    Late(usize, Late),
 }
 
 pub struct Drag {
@@ -169,6 +173,10 @@ pub enum List {
     Analyzer(Strip),
     /// Where a strip's sound goes out and comes back
     Insert(Strip),
+    /// How much later a bus plays
+    Delay(usize),
+    /// How loud a strip is to people
+    Loudness(Strip),
     /// Who plays to a strip or records it over the network
     Sendspin(Strip),
     /// The VBAN streams an input can have
@@ -191,7 +199,8 @@ impl List {
     /// The strip and the tab of its options that this is, or that it opens from
     pub fn tab(self) -> Option<(Strip, List)> {
         match self {
-            List::Effects(s) | List::Insert(s) | List::Analyzer(s) => Some((s, self)),
+            List::Effects(s) | List::Insert(s) | List::Analyzer(s) | List::Loudness(s) => Some((s, self)),
+            List::Delay(b) => Some((Strip::Bus(b), self)),
             List::Plugins(f) | List::Matrix(f) => Some((f.strip()?, self)),
             List::Picker(f) => Some((f.strip()?, List::Plugins(f))),
             List::End(Fader::Send(s) | Fader::Return(s)) | List::Channels(Fader::Send(s) | Fader::Return(s)) => {
@@ -275,6 +284,10 @@ pub struct Mixer {
     pub dragged: bool,
     /// The levels in the open effects panel
     pub shown: Shown,
+    /// What the open loudness tab shows
+    pub course: Course,
+    /// The delay that's being typed
+    pub typing_late: Option<Typing>,
     /// The list that's open in that panel
     pub reach: Option<Reach>,
     /// The levels in the open panel of an insert: out and back, in dB
@@ -298,6 +311,9 @@ pub struct Mixer {
     /// What recorders seem to do
     #[cfg(feature = "pictures")]
     pub pretend_recorder: Option<&'static str>,
+    /// The picture that what's measured seems to be for
+    #[cfg(feature = "pictures")]
+    pub pretend_loudness: &'static str,
     /// How far the matrix of a bus's outputs is scrolled
     pub outputs_scroll: ScrollHandle,
     timing: Timing,
@@ -423,6 +439,8 @@ impl Mixer {
             drag: None,
             dragged: false,
             shown: Shown::default(),
+            course: Course::default(),
+            typing_late: None,
             reach: None,
             ends: [Level::MIN_DB; 2],
             band: Band::HighMid,
@@ -437,6 +455,8 @@ impl Mixer {
             pretend_taken: false,
             #[cfg(feature = "pictures")]
             pretend_recorder: None,
+            #[cfg(feature = "pictures")]
+            pretend_loudness: "",
             outputs_scroll: ScrollHandle::new(),
             timing: Timing::new(timed),
             bounds: None,
@@ -865,6 +885,9 @@ impl Mixer {
         if let Some(List::Effects(strip)) = options {
             self.shown.update(strip.effects(self.session.controls()), fall);
         }
+        if let Some(List::Loudness(strip)) = options {
+            self.update_loudness(strip);
+        }
         let controls = self.session.controls();
         if let Some(List::Insert(strip)) = options {
             let detour = strip.detour(controls);
@@ -1045,6 +1068,7 @@ impl Mixer {
             // counted from the top
             Held::Plugin(key) => self.session.move_plugin(key, (-up).round().max(0.0) as usize),
             Held::Point(strip, band) => band.move_to(strip.effects(self.controls()), across, up),
+            Held::Late(bus, late) => late.set_position(self.lag(bus), across),
             Held::Delay(source) => self.drag_delay(source, across),
             Held::Centre(from, to) => self.set_centre(from, to, 100.0 * across, cx),
         }
@@ -1926,6 +1950,106 @@ mod tests {
         wait(cx, "tone", &|m| m.spectrum.loudest().is_some_and(|hz| (hz - 440.0).abs() < 2.0));
         cx.simulate_keystrokes("escape");
         wait(main, "end", &|m| m.spectrum.loudest().is_none());
+    }
+
+    #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "GPUI knows where things are only in debug builds")]
+    fn a_bus_is_delayed_in_its_tab(cx: &mut TestAppContext) {
+        let (view, main) = open(None, cx);
+        click(main, "options-input-0");
+        assert!(options(&view, main).debug_bounds("tab-delay").is_none(), "only buses have it");
+        let cx = &mut tab(&view, main, "options-bus-1", "tab-delay");
+        assert_eq!(shown(&view, cx), Some(List::Delay(1)));
+        let delay = |cx: &mut VisualTestContext| config(&view, cx).buses[1].delay.clone();
+        click(cx, "late-switch");
+        assert!(delay(cx).on);
+        // typed, in either unit
+        click(cx, "late-all-ms");
+        cx.simulate_input("40");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(delay(cx).all, 40.0);
+        click(cx, "late-1-metres");
+        cx.simulate_input("12");
+        // a click on another one keeps it
+        click(cx, "late-0-ms");
+        cx.simulate_input("nothing");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(delay(cx).channels, [0.0, 35.0]);
+        click(cx, "late-0-ms");
+        cx.simulate_input("7");
+        cx.simulate_keystrokes("escape");
+        assert_eq!(delay(cx).channels, [0.0, 35.0]);
+        assert_eq!(shown(&view, cx), Some(List::Delay(1)), "only the number was left");
+        // more than there can be
+        click(cx, "late-1-ms");
+        cx.simulate_input("500");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(delay(cx).channels, [0.0, 100.0]);
+        // the slider, by mouse and keyboard
+        let slider = cx.debug_bounds("late-0").unwrap();
+        let from = point(slider.left() + px(6.), slider.center().y);
+        cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+        let to = from + point((slider.size.width - px(12.)) * 0.5, px(0.));
+        cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+        assert_eq!(delay(cx).channels[0], 50.0);
+        cx.simulate_keystrokes("right right left");
+        assert_eq!(delay(cx).channels[0], 50.1);
+        assert!(main.debug_bounds("badge-delay-bus-1").is_some());
+        // eight rows fit
+        read(&view, cx, |m| m.session.set_channels(Strip::Bus(1), 8).unwrap());
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        let (last, room) = (cx.debug_bounds("late-7").unwrap(), cx.update(|w, _| w.viewport_size()));
+        assert!(last.bottom() < room.height, "{last:?}");
+        click(cx, "late-reset");
+        assert_eq!(delay(cx), Default::default());
+    }
+
+    #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "GPUI knows where things are only in debug builds")]
+    fn loudness_is_measured_in_its_tab(cx: &mut TestAppContext) {
+        let (view, main) = open(None, cx);
+        let wait = |cx: &mut VisualTestContext, what: &str, seen: &dyn Fn(&Mixer) -> bool| {
+            for _ in 0..400 {
+                std::thread::sleep(Duration::from_millis(20));
+                view.update(cx, |m, cx| {
+                    m.update();
+                    cx.notify();
+                });
+                cx.run_until_parked();
+                if read(&view, cx, seen) {
+                    return;
+                }
+            }
+            panic!("no {what}");
+        };
+        let strip = Strip::Input(0);
+        let cx = &mut tab(&view, main, "options-input-0", "tab-loudness");
+        wait(cx, "momentary", &|m| m.course.measured.momentary.is_some_and(|l| (-22.0..-19.0).contains(&l)));
+        assert!(read(&view, cx, |m| m.course.measured.integrated.is_none() && !m.course.last.is_empty()));
+        assert!(main.debug_bounds("badge-loudness-input-0").is_none(), "looking isn't measuring");
+        click(cx, "loudness-target-23");
+        assert_eq!(config(&view, cx).inputs[0].loudness_target, Some(-23.0));
+        click(cx, "loudness-target-off");
+        assert_eq!(config(&view, cx).inputs[0].loudness_target, None);
+        click(cx, "loudness-start");
+        wait(cx, "result", &|m| m.course.measured.integrated.is_some());
+        // it goes on without its window
+        cx.simulate_keystrokes("escape");
+        assert_eq!(shown(&view, main), None);
+        let before = read(&view, main, |m| m.session.loudness(strip).seconds);
+        wait(main, "more", &|m| m.session.loudness(strip).seconds > before + 1.0);
+        click(main, "badge-loudness-input-0");
+        assert_eq!(shown(&view, main), Some(List::Loudness(strip)));
+        let cx = &mut options(&view, main);
+        click(cx, "loudness-stop");
+        wait(cx, "end", &|m| !m.course.measured.on && m.course.measured.integrated.is_some());
+        let stopped = read(&view, cx, |m| m.course.measured.seconds);
+        click(cx, "loudness-go-on");
+        wait(cx, "more", &|m| m.course.measured.seconds > stopped);
+        click(cx, "loudness-start-over");
+        wait(cx, "start", &|m| m.course.measured.seconds < stopped);
     }
 
     #[gpui::test]

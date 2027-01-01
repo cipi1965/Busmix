@@ -37,6 +37,10 @@ After the login, and whenever strips are added, removed or moved, or the setting
     a bus:    the same without solo, sources and effects, but with "physical": whether it plays to a device, and
               "bus_effects": {"noise": false, "equalizer": false, "compressor": false, "ducking": false, "limiter": true}
 
+A bus also has `"delay": {"on": true, "all": 40.0, "channels": [0.0, 12.5]}`: how much later it plays, in milliseconds, and how
+much more each of its channels. Every strip has `"loudness": {"on": false, "target": -23.0}`: whether its whole programme is
+being measured, and how loud it should be in LUFS, or null. What's measured comes with the meters.
+
 A bus that's a recorder also has `"recording": {"on": true, "seconds": 75, "file": "Recorder 2027-01-01 02.16.flac",
 "problem": null}`. After it ended, these are about the last file; `problem` says why it couldn't start or go on.
 
@@ -66,7 +70,7 @@ First say what, with `input` or `bus` and an ID. For something of that strip, ad
 
 - `"source"`: the ID of a source of the input
 - `"send"`: the ID of a bus it goes to. With `"crossing": [3, 1]`, it's about the strip's channel 3 in the bus's channel 1.
-- `"effect"`: `"noise"`, `"gate"` (inputs), `"equalizer"`, `"compressor"`, `"ducking"` or `"limiter"` (buses)
+- `"effect"`: `"noise"`, `"gate"` (inputs), `"equalizer"`, `"compressor"`, `"ducking"`, `"limiter"` or `"delay"` (buses)
 - `"plugin"`: the ID of a plugin
 
 Then say one or more of:
@@ -76,6 +80,11 @@ Then say one or more of:
 - `"by"`: dB to add to the level instead, such as -3
 - `"fade"`: with either of these, the seconds to take, up to 3600. Something else that moves the level ends the fade.
 - `"mute"`: strips and sources; `"solo"`: inputs; `"on"`: sends, crossings, effects and plugins. `true`, `false` or `"toggle"`
+- `"ms"`: with the effect `"delay"`, how much later the bus plays, 0 to 1000. With `"channel": 2` it's how much more that channel
+  does, counted from 1, 0 to 100.
+- `"measure"`: strips. `true` starts to measure the loudness of the programme from nothing, `false` stops, and `"toggle"` does
+  either.
+- `"target"`: strips. How loud it should be, -60 to -1 LUFS, or 0 for no target.
 - `"record"`: recorders. `true` starts a new file, `false` ends it, and `"toggle"` does either.
 
 A send keeps its level while it's off, and setting the level doesn't turn it on. The same goes for a crossing, until
@@ -95,6 +104,11 @@ From then on, 10 times a second or as often as is set in Busmix (5 to 50), the p
 last ones, after the fader. There are as many as the strip has, so 2 or more:
 
     {"type": "meters", "inputs": {"input2": [-18.3, -17.9]}, "buses": {"physical1": [-20.0, -19.4]}}
+
+Strips whose loudness is measured, or was, have that here too, also after it was stopped. Integrated, short-term (3 s) and
+momentary (0.4 s) are in LUFS, the range in LU and the highest true peak in dBTP. Each is null while it's silent or too short:
+
+    "loudness": {"physical1": {"seconds": 75, "integrated": -21.3, "short": -21.4, "momentary": -21.2, "range": 7.3, "peak": -3.2}}
 
 ## Limits
 

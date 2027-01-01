@@ -25,7 +25,7 @@ const CENTRE: f32 = 170.0;
 const KNOB_WIDTH: f32 = 12.0;
 
 /// The speakers that the channels of a strip are for. With four there's no usual order.
-fn speakers(channels: usize) -> &'static [&'static str] {
+pub fn speakers(channels: usize) -> &'static [&'static str] {
     match channels {
         2 => &["L", "R"],
         6 => &["L", "R", "C", "LFE", "Ls", "Rs"],

@@ -5,6 +5,7 @@ mod clock;
 mod config;
 mod effects;
 pub mod files;
+mod loudness;
 mod old;
 mod plugins;
 mod recorder;
@@ -28,9 +29,11 @@ pub use busmix_sendspin::{Paired, Status as Sendspin};
 pub use busmix_vban::{address as vban_address, stream_name};
 pub use catalog::{Found, Unusable};
 pub use config::{
-    Bus, Config, Conversion, Crossing, Detour, Faders, From, Input, Plugin, Sound, Source, Way, crossings, new_id,
+    Bus, Config, Conversion, Crossing, Delay, Detour, Faders, From, Input, Plugin, Sound, Source, Way, crossings,
+    new_id,
 };
 pub use effects::{Compressor, Ducking, Equalizer, Gate, Limiter, NoiseRemoval};
+pub use loudness::Measure;
 pub use plugins::{Condition, PluginPlace, PluginStatus, Strip};
 pub use recorder::{Recorded, Recorder, RecorderStatus, recorded, room};
 pub use session::{BusPlace, DetourPlace, Goes, InputPlace, Layout, Session, SlotStatus, SourcePlace, Status};

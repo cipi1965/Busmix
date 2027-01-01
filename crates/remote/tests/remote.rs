@@ -585,3 +585,60 @@ fn recorders_start_and_stop() {
     c.until("that's in the state", |s| !s["buses"][2]["recording"]["problem"].is_null());
     assert_eq!(c.state["buses"][2]["mute"], false);
 }
+
+#[test]
+fn buses_play_later() {
+    let (session, remote) = start();
+    let mut c = Controller::connect(&remote, "");
+    assert_eq!(c.state["buses"][0]["delay"], json!({ "on": false, "all": 0.0, "channels": [0.0, 0.0] }));
+    assert_eq!(c.state["inputs"][0].get("delay"), None);
+    assert_eq!(c.set(json!({ "bus": "virtual1", "effect": "delay", "ms": 40, "on": "toggle" })), None);
+    assert_eq!(c.set(json!({ "bus": "virtual1", "effect": "delay", "channel": 2, "ms": 12.5 })), None);
+    let now = json!({ "on": true, "all": 40.0, "channels": [0.0, 12.5] });
+    c.until("it's later", |s| s["buses"][0]["delay"] == now);
+    for (wrong, why) in [
+        (json!({ "input": "input1", "effect": "delay", "on": true }), "only buses"),
+        (json!({ "bus": "virtual1", "effect": "delay", "ms": 1001, "on": false }), "0 to 1000"),
+        (json!({ "bus": "virtual1", "effect": "delay", "ms": 101, "channel": 1 }), "0 to 100 "),
+        (json!({ "bus": "virtual1", "effect": "delay", "ms": 1, "channel": 3 }), "2 channels"),
+        (json!({ "bus": "virtual1", "effect": "delay", "on": true, "channel": 1 }), "needs ms"),
+        (json!({ "bus": "virtual1", "effect": "limiter", "ms": 1 }), "no delay"),
+        (json!({ "bus": "virtual1", "ms": 1 }), "no delay"),
+    ] {
+        let error = c.set(wrong.clone()).unwrap();
+        assert!(error.contains(why), "{wrong}: {error}");
+    }
+    let delay = &session.config().buses[0].delay;
+    assert_eq!((delay.on, delay.all, &delay.channels[..]), (true, 40.0, &[0.0, 12.5][..]));
+}
+
+#[test]
+fn loudness_is_measured_and_told() {
+    let (session, remote) = start();
+    let mut c = Controller::connect(&remote, "");
+    assert_eq!(c.state["buses"][0]["loudness"], json!({ "on": false, "target": null }));
+    assert_eq!(c.ask(json!({ "type": "meters", "on": true })), None);
+    while c.next()["type"] != "meters" {}
+    assert_eq!(c.meters.as_ref().unwrap().get("loudness"), None);
+    until("the tone arrives", || session.controls().buses[0].level.take_peaks()[0] > 0.09);
+    assert_eq!(c.set(json!({ "bus": "virtual1", "measure": "toggle", "target": -16 })), None);
+    c.until("it's measured", |s| s["buses"][0]["loudness"] == json!({ "on": true, "target": -16.0 }));
+    let told = |c: &mut Controller, is: &dyn Fn(&Value) -> bool| {
+        for _ in 0..80 {
+            while c.next()["type"] != "meters" {}
+            if is(&c.meters.as_ref().unwrap()["loudness"]["virtual1"]) {
+                return;
+            }
+        }
+        panic!("{:?}", c.meters);
+    };
+    told(&mut c, &|l| l["integrated"].as_f64().is_some_and(|l| (-23.0..-19.0).contains(&l)) && l["seconds"] == 2);
+    assert!(c.meters.as_ref().unwrap()["loudness"].get("virtual2").is_none());
+    assert_eq!(c.set(json!({ "bus": "virtual1", "measure": false, "target": 0 })), None);
+    c.until("it ended", |s| s["buses"][0]["loudness"] == json!({ "on": false, "target": null }));
+    // the last result stays
+    told(&mut c, &|l| !l["integrated"].is_null());
+    assert!(c.set(json!({ "bus": "virtual1", "target": 3 })).unwrap().contains("-60 to -1"));
+    assert!(c.set(json!({ "bus": "virtual1", "effect": "limiter", "measure": true })).unwrap().contains("no loudness"));
+    assert!(!session.is_measured(busmix_io::Strip::Bus(0)));
+}

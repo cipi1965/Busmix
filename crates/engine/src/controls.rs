@@ -1,4 +1,4 @@
-use crate::{BUSES, CHANNELS, Detour, Effects, Frame, Grid, INPUTS, Mix, Outputs, PAIRS, SOURCES, Scope};
+use crate::{BUSES, CHANNELS, Detour, Effects, Frame, Grid, INPUTS, Lag, Mix, Outputs, PAIRS, SOURCES, Scope, Steps};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 /// Everything a user interface sets and reads, from any thread. Inputs, buses and sources that aren't in use have a
@@ -37,6 +37,8 @@ impl Controls {
         self.buses[bus].routes.reset();
         self.buses[bus].effects.reset();
         self.buses[bus].detour.reset();
+        self.buses[bus].lag.reset();
+        self.buses[bus].loudness.reset();
         self.buses[bus].outputs.set(None);
         self.buses[bus].outputs.set_adaptive(false);
         let to = self.inputs.iter().map(|i| &i.routes).chain(self.buses.iter().map(|b| &b.routes));
@@ -229,6 +231,8 @@ pub struct Strip {
     /// After the effects
     pub detour: Detour,
     pub routes: Routes,
+    /// After the fader
+    pub loudness: Steps,
 }
 
 #[derive(Default)]
@@ -242,6 +246,10 @@ pub struct Bus {
     pub routes: Routes,
     /// Which of its channels go where in its device
     pub outputs: Outputs,
+    /// How much later it plays than other buses get it
+    pub lag: Lag,
+    /// After the limiter
+    pub loudness: Steps,
 }
 
 /// The gain for a level in dB: none at the bottom of a fader.
@@ -353,6 +361,7 @@ impl Strip {
         self.effects.reset();
         self.detour.reset();
         self.routes.reset();
+        self.loudness.reset();
     }
     pub fn route(&self, bus: usize, on: bool) {
         self.routes.set(bus, on);

@@ -84,7 +84,7 @@ fn value(range: &RangeInclusive<f32>, scale: Scale, position: f32) -> f32 {
     }
 }
 /// As a person would choose it: with two or three digits, and at most one after the point.
-fn tidy(value: f32) -> f32 {
+pub fn tidy(value: f32) -> f32 {
     let step = match value.abs() {
         v if v < 10.0 => 0.1,
         v if v < 100.0 => 1.0,

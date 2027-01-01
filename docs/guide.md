@@ -46,7 +46,7 @@ some, like NDI's on the Mac, only claim to have a volume. ASIO devices have none
 ## Options
 
 "Options" on a strip, one of its badges or its waveform opens a window with its effects, insert, plugins, matrix and
-analyzer. The mixer goes on beside it. There's one such window: opened from another strip, it shows that one. In a larger
+analyzer, loudness, and for a bus also its delay. The mixer goes on beside it. There's one such window: opened from another strip, it shows that one. In a larger
 one the equalizer and the analyzer's pictures get the room. It closes with Escape, and together with the mixer's window.
 
 ## Meters and analyzer
@@ -66,6 +66,36 @@ The frequencies are also behind the equalizer, there of the sound that leaves th
 They're only worked out while one of the two is open, so the spectrogram starts empty.
 
 A bell of the equalizer can have a width (Q) of 0.3 to 16, where more is narrower. A shelf gets no steeper than 4.
+
+## Loudness
+
+![The loudness of a strip: the last five minutes as a graph, and the numbers beside it](loudness.png)
+
+This tab measures how loud a strip is to people, in LUFS, as ITU-R BS.1770 and EBU R 128 say: after the fader, and on a bus
+after its limiter. The filled area is the momentary loudness (the last 0.4 s) and the line the short-term one (3 s). Both
+move while the tab is open. "Start" measures the whole programme: its integrated loudness, where quiet parts don't count, its
+range, and the highest true peak, which can be between two samples. That goes on with the window closed until it's stopped,
+on as many strips as wanted; "LUFS" on a strip says so. "Go on" continues a stopped one. The results are gone when Busmix
+quits.
+
+A target marks how loud it should be: -24 and -23 LUFS are for television in America and Europe, -16 is usual for podcasts and
+-14 for music streaming. It changes nothing in the sound. It's kept in the setup, where it can have any value, as
+`loudness_target = -18.0`. Of 5.1 and 7.1, the LFE doesn't count, and the surrounds at the sides count a bit more.
+
+## Delay
+
+A bus can play up to 1000 ms later, to fit a video, and each of its channels up to 100 ms more, for speakers that stand
+further away. Numbers are typed in milliseconds or in metres, which are how far sound gets in that time at 20 °C. For a speaker
+further back in the room, type how far it is from the one in front; then both are heard at once.
+
+The delay is the last thing on the way out of a bus: to its device, to applications that record it, and to the network. Other
+buses and recorders that it goes to get the sound without it, and meters, analyzer and loudness show the sound before it.
+Changes fade over within 20 ms. In the setup it's in milliseconds, for the channels in their order:
+
+    [[bus]]
+    delay = { on = true, all = 40.0, channels = [0.0, 0.0, 35.0, 35.0] }
+
+Versions up to 0.14.0 can't read a file with a delay of a bus or a target for loudness.
 
 ## Upmix and downmix
 

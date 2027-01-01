@@ -18,7 +18,7 @@ pub struct Param {
 }
 
 impl Param {
-    const fn new(normal: f32, range: RangeInclusive<f32>) -> Self {
+    pub(crate) const fn new(normal: f32, range: RangeInclusive<f32>) -> Self {
         Self { value: AtomicU32::new(normal.to_bits()), normal, range }
     }
     pub fn get(&self) -> f32 {

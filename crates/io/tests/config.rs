@@ -311,3 +311,25 @@ fn vban_streams_come_in_and_go_out() {
         assert!(Config::parse(&text.replace(good, bad)).is_err(), "{bad}");
     }
 }
+
+#[test]
+fn delays_and_loudness_targets_are_kept_and_checked() {
+    let setup = |more: &str| format!("[[bus]]\nid = \"a\"\nname = \"A\"\nchannels = 4\n{more}");
+    let plain = Config::parse(&setup("")).unwrap();
+    assert!(!toml::to_string(&plain).unwrap().contains("delay"));
+    let text = "delay = { on = true, all = 40.0, channels = [0.0, 0.0, 35.0] }\nloudness_target = -23.0";
+    let config = Config::parse(&setup(text)).unwrap();
+    assert_eq!((config.buses[0].delay.channels[2], config.buses[0].loudness_target), (35.0, Some(-23.0)));
+    assert_eq!(again(&config), config);
+    for (wrong, why) in [
+        ("delay = { all = 1000.1 }", "0 to 1000 ms"),
+        ("delay = { all = -1.0 }", "0 to 1000 ms"),
+        ("delay = { channels = [101.0] }", "0 to 100 ms"),
+        ("delay = { channels = [0.0, 0.0, 0.0, 0.0, 1.0] }", "5 delays for 4 channels"),
+        ("loudness_target = 3.0", "can't be a target"),
+        ("loudness_target = nan", "can't be a target"),
+    ] {
+        let error = Config::parse(&setup(wrong)).unwrap_err();
+        assert!(error.contains(why), "{wrong}: {error}");
+    }
+}

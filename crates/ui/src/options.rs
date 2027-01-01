@@ -3,6 +3,7 @@
 
 use crate::effects::{Effect, Shown};
 use crate::look::*;
+use crate::loudness::Course;
 use crate::mixer::{Fader, List, Menu, Mixer};
 use crate::plugins::Picker;
 use busmix_io::Strip;
@@ -72,6 +73,12 @@ impl Mixer {
         });
         let panel = List::Matrix(fader);
         uses.push(Use { id: "matrix", short: "Matrix", name: "Changed channels", panel, on, wrong: false });
+        if let Strip::Bus(b) = strip {
+            let (panel, on) = (List::Delay(b), controls.buses[b].lag.on.load(Relaxed));
+            uses.push(Use { id: "delay", short: "Delay", name: "Delay", panel, on, wrong: false });
+        }
+        let (panel, on) = (List::Loudness(strip), self.session.is_measured(strip));
+        uses.push(Use { id: "loudness", short: "LUFS", name: "Loudness is measured", panel, on, wrong: false });
         uses
     }
 
@@ -86,7 +93,7 @@ impl Mixer {
         let first = uses.iter().find(|u| u.wrong).map_or(List::Effects(strip), |u| u.panel);
         let open =
             move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| this.open_options(first, window, cx);
-        let label = format!("{name}: effects, insert, plugins, matrix and analyzer");
+        let label = format!("{name}: effects, insert, plugins, channels, analyzer and loudness");
         let button = self
             .pressable(format!("options-{key}"), Role::Button, label, open, cx)
             .h(px(24.))
@@ -127,22 +134,26 @@ impl Mixer {
                 .child(u.short)
         });
         let badges: Vec<_> = badges.collect();
-        // there's always room for two rows, so that the faders are all as long
-        let badges = div().h(px(29.)).flex().flex_wrap().content_start().gap(px(3.)).children(badges);
+        // there's always room for two rows, and hardly ever a third
+        let badges = div().min_h(px(29.)).flex().flex_wrap().content_start().gap(px(3.)).children(badges);
         div().flex_none().flex().flex_col().gap(px(6.)).child(button).child(badges)
     }
 
     /// The tabs, with the one that's shown, and what can be done there
     fn option_tabs(&self, strip: Strip, shown: List, action: Option<AnyElement>, cx: &mut Context<Self>) -> Div {
         let (uses, fader) = (self.uses(strip), fader(strip));
+        let delay = match strip {
+            Strip::Bus(b) => Some(("delay", "Delay", List::Delay(b))),
+            Strip::Input(_) => None,
+        };
         let tabs = [
             ("effects", "Effects", List::Effects(strip)),
             ("insert", "Insert", List::Insert(strip)),
             ("plugins", "Plugins", List::Plugins(fader)),
             ("matrix", "Matrix", List::Matrix(fader)),
-            ("analyzer", "Analyzer", List::Analyzer(strip)),
         ];
-        let tabs = tabs.map(|(id, name, panel)| {
+        let last = [("analyzer", "Analyzer", List::Analyzer(strip)), ("loudness", "Loudness", List::Loudness(strip))];
+        let tabs = tabs.into_iter().chain(delay).chain(last).map(|(id, name, panel)| {
             let here = panel == shown;
             let on = uses.iter().any(|u| u.panel == panel && u.on);
             let wrong = uses.iter().any(|u| u.panel == panel && u.wrong);
@@ -177,6 +188,7 @@ impl Mixer {
         });
         let action = div().flex_1().h_full().flex().items_center().justify_end().children(action);
         let row = div().flex_none().h(px(26.)).flex().gap(px(20.)).border_b_1().border_color(rgb(LINE));
+        let tabs: Vec<_> = tabs.collect();
         row.children(tabs).child(action)
     }
 }
@@ -255,6 +267,7 @@ impl Mixer {
         let Some((strip, tab)) = list.tab() else { return };
         let before = self.options.take().and_then(|m| m.list.tab()).map(|(_, tab)| tab);
         (self.picker, self.reach, self.problem) = (None, None, None);
+        self.typing_late = None;
         let here = self.has_options(window);
         let focus = if list == tab { self.options_focus.clone() } else { cx.focus_handle() };
         if here {
@@ -264,6 +277,7 @@ impl Mixer {
         if before != Some(tab) {
             self.ends = [Level::MIN_DB; 2];
             self.shown = Shown::default();
+            self.course = Course::default();
             self.shown.update(strip.effects(self.session.controls()), 0.0);
         }
         match list {
@@ -391,13 +405,15 @@ impl Mixer {
         let (action, content) = match tab {
             List::Effects(_) => self.effects_panel(strip, cx),
             List::Analyzer(_) => self.analyzer_panel(strip, cx),
+            List::Delay(bus) => self.lag_panel(bus, cx),
+            List::Loudness(_) => self.loudness_panel(strip, cx),
             List::Plugins(fader) => (None, self.plugin_panel(fader, &name, cx)),
             List::Matrix(fader) => self.matrix_panel(fader, cx),
             _ => self.insert_panel(strip, &name, cx),
         };
         // these have the margins of a popup themselves
         let content = match tab {
-            List::Effects(_) | List::Analyzer(_) => content,
+            List::Effects(_) | List::Analyzer(_) | List::Delay(_) | List::Loudness(_) => content,
             _ => {
                 let all = div().id("options-rows").size_full().overflow_scroll().px(px(1.)).pb(px(1.));
                 all.child(div().flex().child(div().flex_none().child(content))).into_any_element()

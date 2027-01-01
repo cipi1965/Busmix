@@ -19,6 +19,8 @@ the result to speakers, recordings and calls, each with its own mix.
 - **Ducking**: music goes down while somebody talks, in all buses or only in some.
 - **Meters** with the highest peak, the last seconds as a waveform on each strip, and an analyzer with its frequencies
   and a spectrogram.
+- **Loudness** in LUFS as EBU R 128 measures it, with true peaks and a target.
+- **Delay** for each bus and each of its channels, in milliseconds or metres, for speakers further away and for video.
 - **Plugins**: VST3, and Audio Units on the Mac. They run in a program of their own, so one that crashes doesn't take the
   mixer with it.
 - **Recorders**: buses that are recorded as WAV, FLAC, Opus or MP3, with up to eight channels.
@@ -56,7 +58,7 @@ macOS and Windows warn about installers that aren't signed. The notes of each re
 3. Press the bus's button on the input. Drag that button sideways to make only this route quieter.
 4. For a call, add a virtual bus that shows as a microphone, and choose it in the call's settings.
 
-"Options" on a strip opens a window with its effects, insert, plugins, matrix and analyzer.
+"Options" on a strip opens a window with its effects, insert, plugins, matrix, analyzer and loudness, and a bus's delay.
 [How Busmix works](docs/guide.md) has the details, such as buffers and delay, and what's different on Windows.
 
 There's also a command line, which runs a mixer from a file; [`examples`](examples) has two. Only one mixer can run at a time.

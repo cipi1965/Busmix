@@ -1,7 +1,7 @@
 //! What controllers are told about the mixer.
 
 use busmix_io::Strip as Of;
-use busmix_io::engine::{Controls, Level};
+use busmix_io::engine::{Controls, Lag, Level, Measured};
 use busmix_io::{
     BusPlace, Condition, Conversion, Crossing, From, InputPlace, Layout, PluginPlace, RecorderStatus, Session,
     SlotStatus, SourcePlace, crossings,
@@ -42,6 +42,10 @@ pub struct Strip {
     /// Whether a bus plays to a device
     #[serde(skip_serializing_if = "Option::is_none")]
     pub physical: Option<bool>,
+    /// How much later a bus plays
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delay: Option<Delay>,
+    pub loudness: Loudness,
     /// Only recorders have it
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recording: Option<Recording>,
@@ -50,6 +54,31 @@ pub struct Strip {
     pub plugins: Vec<Plugin>,
     /// Why it isn't running
     pub problem: Option<String>,
+}
+
+/// In milliseconds
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Delay {
+    pub on: bool,
+    pub all: f32,
+    /// More for each channel
+    pub channels: Vec<f32>,
+}
+
+impl Delay {
+    fn of(lag: &Lag, channels: usize) -> Self {
+        let channels = lag.channels[..channels].iter().map(|c| round(c.get())).collect();
+        Self { on: lag.on.load(Relaxed), all: round(lag.all.get()), channels }
+    }
+}
+
+/// What's measured comes with the meters.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Loudness {
+    /// Whether the whole programme is measured now
+    pub on: bool,
+    /// In LUFS
+    pub target: Option<f32>,
 }
 
 /// A file that a recorder writes, or the last one
@@ -192,6 +221,7 @@ impl State {
             };
             Source { id, name, level: round(level.db()), mute: level.mute.load(Relaxed), problem: problem(slot) }
         };
+        let loudness = |of: Of| Loudness { on: session.is_measured(of), target: of.loudness(controls).target() };
         let inputs = layout.inputs.iter().map(|i| {
             let strip = &controls.inputs[i.index];
             Strip {
@@ -205,6 +235,7 @@ impl State {
                     &strip.level,
                     i.channels,
                     sends(&layout, controls, Of::Input(i.index)),
+                    loudness(Of::Input(i.index)),
                 )
             }
         });
@@ -216,7 +247,15 @@ impl State {
                 plugins: plugins(&b.plugins),
                 problem: problem(status.buses.get(b.index)),
                 recording: b.recorder.is_some().then(|| recording(session.recorder(b.index))),
-                ..Strip::new(bus_id(b), &b.name, &bus.level, b.channels, sends(&layout, controls, Of::Bus(b.index)))
+                delay: Some(Delay::of(&bus.lag, b.channels)),
+                ..Strip::new(
+                    bus_id(b),
+                    &b.name,
+                    &bus.level,
+                    b.channels,
+                    sends(&layout, controls, Of::Bus(b.index)),
+                    loudness(Of::Bus(b.index)),
+                )
             }
         });
         Self {
@@ -271,7 +310,14 @@ fn sends(layout: &Layout, controls: &Controls, from: Of) -> BTreeMap<String, Sen
 }
 
 impl Strip {
-    fn new(id: String, name: &str, level: &Level, channels: usize, sends: BTreeMap<String, Send>) -> Self {
+    fn new(
+        id: String,
+        name: &str,
+        level: &Level,
+        channels: usize,
+        sends: BTreeMap<String, Send>,
+        loudness: Loudness,
+    ) -> Self {
         Self {
             id,
             name: name.into(),
@@ -283,6 +329,8 @@ impl Strip {
             effects: None,
             bus_effects: None,
             physical: None,
+            delay: None,
+            loudness,
             recording: None,
             sends,
             plugins: vec![],
@@ -296,6 +344,35 @@ impl Strip {
 pub struct Meters {
     pub inputs: BTreeMap<String, Vec<f32>>,
     pub buses: BTreeMap<String, Vec<f32>>,
+    /// Of all strips that are or were measured
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub loudness: BTreeMap<String, Programme>,
+}
+
+/// How loud a strip's whole programme is, in LUFS. None while it's silent or too short.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Programme {
+    pub seconds: u64,
+    pub integrated: Option<f32>,
+    pub short: Option<f32>,
+    pub momentary: Option<f32>,
+    /// In LU
+    pub range: Option<f32>,
+    /// In dBTP
+    pub peak: Option<f32>,
+}
+
+impl Programme {
+    fn of(m: Measured) -> Option<Self> {
+        (m.on || m.seconds > 0.0).then(|| Self {
+            seconds: m.seconds as u64,
+            integrated: m.integrated.map(round),
+            short: m.short.map(round),
+            momentary: m.momentary.map(round),
+            range: m.range.map(round),
+            peak: m.peak.map(round),
+        })
+    }
 }
 
 impl Meters {
@@ -305,7 +382,10 @@ impl Meters {
             let peaks = l.take_remote_peaks().into_iter().take(channels);
             peaks.map(|p| round((20.0 * p.log10()).max(Level::MIN_DB))).collect()
         };
+        let inputs = layout.inputs.iter().map(|i| (input_id(i), Of::Input(i.index)));
+        let all = inputs.chain(layout.buses.iter().map(|b| (bus_id(b), Of::Bus(b.index))));
         Self {
+            loudness: all.filter_map(|(id, of)| Some((id, Programme::of(session.loudness(of))?))).collect(),
             inputs: layout
                 .inputs
                 .iter()
