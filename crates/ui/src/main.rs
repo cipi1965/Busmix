@@ -25,6 +25,7 @@ mod options;
 #[cfg(feature = "pictures")]
 mod pictures;
 mod plugins;
+mod recorder;
 mod remote;
 mod sendspin;
 mod settings;
@@ -127,6 +128,14 @@ fn start() -> busmix_io::Result<()> {
     // the app was opened again, or its Dock icon was clicked
     application.on_reopen(show);
     application.run(move |cx: &mut App| {
+        // also when the system ends it, as it does to log out
+        cx.on_app_quit(|cx| {
+            if let Some(running) = cx.try_global::<Running>() {
+                running.mixer.read(cx).session.end_recordings();
+            }
+            async {}
+        })
+        .detach();
         cx.on_action(|_: &Quit, cx| quit(cx));
         cx.on_action(|_: &Close, cx| {
             if let Some(window) = cx.active_window() {
@@ -283,7 +292,11 @@ fn window_closed(closed: WindowId, cx: &mut App) {
 fn quit(cx: &mut App) {
     if cx.has_global::<Running>() {
         let running = cx.remove_global::<Running>();
-        running.mixer.update(cx, |mixer, _| mixer.save());
+        running.mixer.update(cx, |mixer, _| {
+            mixer.save();
+            // others may still have the session
+            mixer.session.end_recordings();
+        });
     }
     #[cfg(all(windows, not(any(test, feature = "pictures"))))]
     updates::stop();

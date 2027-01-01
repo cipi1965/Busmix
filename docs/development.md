@@ -12,6 +12,7 @@
 | `crates/asio` | The ASIO interface and a way to use its drivers, on Windows. `kit` has Steinberg's headers. |
 | `crates/asio-driver` | `busmix_asio.dll`: Busmix as an ASIO device in DAWs. |
 | `crates/daw-link` | What the mixer and that driver share: every channel in shared memory, at the engine's pace. |
+| `crates/recorder` | Writing WAV, FLAC, Opus and MP3 files while the sound is playing. |
 | `crates/remote` | Remote control over WebSocket, for Bitfocus Companion and others. [PROTOCOL.md](../crates/remote/PROTOCOL.md) describes it. |
 | `crates/sendspin` | The Sendspin protocol: a device that servers find in the network, pair with, and play to or record. |
 | `crates/vban` | The VBAN protocol: receiving streams, playing them in step with whoever sends them, and sending. |
@@ -22,6 +23,8 @@
 
     cargo build --release --workspace
     ./target/release/busmix-ui
+
+Opus and LAME are in C, so this needs a C compiler and CMake.
 
 A plain `cargo build` leaves the window out. `busmix-plugins` has to be next to the program that uses it.
 
@@ -35,7 +38,7 @@ On Windows they need [usbip-win2](https://github.com/vadimgrn/usbip-win2).
 
 ### For Windows on a Mac
 
-`./build-windows.sh` uses the Windows SDK that cargo-xwin caches, and `lld-link`. The window (`build --release -p
+`./build-windows.sh` uses the Windows SDK that cargo-xwin caches, `lld-link`, and LLVM's `clang-cl`, all from Homebrew (`llvm`, `lld`, `cmake`). The window (`build --release -p
 busmix-ui -p busmix-plugin-host`) also needs shaders compiled once on Windows, by `tools/compile-shaders.ps1`, in `target/win/shaders`.
 
 ## Tests

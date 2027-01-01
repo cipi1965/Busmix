@@ -94,3 +94,30 @@ pub fn sleep(time: Duration) {
         }
     });
 }
+
+/// The user's music
+pub fn music() -> Option<std::path::PathBuf> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{FOLDERID_Music, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+    // SAFETY: the text is copied before it's given back
+    unsafe {
+        let path = SHGetKnownFolderPath(&FOLDERID_Music, KF_FLAG_DEFAULT, None).ok()?;
+        let text = path.to_string().ok();
+        CoTaskMemFree(Some(path.as_ptr().cast()));
+        text.map(Into::into)
+    }
+}
+/// How many bytes the user can still write to the disk with this folder
+pub fn free_space(folder: &std::path::Path) -> Option<u64> {
+    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let mut free = 0;
+    // SAFETY: the number outlives the call
+    unsafe { GetDiskFreeSpaceExW(&windows::core::HSTRING::from(folder), Some(&mut free), None, None) }.ok()?;
+    Some(free)
+}
+/// The year, month, day, hour and minute
+pub fn local_time() -> [u32; 5] {
+    // SAFETY: it only asks
+    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    [t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute].map(u32::from)
+}

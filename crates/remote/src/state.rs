@@ -3,8 +3,8 @@
 use busmix_io::Strip as Of;
 use busmix_io::engine::{Controls, Level};
 use busmix_io::{
-    BusPlace, Condition, Conversion, Crossing, From, InputPlace, Layout, PluginPlace, Session, SlotStatus, SourcePlace,
-    crossings,
+    BusPlace, Condition, Conversion, Crossing, From, InputPlace, Layout, PluginPlace, RecorderStatus, Session,
+    SlotStatus, SourcePlace, crossings,
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -42,10 +42,24 @@ pub struct Strip {
     /// Whether a bus plays to a device
     #[serde(skip_serializing_if = "Option::is_none")]
     pub physical: Option<bool>,
+    /// Only recorders have it
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recording: Option<Recording>,
     /// By the ID of the bus
     pub sends: BTreeMap<String, Send>,
     pub plugins: Vec<Plugin>,
     /// Why it isn't running
+    pub problem: Option<String>,
+}
+
+/// A file that a recorder writes, or the last one
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Recording {
+    pub on: bool,
+    pub seconds: u64,
+    /// Without its folder
+    pub file: Option<String>,
+    /// Why it couldn't start, or go on
     pub problem: Option<String>,
 }
 
@@ -201,6 +215,7 @@ impl State {
                 bus_effects: Some(Effects::of(&bus.effects, false)),
                 plugins: plugins(&b.plugins),
                 problem: problem(status.buses.get(b.index)),
+                recording: b.recorder.is_some().then(|| recording(session.recorder(b.index))),
                 ..Strip::new(bus_id(b), &b.name, &bus.level, b.channels, sends(&layout, controls, Of::Bus(b.index)))
             }
         });
@@ -235,6 +250,11 @@ pub struct Changes {
     pub buses: Vec<Strip>,
 }
 
+fn recording(status: RecorderStatus) -> Recording {
+    let file = status.file.as_deref().and_then(|f| f.file_name()).map(|f| f.to_string_lossy().into());
+    Recording { on: status.recording, seconds: status.length.as_secs(), file, problem: status.problem }
+}
+
 fn sends(layout: &Layout, controls: &Controls, from: Of) -> BTreeMap<String, Send> {
     let routes = from.routes(controls);
     let others = layout.buses.iter().filter(|b| Of::Bus(b.index) != from);
@@ -263,6 +283,7 @@ impl Strip {
             effects: None,
             bus_effects: None,
             physical: None,
+            recording: None,
             sends,
             plugins: vec![],
             problem: None,

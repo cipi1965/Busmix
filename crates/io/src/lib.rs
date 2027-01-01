@@ -7,6 +7,7 @@ mod effects;
 pub mod files;
 mod old;
 mod plugins;
+mod recorder;
 pub mod sendspin;
 mod session;
 mod stream;
@@ -22,6 +23,7 @@ pub mod platform;
 
 pub use busmix_engine as engine;
 pub use busmix_plugin_link::{Kind, Plugin as FoundPlugin};
+pub use busmix_recorder::{Format, Kind as FileKind};
 pub use busmix_sendspin::{Paired, Status as Sendspin};
 pub use busmix_vban::{address as vban_address, stream_name};
 pub use catalog::{Found, Unusable};
@@ -30,6 +32,7 @@ pub use config::{
 };
 pub use effects::{Compressor, Ducking, Equalizer, Gate, Limiter, NoiseRemoval};
 pub use plugins::{Condition, PluginPlace, PluginStatus, Strip};
+pub use recorder::{Recorded, Recorder, RecorderStatus, recorded, room};
 pub use session::{BusPlace, DetourPlace, Goes, InputPlace, Layout, Session, SlotStatus, SourcePlace, Status};
 pub use stream::{Activity, InputFn, OutputFn, Shape, Stream};
 pub use vban::{Place, Sent, Stream as VbanStream, Vban, VbanSource};

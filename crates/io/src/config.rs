@@ -1,4 +1,4 @@
-use crate::{Compressor, Ducking, Equalizer, Gate, Limiter, NoiseRemoval, Result, Shape, old, vban};
+use crate::{Compressor, Ducking, Equalizer, Gate, Limiter, NoiseRemoval, Recorder, Result, Shape, old, vban};
 use busmix_engine::{BUSES, CHANNELS, Cell, Grid, INPUTS, Level, Matrix, Mix, Routes, SOURCES};
 use busmix_plugin_link::Kind;
 use serde::{Deserialize, Serialize};
@@ -387,6 +387,9 @@ pub struct Bus {
     /// Whether music programs can record a virtual bus from the mixer's own ASIO device (Windows)
     #[serde(default, skip_serializing_if = "is_default")]
     pub daw: bool,
+    /// A virtual bus that's recorded into files
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorder: Option<Recorder>,
     /// Whether Sendspin servers like Music Assistant can play it on their speakers
     #[serde(default, skip_serializing_if = "is_default")]
     pub sendspin: bool,
@@ -445,6 +448,7 @@ impl Bus {
             adaptive: false,
             microphone: false,
             daw: false,
+            recorder: None,
             sendspin: false,
             vban: vban::Sent::default(),
             device_volume: false,
@@ -612,6 +616,15 @@ pub(crate) fn free_number(used: impl Iterator<Item = u32> + Clone) -> u32 {
     (1..).find(|n| used.clone().all(|u| u != *n)).unwrap_or_default()
 }
 
+/// It's what a bus is for, so there's nothing else like that.
+pub(crate) fn check_recorder(bus: &Bus) -> Result<()> {
+    let Some(recorder) = &bus.recorder else { return Ok(()) };
+    if bus.device.is_some() || bus.microphone || bus.daw {
+        return Err(format!("{} can't be a recorder and something else", bus.name));
+    }
+    recorder.format().check(bus.channels).map_err(|e| format!("{}: {e}", bus.name))
+}
+
 pub(crate) fn check_name(name: &str) -> Result<()> {
     let fits = !name.trim().is_empty() && name.chars().count() <= 64 && !name.chars().any(char::is_control);
     if fits { Ok(()) } else { Err(format!("{name:?} can't be a name: use 1 to 64 characters")) }
@@ -747,6 +760,7 @@ impl Config {
             if (bus.microphone || bus.daw) && bus.device.is_some() {
                 return Err(format!("{} can't have a device and be a microphone", bus.name));
             }
+            check_recorder(bus)?;
             bus.vban.check()?;
             bus.levels.keys().try_for_each(|id| place(id).map(drop))?;
             to.push(bus.to.iter().map(place).collect::<Result<Vec<_>>>()?);

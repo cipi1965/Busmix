@@ -32,6 +32,8 @@ pub struct Set {
     pub mute: Option<Switch>,
     pub solo: Option<Switch>,
     pub on: Option<Switch>,
+    /// Starts a new file of a recorder, or ends it
+    pub record: Option<Switch>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
@@ -268,6 +270,11 @@ pub fn set(set: &Set, session: &Session, fades: &Fades) -> Result<()> {
     allowed(set.mute.is_some(), matches!(spot, Spot::Strip(_) | Spot::Source(_)), "mute")?;
     allowed(set.solo.is_some(), matches!(spot, Spot::Strip(Side::Input(_))), "solo")?;
     allowed(set.on.is_some(), !matches!(spot, Spot::Strip(_) | Spot::Source(_)), "on")?;
+    let recorder = match spot {
+        Spot::Strip(Side::Bus(b)) => Some(b).filter(|b| layout.bus(*b).is_some_and(|b| b.recorder.is_some())),
+        _ => None,
+    };
+    allowed(set.record.is_some(), recorder.is_some(), "recorder")?;
     if set.level.is_some() && set.by.is_some() {
         return Err("either level or by".into());
     }
@@ -281,13 +288,17 @@ pub fn set(set: &Set, session: &Session, fades: &Fades) -> Result<()> {
         return Err("a fade can take 0 to 3600 seconds".into());
     }
     if [set.level, set.by, set.fade].iter().all(Option::is_none)
-        && [set.mute, set.solo, set.on].iter().all(Option::is_none)
+        && [set.mute, set.solo, set.on, set.record].iter().all(Option::is_none)
     {
-        return Err("say what to set: level, by, mute, solo or on".into());
+        return Err("say what to set: level, by, mute, solo, on or record".into());
     }
 
     // held until the end, so that toggles and loops are looked at by one controller at a time
     let mut fades = fades.lock();
+    if let (Some(bus), Some(record)) = (recorder, set.record) {
+        // comes first, as the disk may not want it
+        session.record(bus, record.from(session.recorder(bus).recording))?;
+    }
     if let (Spot::Send(side, to), Some(on)) = (spot, set.on) {
         let on = on.from(routed(side, controls, to));
         match side {

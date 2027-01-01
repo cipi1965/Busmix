@@ -4,6 +4,7 @@ use crate::catalog::{Catalog, Found};
 use crate::config::{self, Bus, Config, Conversion, Crossing, Faders, From, Input, Sound, Source, check_name, new_id};
 use crate::files::{self, Only};
 use crate::plugins::{Event, Manager, PluginPlace, PluginStatus, Strip};
+use crate::recorder::{Recorder, RecorderStatus, Recorders};
 use crate::stream::{Activity, InputFn, OutputFn, Shape, Stream};
 use crate::{
     Cable, Compressor, Detour, Device, Ducking, Equalizer, Gate, Limiter, NoiseRemoval, Result, Routed, clock,
@@ -29,6 +30,8 @@ const RETRY: Duration = Duration::from_secs(1);
 /// are for DAWs.
 const FEEDS: usize = SOURCES + STRIPS;
 const OUTPUTS: usize = 3 * BUSES + STRIPS;
+/// Those of the engine after them are for recorders, by bus.
+pub(crate) const FILES: usize = OUTPUTS;
 /// Sources, buses, what buses are in DAWs, for Sendspin servers and as VBAN streams, and both ends of the inserts of all
 /// strips
 const DAWS: usize = SOURCES + BUSES;
@@ -118,6 +121,8 @@ pub struct BusPlace {
     /// 2, 4, 6 or 8
     pub channels: usize,
     pub goes: Goes,
+    /// It's recorded into files. Then it goes nowhere else but to other buses.
+    pub recorder: Option<Recorder>,
     /// Which channels of its device, counted from 1. Without any, the usual ones.
     pub outputs: Vec<usize>,
     /// Sendspin servers can also play it elsewhere
@@ -587,6 +592,8 @@ pub(crate) struct Shared {
     volumes: Mutex<[Option<u32>; BUSES]>,
     /// Whether devices that say they have a volume really do, by their IDs
     turns: Mutex<HashMap<String, bool>>,
+    /// To be locked before the layout and the patch
+    recorders: Mutex<Recorders>,
 }
 
 impl Shared {
@@ -694,6 +701,7 @@ impl Session {
             controls,
             volumes: Mutex::new([None; BUSES]),
             turns: Mutex::default(),
+            recorders: Mutex::new(Recorders::new(config.sound.rate)),
         });
         let (events, heard) = channel();
         let catalog = Catalog::load();
@@ -910,6 +918,13 @@ impl Session {
     /// How many channels a strip has: 2, 4, 6 or 8. Which of them go where is as usual again.
     pub fn set_channels(&self, strip: Strip, channels: usize) -> Result<()> {
         config::check_channels(channels)?;
+        let mut recorders = lock(&self.shared.recorders);
+        if let Strip::Bus(index) = strip
+            && self.layout().channels(strip) != channels
+        {
+            // a file can't get more or fewer
+            recorders.stop(index);
+        }
         self.edit(|l| {
             let controls = self.controls();
             let now = match strip {
@@ -936,6 +951,8 @@ impl Session {
                     controls.buses.iter().for_each(|b| b.routes.set_usual(index));
                     let bus = l.buses.iter_mut().filter(|b| b.index == index && b.outputs.len() > channels);
                     bus.for_each(|b| b.outputs.clear());
+                    let recorder = l.buses.iter_mut().filter(|b| b.index == index).find_map(|b| b.recorder.as_mut());
+                    recorder.into_iter().for_each(|r| r.fit(channels));
                     controls.buses[index].outputs.set(None);
                     controls.buses[index].outputs.set_adaptive(false);
                 }
@@ -975,6 +992,7 @@ impl Session {
         config::check_channels(bus.channels)?;
         config::check_chosen(&bus.outputs, bus.channels)?;
         config::check_matrix(bus)?;
+        config::check_recorder(bus)?;
         bus.vban.check()?;
         let index = free(self.layout().buses.iter().map(|b| b.index), BUSES, "buses")?;
         self.controls().open_bus(index);
@@ -1001,6 +1019,7 @@ impl Session {
         let (channels, outputs, detour) = (bus.channels, bus.outputs.clone(), DetourPlace::of(&bus.detour));
         self.edit(|l| {
             let number = number(bus.number, l.bus_numbers(goes.is_physical()));
+            let recorder = bus.recorder.clone();
             let (sendspin, vban, device_volume) = (bus.sendspin, bus.vban.clone(), bus.device_volume);
             l.buses.push(BusPlace {
                 index,
@@ -1009,6 +1028,7 @@ impl Session {
                 name,
                 channels,
                 goes,
+                recorder,
                 outputs,
                 sendspin,
                 vban,
@@ -1036,6 +1056,11 @@ impl Session {
         Ok(())
     }
     pub fn set_goes(&self, index: usize, goes: Goes) {
+        let plain = goes == Goes::Virtual { microphone: false, daw: false };
+        let mut recorders = lock(&self.shared.recorders);
+        if !plain {
+            recorders.forget(index, &self.shared.patch);
+        }
         self.edit(|l| {
             // of the other kind, it needs one of those
             let other = number(0, l.bus_numbers(goes.is_physical()));
@@ -1044,6 +1069,7 @@ impl Session {
                     bus.number = other;
                 }
                 bus.device_volume &= goes.is_physical();
+                bus.recorder = bus.recorder.take().filter(|_| plain);
                 if bus.goes != goes {
                     // another device has other channels
                     bus.outputs.clear();
@@ -1088,6 +1114,37 @@ impl Session {
     /// The volume of a bus's device in percent, if its fader is that
     pub fn device_volume(&self, bus: usize) -> Option<u32> {
         lock(&self.shared.volumes)[bus]
+    }
+    /// What a recorder writes, and where. Not while it does.
+    pub fn set_recorder(&self, bus: usize, recorder: Recorder) -> Result<()> {
+        let recorders = lock(&self.shared.recorders);
+        if recorders.status(bus).recording {
+            return Err("It's recording".into());
+        }
+        self.edit(|l| {
+            let bus = l.buses.iter_mut().find(|b| b.index == bus).ok_or("the bus is gone")?;
+            recorder.format().check(bus.channels)?;
+            *bus.recorder.as_mut().ok_or("It isn't a recorder")? = recorder;
+            Ok(())
+        })
+    }
+    /// Starts a new file, or ends the one there is. Why one couldn't start is in [`Session::recorder`] too.
+    pub fn record(&self, bus: usize, on: bool) -> Result<()> {
+        let mut recorders = lock(&self.shared.recorders);
+        if !on {
+            recorders.stop(bus);
+            return Ok(());
+        }
+        let layout = self.layout();
+        recorders.start(layout.bus(bus).ok_or("the bus is gone")?, &self.shared.patch)
+    }
+    /// What a recorder does, or did last
+    pub fn recorder(&self, bus: usize) -> RecorderStatus {
+        lock(&self.shared.recorders).status(bus)
+    }
+    /// Ends all files, and waits until they're whole.
+    pub fn end_recordings(&self) {
+        lock(&self.shared.recorders).end();
     }
     /// Offers a bus to Sendspin servers, or not any more: then they're forgotten.
     pub fn set_sendspin(&self, bus: usize, on: bool) {
@@ -1146,6 +1203,8 @@ impl Session {
         Ok(())
     }
     pub fn remove_bus(&self, index: usize) {
+        let mut recorders = lock(&self.shared.recorders);
+        recorders.forget(index, &self.shared.patch);
         self.edit(|l| {
             l.buses.retain(|b| b.index != index);
             l.main = l.main.filter(|m| *m != index);
@@ -1383,6 +1442,7 @@ impl Session {
                 adaptive: bus.outputs.adaptive() && b.goes.is_physical(),
                 microphone,
                 daw,
+                recorder: b.recorder.clone(),
                 sendspin: b.sendspin,
                 vban: b.vban.clone(),
                 device_volume: b.device_volume,
@@ -1415,6 +1475,7 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        self.end_recordings();
         self.shared.stop.store(true, SeqCst);
         self.tell(Event::Stop);
         self.shared.changed.notify_all();
@@ -1816,6 +1877,11 @@ impl Supervisor {
             }
         }
         if sound.rate != rate {
+            // files have one rate
+            let shared = self.shared.clone();
+            let mut recorders = lock(&shared.recorders);
+            recorders.end();
+            recorders.rate = sound.rate;
             // no audio thread is left that uses the engine
             self.timer = None;
             let (engine, patch) = engine(sound.rate, self.shared.controls.clone());
@@ -1993,6 +2059,7 @@ impl Supervisor {
         }
         (0..self.slots.len()).for_each(|i| self.patch(i));
         self.set_converters(&layout);
+        lock(&self.shared.recorders).tidy(&self.shared.patch);
         while lock(&self.shared.patch).collect().is_some() {}
         self.report();
     }

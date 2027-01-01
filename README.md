@@ -21,6 +21,7 @@ the result to speakers, recordings and calls, each with its own mix.
   and a spectrogram.
 - **Plugins**: VST3, and Audio Units on the Mac. They run in a program of their own, so one that crashes doesn't take the
   mixer with it.
+- **Recorders**: buses that are recorded as WAV, FLAC, Opus or MP3, with up to eight channels.
 - **Inserts** through outboard gear or a DAW.
 - **Up to eight channels** for each input and bus, with a matrix for what goes where.
 - **Upmix and downmix** between stereo, 5.1 and 7.1: voices in the centre and the room behind, and back without cancelling.

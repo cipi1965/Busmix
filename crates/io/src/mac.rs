@@ -879,3 +879,22 @@ pub fn audio_thread(period_ns: u64) {
 pub fn sleep(time: std::time::Duration) {
     std::thread::sleep(time);
 }
+
+/// The user's music
+pub fn music() -> Option<std::path::PathBuf> {
+    Some(std::path::PathBuf::from(std::env::var_os("HOME").filter(|h| !h.is_empty())?).join("Music"))
+}
+/// How many bytes the user can still write to the disk with this folder
+pub fn free_space(folder: &std::path::Path) -> Option<u64> {
+    let path = std::ffi::CString::new(folder.as_os_str().as_encoded_bytes()).ok()?;
+    // SAFETY: it only has numbers, and they're filled in if this succeeds
+    let mut about: libc::statfs = unsafe { std::mem::zeroed() };
+    (unsafe { libc::statfs(path.as_ptr(), &mut about) } == 0).then(|| about.f_bavail * about.f_bsize as u64)
+}
+/// The year, month, day, hour and minute
+pub fn local_time() -> [u32; 5] {
+    // SAFETY: it only has numbers and a pointer that isn't used, and the time is there
+    let mut t: libc::tm = unsafe { std::mem::zeroed() };
+    unsafe { libc::localtime_r(&libc::time(std::ptr::null_mut()), &mut t) };
+    [t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min].map(|n| n as u32)
+}

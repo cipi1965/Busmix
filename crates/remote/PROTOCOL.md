@@ -37,6 +37,9 @@ After the login, and whenever strips are added, removed or moved, or the setting
     a bus:    the same without solo, sources and effects, but with "physical": whether it plays to a device, and
               "bus_effects": {"noise": false, "equalizer": false, "compressor": false, "ducking": false, "limiter": true}
 
+A bus that's a recorder also has `"recording": {"on": true, "seconds": 75, "file": "Recorder 2027-01-01 02.16.flac",
+"problem": null}`. After it ended, these are about the last file; `problem` says why it couldn't start or go on.
+
 `most` is how far up the faders of inputs and buses go: 6 to 36, as set in Busmix. Older versions don't say; there it's 12.
 
 Inputs are `input1`, `input2` and so on, buses that play to a device `physical1`, and others `virtual1`. A strip keeps its
@@ -73,6 +76,7 @@ Then say one or more of:
 - `"by"`: dB to add to the level instead, such as -3
 - `"fade"`: with either of these, the seconds to take, up to 3600. Something else that moves the level ends the fade.
 - `"mute"`: strips and sources; `"solo"`: inputs; `"on"`: sends, crossings, effects and plugins. `true`, `false` or `"toggle"`
+- `"record"`: recorders. `true` starts a new file, `false` ends it, and `"toggle"` does either.
 
 A send keeps its level while it's off, and setting the level doesn't turn it on. The same goes for a crossing, until
 the strip or the bus gets another number of channels.

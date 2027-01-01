@@ -1,0 +1,15 @@
+[package]
+name = "busmix-recorder"
+description = "Writes sound into WAV, FLAC, Opus and MP3 files while it's playing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+busmix-engine = { path = "../engine" }
+flacenc = { version = "0.5", default-features = false }
+mp3lame-encoder = "0.3"
+opus = "0.4"
+rtrb = "0.4"
+serde = { version = "1", features = ["derive"] }

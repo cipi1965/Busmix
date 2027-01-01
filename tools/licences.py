@@ -13,7 +13,7 @@ import subprocess
 import sys
 
 FITS = {"MIT", "MIT-0", "Apache-2.0", "Zlib", "Unicode-3.0", "BSD-2-Clause", "BSD-3-Clause", "0BSD", "ISC", "BSL-1.0",
-        "CC0-1.0", "Unlicense", "MPL-2.0", "NCSA", "GPL-3.0-only"}
+        "CC0-1.0", "Unlicense", "MPL-2.0", "NCSA", "GPL-3.0-only", "LGPL-3.0"}
 PROGRAMS = ["busmix", "busmix-asio-driver", "busmix-mac-driver", "busmix-plugin-host", "busmix-ui"]
 ASIO = """The ASIO interface is from Steinberg's ASIO SDK, used under the GNU General Public License, version 3.
 ASIO is a registered trademark of Steinberg Media Technologies GmbH."""

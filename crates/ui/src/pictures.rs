@@ -5,7 +5,7 @@ use crate::login;
 use crate::mixer::{End, Fader, List, Mixer};
 use crate::updates;
 use busmix_io::engine::{Cell, Mix};
-use busmix_io::{Config, DetourPlace, Paired, Session, Strip};
+use busmix_io::{Bus, Config, DetourPlace, FileKind, Paired, Recorder, Session, Strip};
 use gpui::{AppContext, Bounds, HeadlessAppContext, Point, WindowBounds, px, size};
 use std::path::Path;
 use std::sync::Arc;
@@ -70,7 +70,24 @@ pub fn draw(folder: &Path) -> busmix_io::Result<()> {
         ("vban-sent", Some(List::Sent(1))),
         ("vban-menu", Some(List::Strip(Fader::Bus(1)))),
         ("vban-sources", Some(List::Sources(5))),
+        ("recorder-first", Some(List::Virtual)),
+        ("recorder-recording", Some(List::Recorder(3))),
+        ("recorder-stopped", None),
+        ("recorder-settings", Some(List::Recorder(3))),
+        ("recorder-wide", Some(List::Recorder(4))),
     ] {
+        if name == "recorder-first" {
+            let added = window.update(&mut cx, |mixer, _, _| {
+                for (name, channels, format) in [("Recorder", 2, FileKind::Flac), ("Film", 6, FileKind::Opus)] {
+                    let recorder = Recorder { format, quality: format.usual_quality(), folder: None };
+                    let bus = Bus { channels, recorder: Some(recorder), ..Bus::new(name.into(), name.into()) };
+                    let _ = mixer.session.add_bus(&bus);
+                }
+                let gone: Vec<_> = mixer.layout.inputs.iter().map(|i| i.index).filter(|i| *i > 1).collect();
+                gone.into_iter().for_each(|i| mixer.session.remove_input(i));
+            });
+            added.map_err(|e| e.to_string())?;
+        }
         let apart = list.is_some_and(|l| l.tab().is_some());
         let resized = window.update(&mut cx, |mixer, _, cx| {
             let room = size(px(1400.), px(760.));
@@ -143,6 +160,7 @@ pub fn draw(folder: &Path) -> busmix_io::Result<()> {
                     _ => None,
                 };
                 (mixer.pretend_quiet, mixer.pretend_taken) = (name == "vban-quiet", name == "vban-taken");
+                mixer.pretend_recorder = name.strip_prefix("recorder-");
                 mixer.update();
                 mixer.ends = [-14.0, -20.0];
                 mixer.reductions[0] = 6.0;

@@ -34,7 +34,7 @@ pub use insert::{Insert, Seam};
 pub use link::{LinkStats, Receiver, Sender, State, direct, link, link_wide, link_with};
 pub use master::Master;
 pub use matrix::{Matrix, Outputs};
-pub use resample::Quality;
+pub use resample::{Quality, Resampler};
 pub use scope::{Scope, Spot};
 pub use shared::{Drain, Supply};
 pub use tap::Tap;
@@ -48,7 +48,7 @@ pub const STRIPS: usize = INPUTS + BUSES;
 /// Devices, applications and others that sources take their sound from, or that a strip's sound comes back from
 pub const FEEDS: usize = SOURCES + STRIPS + 1;
 /// Devices and others that buses go to, or that a strip's sound goes out to
-pub const OUTPUTS: usize = 3 * BUSES + STRIPS + 1;
+pub const OUTPUTS: usize = 4 * BUSES + STRIPS + 1;
 
 /// The most pairs of channels a strip can have, and a device.
 pub const PAIRS: usize = 4;

@@ -31,6 +31,10 @@ pub enum Act {
     Panel(String),
     /// Whether an application is also heard directly
     Direct(usize, bool),
+    /// Adds one that goes to other programs and buses
+    Virtual,
+    /// Adds one that's recorded
+    Recorder,
     Duplicate,
     Remove,
     Sound(Sound),
@@ -66,6 +70,12 @@ pub enum Row {
         text: String,
         detail: String,
         chosen: bool,
+        act: Act,
+    },
+    /// One of a few different things, with what it's for under it
+    Kind {
+        text: &'static str,
+        detail: &'static str,
         act: Act,
     },
     /// Leads to another list. One with something of its own stands out.
@@ -439,6 +449,15 @@ pub fn buffers(layout: &Layout, status: &Status, device: &str) -> Option<Vec<Row
     Some(rows)
 }
 
+/// What can be added beside the virtual buses
+pub fn virtual_kinds() -> Vec<Row> {
+    let kind = |text, detail, act| Row::Kind { text, detail, act };
+    vec![
+        kind("Virtual bus", "To apps, DAWs and other buses", Act::Virtual),
+        kind("Recorder", "Into a file", Act::Recorder),
+    ]
+}
+
 /// What can be done with an input or a bus.
 /// `volume` says why a bus's fader can't be the volume of its device, if it can't.
 pub fn strip(layout: &Layout, fader: Fader, volume: Option<&str>, label: impl Fn(&SourcePlace) -> String) -> Vec<Row> {
@@ -448,7 +467,9 @@ pub fn strip(layout: &Layout, fader: Fader, volume: Option<&str>, label: impl Fn
     match fader {
         Fader::Bus(b) => {
             what = "bus";
-            if let Some(Goes::Virtual { microphone, daw }) = layout.bus(b).map(|b| &b.goes) {
+            // a recorder is for nothing else
+            let bus = layout.bus(b).filter(|b| b.recorder.is_none());
+            if let Some(Goes::Virtual { microphone, daw }) = bus.map(|b| &b.goes) {
                 rows.push(item("Show as a microphone in other apps", "", *microphone, Act::Microphone(!microphone)));
                 if DAWS || *daw {
                     rows.push(item("Show as a microphone in DAWs (ASIO)", "", *daw, Act::Daw(!daw)));
@@ -574,6 +595,7 @@ mod tests {
             name: "X".into(),
             channels: 2,
             goes: Goes::Device(d.into()),
+            recorder: None,
             outputs: vec![],
             sendspin: false,
             vban: Default::default(),
@@ -633,6 +655,7 @@ mod tests {
             name: "X".into(),
             channels: 2,
             goes: Goes::Device("asio:1".into()),
+            recorder: None,
             outputs: vec![],
             sendspin: false,
             vban: Default::default(),
@@ -749,6 +772,7 @@ mod tests {
             name: name.into(),
             channels: 2,
             goes,
+            recorder: None,
             outputs: vec![],
             sendspin: false,
             vban: Default::default(),

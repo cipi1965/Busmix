@@ -153,6 +153,34 @@ tell whether anyone listens. It has no password and isn't encrypted either: use 
 IPv4 is supported, not VBAN's text, MIDI or compressed streams. A stream that comes back to the bus it was sent from
 makes a loop, which Busmix can't see.
 
+## Recorders
+
+"Add bus" beside the virtual buses can add a recorder: a bus that's written into files. What goes to it, its channels,
+effects, fader and mute count for what's recorded, and it can go on to other buses. "Record" starts a new file, named after
+the strip with date and time, and "Stop" ends it; the line below shows it in its folder, and the one with the format opens
+the settings:
+
+| Format | Quality | |
+|---|---|---|
+| WAV | 16 or 24 bit, or 32 bit float | Exact, at the mixer's sample rate. Above 4 GB it becomes RF64, which most programs open |
+| FLAC | 16 or 24 bit | The same sound in less room |
+| Opus | 96 to 256 kbit/s for each pair of channels | Always at 48 kHz |
+| MP3 | 128 to 320 kbit/s | Only 2 channels, at 44.1 or 48 kHz |
+
+Files of 6 and 8 channels say which speakers they're for. The setup has it like this; without `folder`, it's `Busmix` in
+your music:
+
+```toml
+[[bus]]
+id = "tape"
+name = "Recorder"
+recorder = { format = "flac", quality = 24, folder = "/Volumes/Sound/Takes" }
+```
+
+Recording never starts by itself. Quitting Busmix, removing the strip, or changing its channels or the sample rate ends the
+file; the format and the folder can't be changed meanwhile. If the computer stops, all but the last seconds can be
+played. A disk that stands still for more than 4 seconds leaves silence of the same length, and the strip says so.
+
 ## Plugins
 
 Plugins are looked for in the usual VST3 folders, and in `BUSMIX_VST3` if that's set. Each one is first tried in a

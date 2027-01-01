@@ -15,7 +15,7 @@ impl Quality {
 }
 
 /// Interpolates a stream at any position with a windowed sinc.
-pub(crate) struct Resampler {
+pub struct Resampler {
     taps: usize,
     phases: usize,
     /// `phases + 1` rows of `taps` coefficients

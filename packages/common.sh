@@ -7,6 +7,9 @@ export CARGO_TARGET_DIR="${BUILD:-/private/tmp/busmix-packages}"
 # the last one that fits counts
 REMAP="--remap-path-prefix=$HOME=/home --remap-path-prefix=$PWD=/busmix --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
 export REMAP
+# the same for libraries in C
+C_REMAP="-ffile-prefix-map=$HOME=/home"
+export C_REMAP CFLAGS="$C_REMAP"
 mkdir -p "$out"
 [ -z "$(git status --porcelain)" ] || echo "Not everything is committed: the source archive won't match" >&2
 

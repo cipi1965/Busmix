@@ -261,6 +261,7 @@ fn mistakes_change_nothing_and_are_explained() {
         (json!({ "input": "input1", "plugin": "none#3", "on": true }), "no plugin"),
         (json!({ "input": "input1", "source": "output", "mute": true }), "no source"),
         (json!({ "input": "input1", "effect": "gate", "level": 1 }), "no level"),
+        (json!({ "bus": "virtual1", "record": true }), "no recorder"),
     ];
     for (what, why) in wrong {
         let answer = c.set(what.clone()).unwrap_or_else(|| panic!("{what} worked"));
@@ -557,4 +558,30 @@ fn crossings_of_wide_strips_can_be_set() {
     assert_eq!(c.ask(json!({ "type": "meters", "on": true })), None);
     while c.next()["type"] != "meters" {}
     assert_eq!(c.meters.as_ref().unwrap()["inputs"]["input1"].as_array().unwrap().len(), 4);
+}
+
+#[test]
+fn recorders_start_and_stop() {
+    let folder = std::env::temp_dir().join(format!("busmix-remote-records-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let (session, remote) = start();
+    let recorder = busmix_io::Recorder { folder: Some(folder.clone()), ..Default::default() };
+    let bus = busmix_io::Bus { recorder: Some(recorder), ..busmix_io::Bus::new("tape".into(), "Tape".into()) };
+    session.add_bus(&bus).unwrap();
+    let mut c = Controller::connect(&remote, "");
+    assert_eq!(c.state["buses"][0].get("recording"), None);
+    let off = json!({ "on": false, "seconds": 0, "file": null, "problem": null });
+    assert_eq!(c.state["buses"][2]["recording"], off);
+    assert_eq!(c.set(json!({ "bus": "virtual3", "record": "toggle" })), None);
+    c.until("it records", |s| s["buses"][2]["recording"]["on"] == true);
+    c.until("time passes", |s| s["buses"][2]["recording"]["seconds"] == 1);
+    assert!(c.state["buses"][2]["recording"]["file"].as_str().unwrap().starts_with("Tape 20"));
+    assert_eq!(c.set(json!({ "bus": "virtual3", "record": false })), None);
+    c.until("it ended", |s| s["buses"][2]["recording"]["on"] == false);
+    session.end_recordings();
+    std::fs::remove_dir_all(&folder).unwrap();
+    // why not
+    assert!(c.set(json!({ "bus": "virtual3", "record": true, "mute": true })).unwrap().contains("folder is gone"));
+    c.until("that's in the state", |s| !s["buses"][2]["recording"]["problem"].is_null());
+    assert_eq!(c.state["buses"][2]["mute"], false);
 }

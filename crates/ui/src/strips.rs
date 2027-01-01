@@ -514,7 +514,12 @@ impl Mixer {
                     .child(div().flex_1().min_w_0().truncate().child(what))
                     .children(self.channel_chip(fader, cx));
                 let more = more.map(|text| div().h(px(20.)).flex_none().truncate().child(text));
-                below = below.child(what).children(more).children(
+                let recorder = self.recorder_rows(b, name, cx);
+                if let Some(now) = self.recorder_kind(b) {
+                    (kind, wrong) = now;
+                }
+                let goes = recorder.is_none().then_some(what);
+                below = below.children(recorder).children(goes).children(more).children(
                     slot.problem
                         .clone()
                         .map(|p| div().pb(px(4.)).text_size(px(10.)).text_color(rgb(SECONDARY)).child(p)),
@@ -588,6 +593,9 @@ impl Mixer {
             }
             Some(Menu { list: List::Sent(b), focus, .. }) if fader == Fader::Bus(*b) => {
                 self.sent_panel(*b, name, focus, cx).map(|panel| (STRIP_WIDTH + 4., 180., panel))
+            }
+            Some(Menu { list: List::Recorder(b), focus, .. }) if fader == Fader::Bus(*b) => {
+                self.recorder_panel(*b, name, focus, cx).map(|panel| (STRIP_WIDTH + 4., 180., panel))
             }
             Some(Menu { list: List::Channels(f), focus, .. }) if self.has(fader, *f) => {
                 Some((6., 180., self.channel_panel(*f, focus, cx)))
@@ -695,6 +703,7 @@ impl Mixer {
                 let rows = rows.unwrap_or_else(|| choices::sound(&self.layout, &self.status, main));
                 ("Buffer and sample rate", Some(rows), 300.)
             }
+            List::Virtual => ("Add a bus", Some(choices::virtual_kinds()), 218.),
             List::Main => ("Main output", Some(choices::main_output(&self.layout, &self.status)), 300.),
             List::Sources(input) => {
                 let rows = found.map(|(devices, apps)| choices::sources(&self.layout, input, devices, apps, label));
@@ -713,6 +722,7 @@ impl Mixer {
             | List::Streams(_)
             | List::Stream(_)
             | List::Sent(_)
+            | List::Recorder(_)
             | List::Channels(_) => ("", Some(vec![]), 0.),
             List::End(end) => {
                 let rows = found.map(|(devices, _)| {
@@ -862,6 +872,25 @@ impl Mixer {
                             .child(detail),
                     )
                     .child(icon(7., if own { TEXT } else { SECONDARY }, ONWARD))
+                    .into_any_element()
+            }
+            Row::Kind { text, detail, act } => {
+                let press = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                    this.act(act.clone(), text, window, cx);
+                };
+                let label = format!("{text}. {detail}");
+                self.pressable(format!("choice-{text}"), Role::MenuItem, label, press, cx)
+                    .flex_none()
+                    .h(px(42.))
+                    .px(px(10.))
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .rounded(px(5.))
+                    .hover(|s| s.bg(rgb(HIGHLIGHT)))
+                    .focus_visible(|s| s.bg(rgb(HIGHLIGHT)))
+                    .child(div().text_size(px(12.)).child(text))
+                    .child(div().text_size(px(11.)).text_color(rgb(SECONDARY)).child(detail))
                     .into_any_element()
             }
             Row::Item { text, detail, chosen, act } => {
@@ -1038,7 +1067,9 @@ impl Render for Mixer {
         let new = List::Outputs(None);
         let press = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| this.open_menu(new, window, cx);
         kinds[0].push(self.add("add-physical", "bus", "Add physical bus", Some(new), press, cx));
-        kinds[1].push(self.add("add-virtual", "bus", "Add virtual bus", None, Self::add_virtual_bus, cx));
+        let new = List::Virtual;
+        let press = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| this.open_menu(new, window, cx);
+        kinds[1].push(self.add("add-virtual", "bus", "Add virtual bus or recorder", Some(new), press, cx));
         let [physical, virtual_] = kinds;
         let section = |title: &'static str, colour: u32, strips: Vec<AnyElement>| {
             div()

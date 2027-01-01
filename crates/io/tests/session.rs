@@ -1,7 +1,10 @@
 //! Sessions with devices that come and go. Everything played is silent.
 
 use busmix_io::engine::{Cell, Downmix, Grid, Matrix, Mix};
-use busmix_io::{Bus, Config, Crossing, From, Goes, Input, Session, SlotStatus, Sound, Source, Strip, new_id};
+use busmix_io::{
+    Bus, Config, Crossing, FileKind, Format, From, Goes, Input, Recorder, Session, SlotStatus, Sound, Source, Strip,
+    new_id,
+};
 use std::time::{Duration, Instant};
 
 fn until(session: &Session, what: &str, ready: impl Fn(&Session) -> bool) {
@@ -727,5 +730,91 @@ mod unplugging {
                 );
             }
         }
+    }
+}
+
+/// The samples of a WAV file with floating point ones
+fn samples(path: &std::path::Path) -> Vec<f32> {
+    let file = std::fs::read(path).unwrap();
+    let data = file.windows(4).position(|w| w == b"data").unwrap() + 8;
+    file[data..].as_chunks().0.iter().map(|b| f32::from_le_bytes(*b)).collect()
+}
+
+#[test]
+fn a_recorder_writes_what_a_bus_plays() {
+    let folder = std::env::temp_dir().join(format!("busmix-records-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let mut config = setup(&[TONE], &["recorder = { format = \"wav\", quality = 32 }", ""]);
+    config.buses[0].recorder.as_mut().unwrap().folder = Some(folder.clone());
+    let session = Session::start(&config, None).unwrap();
+    assert_eq!(session.config().buses[0].recorder, config.buses[0].recorder);
+    until(&session, "the tone arrives", |s| near(peak(s, 0), LEVEL));
+    assert_eq!(session.recorder(0), Default::default());
+    assert!(session.record(1, true).is_err() && session.record(7, true).is_err());
+
+    let long = |s: &Session| s.recorder(0).length > Duration::from_millis(400);
+    session.record(0, true).unwrap();
+    until(&session, "it records", long);
+    let other = Recorder::default();
+    assert!(session.recorder(0).recording && session.set_recorder(0, other.clone()).is_err());
+    session.record(0, false).unwrap();
+    assert!(!session.recorder(0).recording);
+    session.end_recordings();
+    let first = session.recorder(0);
+    let sound = samples(first.file.as_ref().unwrap());
+    assert_eq!(first.length, Duration::from_secs_f64(sound.len() as f64 / 96_000.0));
+    assert_eq!((first.problem, first.missed), (None, Duration::ZERO));
+    // once it has begun, a sine without a gap: each sample follows from the two before
+    let begins = sound.iter().position(|s| *s != 0.0).unwrap() / 2 + 300;
+    let left: Vec<_> = sound.iter().step_by(2).skip(begins).collect();
+    let turn = 2.0 * (std::f32::consts::TAU * 440.0 / 48_000.0).cos();
+    assert!(left.len() > 10_000 && left.windows(3).all(|s| (turn * s[1] - s[0] - s[2]).abs() < 1e-5));
+    assert!(near(left.iter().fold(0.0, |m, s| s.abs().max(m)), LEVEL));
+
+    // everything that a file can't take ends it, and another one can begin
+    type Change = fn(&Session);
+    let changes: [(&str, Change); 3] = [
+        ("channels", |s| s.set_channels(Strip::Bus(0), 6).unwrap()),
+        ("rate", |s| s.set_sound(Sound { rate: 96_000, ..s.layout().sound }).unwrap()),
+        ("removed", |s| s.remove_bus(0)),
+    ];
+    for (i, (what, change)) in changes.into_iter().enumerate() {
+        session.record(0, true).unwrap();
+        until(&session, what, long);
+        let file = session.recorder(0).file.unwrap();
+        change(&session);
+        until(&session, what, |s| !s.recorder(0).recording);
+        session.end_recordings();
+        let level = samples(&file).iter().fold(0.0f32, |m, s| s.abs().max(m));
+        assert!(near(level, LEVEL), "{what}: {level}");
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), i + 2);
+    }
+    assert!(session.layout().bus(0).is_none() && session.record(0, true).is_err());
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn a_recorder_says_why_it_cannot_start() {
+    let config = setup(&[], &["recorder = { format = \"mp3\", quality = 320, folder = \"/nowhere/at/all\" }"]);
+    let session = Session::start(&config, None).unwrap();
+    assert!(session.record(0, true).is_err());
+    let status = session.recorder(0);
+    assert_eq!((status.recording, status.problem.as_deref()), (false, Some("The folder is gone")));
+    // more channels than MP3 has
+    session.set_channels(Strip::Bus(0), 6).unwrap();
+    let recorder = session.layout().buses[0].recorder.clone().unwrap();
+    assert_eq!(recorder.format(), Format { kind: FileKind::Opus, quality: 256 });
+    assert!(session.set_recorder(0, Recorder { format: FileKind::Mp3, quality: 320, ..recorder.clone() }).is_err());
+    let copy = session.duplicate_bus(0).unwrap();
+    assert_eq!(session.layout().bus(copy).unwrap().recorder, Some(recorder));
+    session.set_goes(0, Goes::Virtual { microphone: true, daw: false });
+    assert_eq!(session.layout().buses[0].recorder, None);
+    for bad in [
+        "device = \"default\"\nrecorder = {}",
+        "microphone = true\nrecorder = {}",
+        "channels = 4\nrecorder = { format = \"mp3\", quality = 320 }",
+        "recorder = { format = \"flac\", quality = 32 }",
+    ] {
+        assert!(Config::parse(&format!("[[bus]]\nid = \"b\"\nname = \"B\"\n{bad}\n")).is_err(), "{bad}");
     }
 }

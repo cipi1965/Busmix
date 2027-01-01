@@ -8,13 +8,14 @@ use crate::login::{self, Login};
 use crate::look::ROUTE_WIDTH;
 use crate::options::OPTIONS;
 use crate::plugins::Picker;
+use crate::recorder::Recorders;
 use crate::remote::Control;
 use crate::timing::Timing;
 use crate::updates;
 use crate::vban::Panels;
 use busmix_io::engine::{BUSES, CHANNELS, Cell, Controls, INPUTS, Level, Routes};
 use busmix_io::{
-    App, Bus, Config, Device, From, Goes, Input, Layout, PluginStatus, Sendspin, Session, SlotStatus, Source,
+    App, Bus, Config, Device, From, Goes, Input, Layout, PluginStatus, Recorder, Sendspin, Session, SlotStatus, Source,
     SourcePlace, Status, Strip, files, new_id, platform,
 };
 use gpui::{
@@ -176,6 +177,10 @@ pub enum List {
     Stream(usize),
     /// Where a bus is sent with VBAN
     Sent(usize),
+    /// The kinds of virtual buses that can be added
+    Virtual,
+    /// What a recorder writes, and where
+    Recorder(usize),
     /// The devices for an end of that
     End(Fader),
     /// Which channels of its device a source or a bus has, or an end of an insert
@@ -223,6 +228,7 @@ pub struct Mixer {
     /// The strips that are Sendspin devices
     pub sendspins: Vec<(Strip, Sendspin)>,
     pub vban: Panels,
+    pub recorders: Recorders,
     /// How many servers a strip was paired with when another one was wanted, while its panel is open
     pub pairing: Option<usize>,
     pub menu: Option<Menu>,
@@ -289,6 +295,9 @@ pub struct Mixer {
     /// The port for them seems to be taken
     #[cfg(feature = "pictures")]
     pub pretend_taken: bool,
+    /// What recorders seem to do
+    #[cfg(feature = "pictures")]
+    pub pretend_recorder: Option<&'static str>,
     /// How far the matrix of a bus's outputs is scrolled
     pub outputs_scroll: ScrollHandle,
     timing: Timing,
@@ -384,6 +393,7 @@ impl Mixer {
             plugins: session.plugin_status(),
             sendspins: vec![],
             vban: Panels::default(),
+            recorders: Recorders::default(),
             pairing: None,
             // a file from an older version is saved again in today's form
             saved: Config::default(),
@@ -425,6 +435,8 @@ impl Mixer {
             pretend_quiet: false,
             #[cfg(feature = "pictures")]
             pretend_taken: false,
+            #[cfg(feature = "pictures")]
+            pretend_recorder: None,
             outputs_scroll: ScrollHandle::new(),
             timing: Timing::new(timed),
             bounds: None,
@@ -485,6 +497,9 @@ impl Mixer {
         if let List::Sent(bus) = list {
             self.first_place(bus);
         }
+        if let List::Recorder(_) = list {
+            self.recorders.look();
+        }
         self.outputs_scroll = ScrollHandle::new();
         let volume = match list {
             List::Strip(Fader::Bus(b)) => self.session.check_device_volume(b).err(),
@@ -505,6 +520,8 @@ impl Mixer {
                 | List::Streams(_)
                 | List::Stream(_)
                 | List::Sent(_)
+                | List::Virtual
+                | List::Recorder(_)
                 | List::Channels(_)
         ) {
             cx.notify();
@@ -640,18 +657,15 @@ impl Mixer {
         cx.notify();
     }
 
-    fn add_bus(&mut self, name: &str, device: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+    /// What the bus is, without its name
+    fn add_bus(&mut self, name: &str, bus: Bus, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.session.layout().free_name(&name.chars().take(60).collect::<String>());
-        let microphone = device.is_none();
-        let bus = Bus { device, microphone, ..Bus::new(new_id(), name) };
+        let bus = Bus { name, ..bus };
         match self.session.add_bus(&bus) {
             Ok(index) => self.rename(Fader::Bus(index), window, cx),
             Err(e) => self.problem = Some(e),
         }
         cx.notify();
-    }
-    pub fn add_virtual_bus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.add_bus("Virtual bus", None, window, cx);
     }
 
     pub fn toggle_source(&mut self, input: usize, from: From, text: &str) -> busmix_io::Result<()> {
@@ -751,6 +765,7 @@ impl Mixer {
             Some(Goes::Virtual { microphone, daw }) => (microphone, daw),
             _ => (false, false),
         };
+        let new = Bus::new(new_id(), String::new());
         let result = match (act, list) {
             (Act::Device(Some(bus), device), _) => {
                 self.session.set_goes(bus, Goes::Device(device));
@@ -758,7 +773,15 @@ impl Mixer {
             }
             (Act::Device(None, device), _) => {
                 let name = if device == "default" { "Speakers" } else { text };
-                self.add_bus(name, Some(device), window, cx);
+                self.add_bus(name, Bus { device: Some(device), ..new }, window, cx);
+                return;
+            }
+            (Act::Virtual, _) => {
+                self.add_bus("Virtual bus", Bus { microphone: true, ..new }, window, cx);
+                return;
+            }
+            (Act::Recorder, _) => {
+                self.add_bus("Recorder", Bus { recorder: Some(Recorder::default()), ..new }, window, cx);
                 return;
             }
             (Act::Rename, List::Strip(fader)) => {
@@ -836,6 +859,7 @@ impl Mixer {
             (status.paired, status.format) = (vec![server.clone()], [48_000, 16, 2]);
         }
         self.update_vban();
+        self.update_recorders();
         self.remote.update();
         let options = self.options.as_ref().and_then(|m| m.list.tab()).map(|(_, tab)| tab);
         if let Some(List::Effects(strip)) = options {
@@ -1288,6 +1312,69 @@ mod tests {
         cx.run_until_parked();
         let cx = &mut tab(&view, main, "options-input-0", "tab-insert");
         assert!(cx.debug_bounds("insert-daw").is_none());
+    }
+
+    #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "GPUI knows where things are only in debug builds")]
+    fn a_recorder_is_added_and_records(cx: &mut TestAppContext) {
+        let (view, cx) = open(None, cx);
+        let show = |cx: &mut VisualTestContext| {
+            std::thread::sleep(Duration::from_millis(20));
+            view.update(cx, |m, cx| {
+                m.update();
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        let until = |cx: &mut VisualTestContext, what: &str, is: &dyn Fn(&Mixer) -> bool| {
+            let started = std::time::Instant::now();
+            while !read(&view, cx, is) {
+                assert!(started.elapsed() < Duration::from_secs(8), "{what}");
+                show(cx);
+            }
+        };
+        click(cx, "add-virtual");
+        click(cx, "choice-Recorder");
+        cx.simulate_keystrokes("enter");
+        let b = read(&view, cx, |m| m.session.layout().buses.last().unwrap().index);
+        assert_eq!((b, config(&view, cx).buses[b].recorder.clone()), (3, Some(Recorder::default())));
+        // not among the user's own
+        let folder = std::env::temp_dir().join(format!("busmix-ui-records-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let ours = Recorder { folder: Some(folder.clone()), ..Default::default() };
+        read(&view, cx, |m| m.session.set_recorder(b, ours)).unwrap();
+        show(cx);
+        assert_eq!(read(&view, cx, |m| m.recorder_kind(b)), Some(("Recorder", false)));
+
+        click(cx, "recorder-3");
+        click(cx, "recorder-format-FLAC");
+        show(cx);
+        click(cx, "recorder-quality-16 bit");
+        let format = |cx: &mut VisualTestContext| toml::to_string(&config(&view, cx).buses[b].recorder).unwrap();
+        assert!(format(cx).starts_with("format = \"flac\"\nquality = 16\n"), "{}", format(cx));
+        click(cx, "recorder-close");
+
+        click(cx, "record-3");
+        until(cx, "it records", &|m| m.session.recorder(b).length > Duration::from_millis(200));
+        show(cx);
+        assert_eq!(read(&view, cx, |m| m.recorder_kind(b)), Some(("Recording", true)));
+        // nothing can be changed now
+        click(cx, "recorder-3");
+        assert!(cx.debug_bounds("recorder-format-WAV").is_none() && cx.debug_bounds("recorder-folder").is_none());
+        click(cx, "recorder-close");
+        click(cx, "record-3");
+        // it's found again on the disk
+        let found = |m: &Mixer| m.recorders.last(b).iter().any(|f| f.length.is_some_and(|l| l.as_millis() > 200));
+        until(cx, "the last ones", &found);
+        click(cx, "recorder-3");
+        assert!(cx.debug_bounds("recorder-show-0").is_some() && cx.debug_bounds("recorder-show-1").is_none());
+        click(cx, "recorder-close");
+
+        // where nothing can be written
+        std::fs::remove_dir_all(&folder).unwrap();
+        click(cx, "record-3");
+        show(cx);
+        assert_eq!(read(&view, cx, |m| m.recorder_kind(b)), Some(("Stopped", true)));
     }
 
     #[gpui::test]

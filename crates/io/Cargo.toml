@@ -10,6 +10,7 @@ publish.workspace = true
 busmix-daw-link = { path = "../daw-link" }
 busmix-engine = { path = "../engine" }
 busmix-plugin-link = { path = "../plugin-link" }
+busmix-recorder = { path = "../recorder" }
 busmix-sendspin = { path = "../sendspin" }
 busmix-vban = { path = "../vban" }
 serde = { version = "1", features = ["derive"] }
@@ -38,12 +39,15 @@ windows = { version = "0.58", features = [
     "Win32_Media_KernelStreaming",
     "Win32_Media_Multimedia",
     "Win32_Security",
+    "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Performance",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_System_Variant",
+    "Win32_UI_Shell",
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
 ] }

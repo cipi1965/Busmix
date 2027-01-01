@@ -15,8 +15,8 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
-/// A bus can go to several outputs at once: a device or a microphone, music programs, and two kinds of networks
-const TAPS: usize = 4 * BUSES;
+/// A bus can go to several outputs at once: a device or a microphone, music programs, two kinds of networks, and a file
+const TAPS: usize = 5 * BUSES;
 
 /// The largest block any device asks for at once. Links must see each block whole, or their timing is off.
 pub const MAX_BLOCK: usize = 4096;
@@ -77,7 +77,7 @@ impl Patch {
         self.send(index < OUTPUTS, Change::Output(index, Some(Output::Shared(to))))
     }
     /// Sets the output a bus goes to, and which of its channels. Several can go to the same. With `index` + [`BUSES`]
-    /// or twice that, it's a second or third output of the bus.
+    /// or a few times that, it's another output of the bus.
     pub fn bus(&mut self, index: usize, to: Option<(usize, Tap)>) -> Result<(), PatchError> {
         let valid = index < TAPS && to.is_none_or(|(output, _)| output < OUTPUTS);
         self.send(valid, Change::Bus(index, to))

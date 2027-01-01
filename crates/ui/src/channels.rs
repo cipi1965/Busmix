@@ -71,7 +71,7 @@ fn offers(device: usize, strip: usize) -> Vec<(&'static str, Vec<Vec<usize>>)> {
 }
 
 /// Something to set, with its name before it
-fn setting(name: &'static str) -> Div {
+pub fn setting(name: &'static str) -> Div {
     let name = div()
         .flex_none()
         .w(px(SIDE - 19.))
@@ -332,15 +332,16 @@ impl Mixer {
     }
 
     /// One of a few things to choose from
-    fn one_of(
+    pub fn one_of(
         &self,
         id: String,
-        name: &'static str,
+        name: impl Into<SharedString>,
         on: bool,
         press: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        self.pressable(id, Role::RadioButton, name.into(), press, cx)
+        let name = name.into();
+        self.pressable(id, Role::RadioButton, name.to_string(), press, cx)
             .aria_toggled(if on { Toggled::True } else { Toggled::False })
             .flex_none()
             .h(px(24.))
