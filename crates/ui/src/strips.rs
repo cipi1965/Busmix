@@ -4,6 +4,7 @@ use crate::choices::{self, Act, Row};
 use crate::effects::MOST;
 use crate::look::*;
 use crate::mixer::{Fader, Held, List, Menu, Mixer, is_waiting, position, route_position};
+use crate::typing::{Value, level_text, over};
 use busmix_io::engine::Level;
 use busmix_io::{From, Goes, SourcePlace, Strip, fader_position};
 use gpui::{
@@ -123,11 +124,16 @@ impl Mixer {
             .rounded(px(4.))
             .cursor_pointer()
             .focus_visible(|s| s.bg(rgb(BUTTON)))
-            .on_key_down(cx.listener(move |this, e: &KeyDownEvent, _, cx| match e.keystroke.key.as_str() {
+            .on_key_down(cx.listener(move |this, e: &KeyDownEvent, window, cx| match e.keystroke.key.as_str() {
                 "up" | "right" => this.nudge(fader, 1.0, cx),
                 "down" | "left" => this.nudge(fader, -1.0, cx),
+                "enter" => {
+                    this.type_value(Value::Fader(fader), window, cx);
+                    cx.stop_propagation();
+                }
                 _ => {}
             }))
+            .on_mouse_down(MouseButton::Right, Self::typing_click(Value::Fader(fader), cx))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, e: &MouseDownEvent, _, cx| {
@@ -381,6 +387,7 @@ impl Mixer {
                         .rounded(px(2.))
                         .bg(rgb(SECONDARY)),
                 )
+                .children(self.typed_field(Value::Fader(fader)).map(|field| over(field, -3.).right_0()))
         });
         let colour = match &problem {
             Some(_) => PROBLEM,
@@ -577,7 +584,7 @@ impl Mixer {
             move |this, _, cx| this.toggle(fader, cx),
             cx,
         );
-        let shown = if db <= Level::MIN_DB { "Off".to_owned() } else { format!("{db:+.1} dB") };
+        let shown = self.typed_number(Value::Fader(fader), level_text(db), false, cx);
         let peak = fader.strip().and_then(|s| self.peak(s, name, cx));
         let shown = div().flex().justify_between().child(shown).children(peak);
         let wave = fader.strip().map(|s| self.wave(s, name, cx));

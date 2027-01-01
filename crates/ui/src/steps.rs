@@ -11,7 +11,7 @@ use gpui::{
 use std::time::{Duration, Instant};
 
 /// How long after the last click or key a step is over. Keys that are held start to repeat in that time.
-const CLICK: Duration = Duration::from_millis(150);
+pub const CLICK: Duration = Duration::from_millis(150);
 const KEYS: Duration = Duration::from_millis(600);
 
 /// What's said when the mouse rests on something

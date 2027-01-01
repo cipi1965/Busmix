@@ -52,6 +52,11 @@ shortcuts work while Busmix is in front; for ones that work everywhere, see [Key
 A strip's bus buttons are also small faders: drag one sideways to make that route quieter (`levels` in the file, in dB
 by bus ID). They go up to 0 dB; the strip's fader is for all its routes together.
 
+A right click on a fader, or on the number below it, types the level: "-12.5" and Enter, or "off". It's the same for the
+sliders in a strip's options, such as a threshold in dB, a time in ms or s, or a frequency as 3000 or 3k; on a point of the
+equalizer, it's the gain. Escape leaves the value as it was, and Tab goes on to the next one in the options. With the
+keyboard, Enter on a fader or slider does the same. A right click on a bus button opens the matrix instead.
+
 Faders of inputs and buses go up to +12 dB. "Settings" at the bottom of the window changes that, from +6 to +36 (`most` under
 `[faders]` in the file); those above a lower maximum come down to it. A higher one leaves less of the fader for levels
 below 0 dB. Above that a bus can distort; its limiter, which comes after the fader, prevents it.

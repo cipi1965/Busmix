@@ -1,8 +1,9 @@
 //! Draws the window into pictures, without showing it: `cargo run --features pictures -- <folder>`.
 
-use crate::effects::Reach;
+use crate::effects::{Dial, Reach};
 use crate::login;
 use crate::mixer::{End, Fader, List, Mixer};
+use crate::typing::Value;
 use crate::updates;
 use busmix_io::engine::{Cell, Mix};
 use busmix_io::{
@@ -31,6 +32,7 @@ pub fn draw(folder: &Path) -> busmix_io::Result<()> {
     let paired = format!("server = 's'\nname = 'Music Assistant'\nkey = '{}'", "A".repeat(43));
     for (name, list) in [
         ("strips", None),
+        ("typing", None),
         ("matrix", Some(List::Matrix(Fader::Input(2)))),
         ("wide", Some(List::Matrix(Fader::Input(3)))),
         ("adaptive", Some(List::Matrix(Fader::Input(2)))),
@@ -49,6 +51,7 @@ pub fn draw(folder: &Path) -> busmix_io::Result<()> {
         ("device-volume", Some(List::Strip(Fader::Bus(0)))),
         ("buffer", Some(List::Sound)),
         ("effects", Some(List::Effects(Strip::Input(1)))),
+        ("typing-effects", Some(List::Effects(Strip::Input(1)))),
         ("equalizer", Some(List::Effects(Strip::Input(1)))),
         ("ducking-listens", Some(List::Effects(Strip::Input(1)))),
         ("ducking-acts", Some(List::Effects(Strip::Input(1)))),
@@ -213,6 +216,16 @@ pub fn draw(folder: &Path) -> busmix_io::Result<()> {
                     mixer.controls().inputs[0].effects.compressor.makeup.set(7.0);
                 }
                 mixer.keys.pretend(name);
+                let typed = match name {
+                    "typing" => Some(Value::Fader(Fader::Input(1))),
+                    "typing-effects" => Some(Value::Dial(Strip::Input(1), Dial::Threshold)),
+                    _ => None,
+                };
+                match typed.filter(|t| mixer.typed_field(*t).is_none()) {
+                    Some(typed) => mixer.type_value(typed, window, cx),
+                    None if typed.is_none() => mixer.typing = None,
+                    None => {}
+                }
                 if name == "split" && mixer.layout.inputs.len() < 5 {
                     (0..4).for_each(|_| _ = mixer.session.duplicate_input(1));
                     mixer.width = f32::from(window.viewport_size().width);

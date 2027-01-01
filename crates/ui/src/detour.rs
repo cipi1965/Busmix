@@ -4,6 +4,7 @@ use crate::effects::{bar, drawn_switch};
 use crate::look::*;
 use crate::mixer::{Fader, List, Mixer, position};
 use crate::plugins::{line, milliseconds, small};
+use crate::typing::{Value, level_text};
 use busmix_io::engine::{Delay, Level};
 use busmix_io::{DetourPlace, SlotStatus, Strip};
 use gpui::{AnyElement, Context, Div, Role, Toggled, Window, div, prelude::*, px, rgb};
@@ -146,10 +147,10 @@ impl Mixer {
             row.child(div().flex_1().min_w_0().flex().child(button)).children(self.channel_chip(end, cx))
         };
         let db = end.level(self.controls()).db();
-        let value = if db <= Level::MIN_DB { "Off".to_owned() } else { format!("{db:+.1} dB") };
+        let value = self.typed_number(Value::Fader(end), level_text(db), true, cx);
         let what = if back { "Return level" } else { "Send level" };
-        let level = div().h(px(18.)).flex().items_center().justify_between();
-        let level = level.child(text(11., SECONDARY).child(what)).child(text(11., TEXT).child(value));
+        let row_of_level = div().h(px(18.)).flex().items_center().justify_between();
+        let row_of_level = row_of_level.child(text(11., SECONDARY).child(what)).child(text(11., TEXT).child(value));
         let peak = self.ends[back as usize];
         // the loudest is drawn first, and what's below it over that
         let steps = [(Level::MAX_DB, METER[2]), (-3.0, METER[1]), (-18.0, METER[0])];
@@ -168,7 +169,7 @@ impl Mixer {
             .pb(px(12.))
             .child(title.h(px(16.)).truncate())
             .child(row)
-            .child(level)
+            .child(row_of_level)
             .child(slider)
             .into_any_element()
     }

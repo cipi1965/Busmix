@@ -6,6 +6,7 @@ use crate::look::*;
 use crate::mixer::{End, Fader, Held, List, Mixer, position, route_position};
 use crate::plugins::line;
 use crate::strips::icon;
+use crate::typing::Value;
 use busmix_io::engine::{Cell, Downmix, Matrix, Mix, Routes};
 use busmix_io::{From, Goes, SlotStatus, Strip};
 use gpui::{
@@ -455,6 +456,7 @@ impl Mixer {
     fn centre(&self, from: Fader, to: usize, cx: &mut Context<Self>) -> Div {
         let percent = from.routes(self.controls()).map_or(0, |r| r.centre(to));
         let (at, path) = (percent as f32 / 100.0, CENTRE - KNOB_WIDTH);
+        let typed = Value::Centre(from, to);
         let (more, less) = (cx.entity().downgrade(), cx.entity().downgrade());
         let slider = div()
             .id("centre")
@@ -479,9 +481,14 @@ impl Mixer {
             .rounded(px(4.))
             .cursor_pointer()
             .focus_visible(|s| s.bg(rgb(HIGHLIGHT)))
-            .on_key_down(cx.listener(move |this, e: &KeyDownEvent, _, cx| match e.keystroke.key.as_str() {
+            .on_mouse_down(MouseButton::Right, Self::typing_click(typed, cx))
+            .on_key_down(cx.listener(move |this, e: &KeyDownEvent, window, cx| match e.keystroke.key.as_str() {
                 "right" => this.nudge_centre(from, to, 5.0, cx),
                 "left" => this.nudge_centre(from, to, -5.0, cx),
+                "enter" => {
+                    this.type_value(typed, window, cx);
+                    cx.stop_propagation();
+                }
                 _ => {}
             }))
             .on_mouse_down(
@@ -498,7 +505,8 @@ impl Mixer {
             .child(bar(6., 0., CENTRE, 4., TRACK))
             .child(bar(6., 0., path * at + KNOB_WIDTH / 2.0, 4., SECONDARY))
             .child(bar(2., path * at, KNOB_WIDTH, KNOB_WIDTH, KNOB));
-        setting("Centre").child(slider).child(div().pl(px(4.)).text_size(px(11.)).child(format!("{percent}%")))
+        let number = self.typed_number(typed, format!("{percent}%"), false, cx);
+        setting("Centre").child(slider).child(div().pl(px(4.)).text_size(px(11.)).child(number))
     }
 
     /// The tab, and what's beside its name

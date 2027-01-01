@@ -24,6 +24,8 @@ pub struct Field {
     focus: FocusHandle,
     line: Option<(ShapedLine, Bounds<Pixels>)>,
     ended: bool,
+    /// Tab ended it, or Shift-Tab
+    left: Option<bool>,
     /// Shown while it's empty. Only a search has it: that isn't over with Enter or a click elsewhere.
     hint: Option<&'static str>,
     /// For screen readers
@@ -63,12 +65,17 @@ impl Field {
             focus,
             line: None,
             ended: false,
+            left: None,
             hint,
             label,
         }
     }
     pub fn is_focused(&self, window: &Window) -> bool {
         self.focus.is_focused(window)
+    }
+    /// Whether Tab ended it, and if so, whether it was with Shift
+    pub fn left_back(&self) -> Option<bool> {
+        self.left
     }
     pub fn text(&self) -> &str {
         &self.text
@@ -144,7 +151,11 @@ impl Field {
         let far = if cfg!(target_os = "macos") { m.platform } else { false };
         match e.keystroke.key.as_str() {
             "enter" | "tab" | "escape" | "up" | "down" if self.hint.is_some() => return,
-            "enter" | "tab" => self.end(true, cx),
+            "enter" => self.end(true, cx),
+            "tab" => {
+                self.left = Some(m.shift);
+                self.end(true, cx)
+            }
             "escape" => self.end(false, cx),
             "home" | "up" => self.go(0, m.shift, cx),
             "end" | "down" => self.go(self.text.len(), m.shift, cx),

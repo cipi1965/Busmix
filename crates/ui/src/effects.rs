@@ -6,6 +6,7 @@ use crate::look::*;
 use crate::mixer::{Held, Mixer};
 use crate::options::{EDGE, link};
 use crate::strips::{DOWN, TICK, icon};
+use crate::typing::{Value, number};
 use busmix_io::Strip;
 use busmix_io::engine::{Ducking, Effects, Equalizer, NoiseRemoval, Param, STEEPEST_SHELF};
 use gpui::{
@@ -94,6 +95,16 @@ pub fn tidy(value: f32) -> f32 {
     // whole tenths, which 0.1 itself isn't
     ((value / step).round() * step * 10.0).round() / 10.0
 }
+/// With as few digits after the point as it has, up to so many
+pub fn digits(value: f32, least: usize, most: usize) -> String {
+    let text = format!("{:.most$}", value + 0.0);
+    let (mut all, mut left) = (text.as_str(), most);
+    while left > least && all.ends_with('0') {
+        all = &all[..all.len() - 1];
+        left -= 1;
+    }
+    all.trim_end_matches('.').to_owned()
+}
 pub fn hertz(value: f32) -> String {
     if value < 1000.0 { format!("{value:.0} Hz") } else { format!("{:.1} kHz", value / 1000.0) }
 }
@@ -177,27 +188,52 @@ impl Dial {
             Dial::Width(_) => "Width",
         }
     }
+    fn is_time(self) -> bool {
+        matches!(
+            self,
+            Dial::GateHold
+                | Dial::GateRelease
+                | Dial::Attack
+                | Dial::Release
+                | Dial::DuckAttack
+                | Dial::DuckHold
+                | Dial::DuckRelease
+                | Dial::LimiterRelease
+        )
+    }
     fn text(self, e: &Effects) -> String {
         let value = self.get(e);
         match self {
-            Dial::GateHold
-            | Dial::GateRelease
-            | Dial::Attack
-            | Dial::Release
-            | Dial::DuckAttack
-            | Dial::DuckHold
-            | Dial::DuckRelease
-            | Dial::LimiterRelease => {
-                format!("{} ms", tidy(value))
-            }
+            _ if self.is_time() => format!("{} ms", digits(value, 0, 1)),
             // it may not find all of it
-            Dial::Noise => format!("up to {value:.0} dB"),
-            Dial::Ratio => format!("{} : 1", tidy(value)),
+            Dial::Noise => format!("up to {} dB", digits(value, 0, 1)),
+            Dial::Ratio => format!("{} : 1", digits(value, 0, 1)),
+            Dial::Frequency(_) if value >= 1000.0 => format!("{} kHz", digits(value / 1000.0, 1, 2)),
             Dial::Frequency(_) => hertz(value),
             Dial::Gain(_) => format!("{value:+.1} dB"),
-            Dial::Width(_) => format!("{value:.1}"),
-            _ => format!("{value:.0} dB"),
+            Dial::Width(_) => digits(value, 1, 2),
+            _ => format!("{} dB", digits(value, 0, 1)),
         }
+    }
+    /// The same without words before it, to be typed over
+    pub fn short(self, e: &Effects) -> String {
+        self.text(e).trim_start_matches("up to ").to_owned()
+    }
+    /// Sets what was typed, if it's a value of this kind, with or without its unit.
+    pub fn set_text(self, e: &Effects, text: &str) {
+        let Some((value, unit)) = number(text.trim_start_matches("up to ")) else { return };
+        let value = match (self, unit.as_str()) {
+            (Dial::Ratio, "" | ":1") => (value * 10.0).round() / 10.0,
+            (Dial::Frequency(_), "" | "hz") => value.round(),
+            (Dial::Frequency(_), "k" | "khz") => (value * 1000.0).round(),
+            (Dial::Width(_), "") => (value * 100.0).round() / 100.0,
+            (Dial::Ratio | Dial::Frequency(_) | Dial::Width(_), _) => return,
+            (_, "" | "ms") if self.is_time() => (value * 10.0).round() / 10.0,
+            (_, "s") if self.is_time() => (value * 1000.0).round(),
+            (_, "" | "db") if !self.is_time() => (value * 10.0).round() / 10.0,
+            _ => return,
+        };
+        self.param(e).set(value.min(*self.range(e).end()));
     }
     pub fn set_position(self, e: &Effects, position: f32) {
         let param = self.param(e);
@@ -300,6 +336,10 @@ impl Band {
     fn dials(self) -> Vec<Dial> {
         let all = [Dial::Frequency(self), Dial::Gain(self), Dial::Width(self)];
         all[..if self.is_cut() { 1 } else { 3 }].to_vec()
+    }
+    /// What's typed for its point: the gain, if it has one
+    fn typed(self) -> Dial {
+        if self.is_cut() { Dial::Frequency(self) } else { Dial::Gain(self) }
     }
     fn place(self, e: &Equalizer, rate: u32) -> [f32; 2] {
         let Params { on, hz, level, .. } = self.params(e);
@@ -478,10 +518,15 @@ impl Mixer {
             .on_a11y_action(AccessibleAction::Decrement, move |_, _, cx| {
                 let _ = less.update(cx, |this, cx| this.change(strip, cx, |e| dial.nudge(e, -1.0)));
             })
-            .on_key_down(cx.listener(move |this, e: &KeyDownEvent, _, cx| {
+            .on_mouse_down(MouseButton::Right, Self::typing_click(Value::Dial(strip, dial), cx))
+            .on_key_down(cx.listener(move |this, e: &KeyDownEvent, window, cx| {
                 let by = match e.keystroke.key.as_str() {
                     "up" | "right" => 1.0,
                     "down" | "left" => -1.0,
+                    "enter" => {
+                        this.type_value(Value::Dial(strip, dial), window, cx);
+                        return cx.stop_propagation();
+                    }
                     _ => return,
                 };
                 this.change(strip, cx, |e| dial.nudge(e, by));
@@ -495,6 +540,7 @@ impl Mixer {
         let effects = self.effects(strip);
         let at = dial.position(effects);
         let path = width - 12.0;
+        let number = self.typed_number(Value::Dial(strip, dial), dial.text(effects), true, cx);
         let id = format!("dial-{dial:?}");
         let selector = id.clone();
         let slider = div()
@@ -531,7 +577,7 @@ impl Mixer {
                     .text_size(px(11.))
                     .text_color(rgb(SECONDARY))
                     .child(dial.name())
-                    .child(div().text_color(rgb(TEXT)).child(dial.text(effects))),
+                    .child(div().text_color(rgb(TEXT)).child(number)),
             )
             .child(bar(20., 0., width, 4., TRACK))
             .child(bar(20., 0., 6. + path * at, 4., SECONDARY))
@@ -791,12 +837,26 @@ impl Mixer {
                     cx.notify();
                 }),
             )
-            .on_key_down(cx.listener(move |this, e: &KeyDownEvent, _, cx| {
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    this.band = band;
+                    this.type_value(Value::Dial(strip, band.typed()), window, cx);
+                }),
+            )
+            .on_key_down(cx.listener(move |this, e: &KeyDownEvent, window, cx| {
                 let (sideways, upwards) = match e.keystroke.key.as_str() {
                     "right" => (1.0, 0.0),
                     "left" => (-1.0, 0.0),
                     "up" => (0.0, 0.5),
                     "down" => (0.0, -0.5),
+                    "enter" => {
+                        this.band = band;
+                        this.type_value(Value::Dial(strip, band.typed()), window, cx);
+                        return cx.stop_propagation();
+                    }
                     _ => return,
                 };
                 this.band = band;
@@ -929,6 +989,19 @@ impl Mixer {
             )
             .children(kind)
             .child(drawn_switch(switch, on))
+    }
+
+    /// Those of a strip, as they're shown
+    pub fn dials(&self, strip: Strip) -> Vec<Dial> {
+        let band = self.band.dials();
+        let compressor = [Dial::Threshold, Dial::Ratio, Dial::Attack, Dial::Release, Dial::Makeup];
+        let ducking = [Dial::DuckThreshold, Dial::DuckRange, Dial::DuckAttack, Dial::DuckHold, Dial::DuckRelease];
+        let middle = band.into_iter().chain(compressor).chain(ducking);
+        let gate = [Dial::Noise, Dial::GateThreshold, Dial::GateRange, Dial::GateHold, Dial::GateRelease];
+        match strip {
+            Strip::Input(_) => gate.into_iter().chain(middle).collect(),
+            Strip::Bus(_) => middle.chain([Dial::Ceiling, Dial::LimiterRelease, Dial::Noise]).collect(),
+        }
     }
 
     /// All the room that the other columns leave
@@ -1100,6 +1173,33 @@ mod tests {
         assert_eq!((dial.text(&effects), dial.position(&effects)), ("4.0".into(), 1.0));
         bell.store(true, Relaxed);
         assert_eq!(dial.text(&effects), "16.0");
+    }
+
+    #[test]
+    fn values_are_read_as_typed() {
+        let effects = Effects::default();
+        for (dial, text, wanted) in [
+            (Dial::Threshold, "-20.5", "-20.5 dB"),
+            (Dial::Threshold, "-20 ms", "-20.5 dB"),
+            (Dial::Ratio, "3 : 1", "3 : 1"),
+            (Dial::Attack, "12,3 ms", "12.3 ms"),
+            (Dial::Release, "0.25 s", "250 ms"),
+            (Dial::Noise, "up to 30 dB", "up to 30 dB"),
+            (Dial::Frequency(Band::HighMid), "3k", "3.0 kHz"),
+            (Dial::Frequency(Band::HighMid), "3250", "3.25 kHz"),
+            (Dial::Frequency(Band::HighMid), "440 Hz", "440 Hz"),
+            (Dial::Gain(Band::HighMid), "4.5", "+4.5 dB"),
+            (Dial::Width(Band::HighMid), "0.71", "0.71"),
+            // not narrower than a shelf can be
+            (Dial::Width(Band::Low), "12", "4.0"),
+        ] {
+            dial.set_text(&effects, text);
+            assert_eq!(dial.text(&effects), wanted, "{text}");
+            // what the field starts with means the same
+            let before = dial.get(&effects);
+            dial.set_text(&effects, &dial.short(&effects));
+            assert_eq!(dial.get(&effects), before);
+        }
     }
 
     #[test]

@@ -3,14 +3,14 @@
 
 use crate::channels::speakers;
 use crate::effects::{bar, drawn_switch, tidy};
-use crate::field::{Ended, Field};
 use crate::look::*;
 use crate::mixer::{Held, Mixer};
 use crate::options::{EDGE, link};
+use crate::typing::Value;
 use busmix_io::engine::{Lag, Param};
 use gpui::{
-    AccessibleAction, AnyElement, Context, Div, Entity, FontWeight, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, Role, SharedString, Window, div, prelude::*, px, relative, rgb,
+    AccessibleAction, AnyElement, Context, Div, FontWeight, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    Role, SharedString, Window, div, prelude::*, px, relative, rgb,
 };
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -35,11 +35,8 @@ pub enum Unit {
     Metres,
 }
 
-/// A number that's being typed, of a bus
-pub type Typing = ((usize, Late, Unit), Entity<Field>);
-
 impl Late {
-    fn param(self, lag: &Lag) -> &Param {
+    pub fn param(self, lag: &Lag) -> &Param {
         match self {
             Late::All => &lag.all,
             Late::Channel(c) => &lag.channels[c],
@@ -70,7 +67,7 @@ impl Late {
 }
 
 impl Unit {
-    fn text(self, ms: f32) -> String {
+    pub fn text(self, ms: f32) -> String {
         let (value, unit) = match self {
             Unit::Milliseconds => (ms, "ms"),
             Unit::Metres => (ms * SPEED, "m"),
@@ -78,7 +75,7 @@ impl Unit {
         if ms == 0.0 { format!("0 {unit}") } else { format!("{value:.1} {unit}") }
     }
     /// What was typed, in milliseconds. It can have the other unit behind it.
-    fn read(self, text: &str) -> Option<f32> {
+    pub fn read(self, text: &str) -> Option<f32> {
         let text = text.trim().to_lowercase().replace(',', ".");
         let (number, unit) = match (text.strip_suffix("ms"), text.strip_suffix('m')) {
             (Some(number), _) => (number, Unit::Milliseconds),
@@ -103,37 +100,11 @@ impl Mixer {
         &self.controls().buses[bus].lag
     }
 
-    fn type_late(&mut self, what: (usize, Late, Unit), window: &mut Window, cx: &mut Context<Self>) {
-        let (bus, late, unit) = what;
-        let text = unit.text(late.param(self.lag(bus)).get());
-        let field = cx.new(|cx| Field::new(&text, "Delay", window, cx));
-        cx.subscribe_in(&field, window, move |this, field, ended, window, cx| {
-            if let Ended::With(new) = ended
-                && *new != text
-                && let Some(ms) = unit.read(new)
-            {
-                late.param(this.lag(bus)).set(ms);
-            }
-            // another one may have been started by the click that ended this one
-            if this.typing_late.as_ref().is_some_and(|(_, now)| now == field) {
-                let had_keyboard = field.read(cx).is_focused(window);
-                this.typing_late = None;
-                if had_keyboard {
-                    window.focus(&this.options_focus, cx);
-                }
-            }
-            cx.notify();
-        })
-        .detach();
-        self.typing_late = Some((what, field));
-        cx.notify();
-    }
-
     fn late_number(&self, bus: usize, late: Late, unit: Unit, width: f32, cx: &mut Context<Self>) -> AnyElement {
-        let what = (bus, late, unit);
+        let what = Value::Late(bus, late, unit);
         let place = div().flex_none().w(px(width)).h(px(24.)).text_size(px(11.));
-        if let Some((_, field)) = self.typing_late.as_ref().filter(|(now, _)| *now == what) {
-            return place.child(field.clone()).into_any_element();
+        if let Some(field) = self.typed_field(what) {
+            return place.child(field).into_any_element();
         }
         let ms = late.param(self.lag(bus)).get();
         let (id, name) = match unit {
@@ -143,10 +114,11 @@ impl Mixer {
         let shown = unit.text(ms);
         let label = format!("{name}: {shown}. Changes it");
         let press =
-            move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| this.type_late(what, window, cx);
+            move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| this.type_value(what, window, cx);
         let button = self.pressable(format!("late-{}-{id}", late.key()), Role::Button, label, press, cx);
         let button = button
             .cursor_text()
+            .on_mouse_down(MouseButton::Right, Self::typing_click(what, cx))
             .size_full()
             .px(px(7.))
             .flex()
@@ -175,6 +147,7 @@ impl Mixer {
         let id = format!("late-{}", late.key());
         let selector = id.clone();
         let (more, less) = (cx.entity().downgrade(), cx.entity().downgrade());
+        let typed = Value::Late(bus, late, Unit::Milliseconds);
         let nudge = move |this: &mut Self, by: f32, cx: &mut Context<Self>| {
             this.touch_key();
             late.nudge(this.lag(bus), by);
@@ -203,10 +176,15 @@ impl Mixer {
             .cursor_pointer()
             .rounded(px(3.))
             .focus_visible(|s| s.bg(rgb(HIGHLIGHT)))
-            .on_key_down(cx.listener(move |this, e: &KeyDownEvent, _, cx| {
+            .on_mouse_down(MouseButton::Right, Self::typing_click(typed, cx))
+            .on_key_down(cx.listener(move |this, e: &KeyDownEvent, window, cx| {
                 let by = match e.keystroke.key.as_str() {
                     "up" | "right" => 0.1,
                     "down" | "left" => -0.1,
+                    "enter" => {
+                        this.type_value(typed, window, cx);
+                        return cx.stop_propagation();
+                    }
                     _ => return,
                 };
                 nudge(this, by, cx);

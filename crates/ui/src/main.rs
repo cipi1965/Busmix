@@ -41,6 +41,7 @@ mod steps;
 mod strips;
 mod timing;
 mod tray;
+mod typing;
 mod updates;
 mod vban;
 

@@ -268,7 +268,7 @@ impl Mixer {
         let before = self.options.take().and_then(|m| m.list.tab()).map(|(_, tab)| tab);
         (self.picker, self.reach, self.problem) = (None, None, None);
         self.finish_naming(cx);
-        self.typing_late = None;
+        self.finish_typing(cx);
         let here = self.has_options(window);
         let focus = if list == tab { self.options_focus.clone() } else { cx.focus_handle() };
         if here {
@@ -356,6 +356,7 @@ impl Mixer {
 
     pub fn close_options(&mut self, cx: &mut Context<Self>) {
         self.finish_naming(cx);
+        self.finish_typing(cx);
         (self.options, self.picker, self.reach) = (None, None, None);
         if let Some(options) = self.options_window.take() {
             self.drag = None;

@@ -5,7 +5,7 @@ use crate::choices::Act;
 use crate::effects::{Band, Dial, MOST, Reach, Shown};
 use crate::field::{Ended, Field};
 use crate::keys::Keys;
-use crate::lag::{Late, Typing};
+use crate::lag::Late;
 use crate::login::{self, Login};
 use crate::look::ROUTE_WIDTH;
 use crate::loudness::Course;
@@ -16,6 +16,7 @@ use crate::recorder::Recorders;
 use crate::remote::Control;
 use crate::scenes::Scenes;
 use crate::timing::Timing;
+use crate::typing::Typing;
 use crate::updates;
 use crate::vban::Panels;
 use busmix_io::engine::{BUSES, CHANNELS, Cell, Controls, INPUTS, Level, Routes};
@@ -301,8 +302,8 @@ pub struct Mixer {
     pub shown: Shown,
     /// What the open loudness tab shows
     pub course: Course,
-    /// The delay that's being typed
-    pub typing_late: Option<Typing>,
+    /// The value that's being typed
+    pub typing: Option<Typing>,
     /// The list that's open in that panel
     pub reach: Option<Reach>,
     /// The levels in the open panel of an insert: out and back, in dB
@@ -460,7 +461,7 @@ impl Mixer {
             dragged: false,
             shown: Shown::default(),
             course: Course::default(),
-            typing_late: None,
+            typing: None,
             reach: None,
             ends: [Level::MIN_DB; 2],
             band: Band::HighMid,
@@ -1999,6 +2000,89 @@ mod tests {
         wait(cx, "tone", &|m| m.spectrum.loudest().is_some_and(|hz| (hz - 440.0).abs() < 2.0));
         cx.simulate_keystrokes("escape");
         wait(main, "end", &|m| m.spectrum.loudest().is_none());
+    }
+
+    fn right_click(cx: &mut VisualTestContext, name: &'static str) {
+        cx.run_until_parked();
+        let at = cx.debug_bounds(name).unwrap_or_else(|| panic!("no {name}")).center();
+        cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+        cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "GPUI knows where things are only in debug builds")]
+    fn a_right_click_types_a_value(cx: &mut TestAppContext) {
+        let (view, main) = open(None, cx);
+        let cx = &mut *main;
+        let gain = |cx: &mut VisualTestContext| config(&view, cx).inputs[0].gain;
+        right_click(cx, "fader-input-0");
+        cx.simulate_input("-12,5");
+        cx.simulate_keystrokes("enter");
+        assert!((gain(cx) + 12.5).abs() < 0.01);
+        assert!(read(&view, cx, |m| m.typing.is_none() && m.drag.is_none() && m.menu.is_none()));
+        // it was one step
+        view.update(cx, |m, _| m.session.undo().unwrap());
+        assert_eq!(gain(cx), 0.0);
+        view.update(cx, |m, _| m.session.redo().unwrap());
+        assert!((gain(cx) + 12.5).abs() < 0.01);
+        // the whole number is typed over, and Escape or nonsense leaves it
+        for (text, end) in [("3", "escape"), ("loud", "enter"), ("", "enter")] {
+            right_click(cx, "fader-input-0");
+            cx.simulate_input(text);
+            cx.simulate_keystrokes(end);
+            assert!((gain(cx) + 12.5).abs() < 0.01, "{text}");
+        }
+        // more than it has, and by the keyboard alone
+        right_click(cx, "fader-input-0");
+        cx.simulate_input("99");
+        // another one's click keeps it
+        right_click(cx, "fader-bus-1");
+        assert!((gain(cx) - Level::MAX_DB).abs() < 0.01);
+        cx.simulate_input("off");
+        click(cx, "mute-bus-1");
+        let bus = config(&view, cx).buses[1].clone();
+        assert!(bus.gain <= Level::MIN_DB && bus.mute);
+        // both were steps of their own
+        view.update(cx, |m, _| m.session.undo().unwrap());
+        let bus = config(&view, cx).buses[1].clone();
+        assert!(bus.gain <= Level::MIN_DB && !bus.mute);
+        view.update(cx, |m, _| m.session.undo().unwrap());
+        assert_eq!(config(&view, cx).buses[1].gain, 0.0);
+
+        let cx = &mut tab(&view, main, "options-input-0", "tab-effects");
+        let effects = |cx: &mut VisualTestContext| config(&view, cx).inputs[0].clone();
+        right_click(cx, "dial-Threshold");
+        cx.simulate_input("-20.5 dB");
+        // on to the ratio, the attack, and back
+        cx.simulate_keystrokes("tab");
+        cx.simulate_input("4:1");
+        cx.simulate_keystrokes("tab");
+        cx.simulate_input("0.05 s");
+        cx.simulate_keystrokes("shift-tab");
+        cx.simulate_input("5");
+        cx.simulate_keystrokes("enter");
+        let now = effects(cx).compressor;
+        assert_eq!((now.threshold, now.ratio, now.attack), (-20.5, 5.0, 50.0));
+        assert!(read(&view, cx, |m| m.typing.is_none()));
+        // the slider has the keyboard again
+        right_click(cx, "point-HighMid");
+        assert_eq!(read(&view, cx, |m| m.band), Band::HighMid);
+        cx.simulate_input("4.5");
+        cx.simulate_keystrokes("shift-tab");
+        cx.simulate_input("3,25k");
+        cx.simulate_keystrokes("enter");
+        let now = effects(cx).equalizer;
+        assert_eq!((now.mid, now.mid_gain), (3250.0, 4.5));
+        right_click(cx, "point-Cut");
+        cx.simulate_input("1");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(effects(cx).equalizer.cut, 20.0, "the least");
+        // closing the window keeps what's typed
+        right_click(cx, "dial-Makeup");
+        cx.simulate_input("7");
+        view.update(cx, |m, cx| m.close_options(cx));
+        assert_eq!(config(&view, main).inputs[0].compressor.makeup, 7.0);
     }
 
     #[gpui::test]
