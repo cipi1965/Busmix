@@ -1,5 +1,6 @@
 //! The effects of inputs and buses, as in the configuration file. What isn't given has the engine's usual value.
 
+use crate::plugins::Strip;
 use busmix_engine as engine;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::Ordering::Relaxed;
@@ -69,4 +70,57 @@ settings! {
 settings! {
     /// See [`engine::Limiter`].
     Limiter { on; ceiling release }
+}
+
+/// The effects of a strip that can be used on others: all but ducking, which is about certain strips.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Preset {
+    #[serde(skip_serializing_if = "is_usual")]
+    pub noise: NoiseRemoval,
+    /// Only inputs have one. None came from a bus, and then an input's stays as it is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gate: Option<Gate>,
+    #[serde(skip_serializing_if = "is_usual")]
+    pub equalizer: Equalizer,
+    #[serde(skip_serializing_if = "is_usual")]
+    pub compressor: Compressor,
+    /// The same for buses
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limiter: Option<Limiter>,
+}
+
+fn is_usual<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
+}
+
+impl Preset {
+    pub fn of(strip: Strip, controls: &engine::Controls) -> Self {
+        let effects = strip.effects(controls);
+        let input = matches!(strip, Strip::Input(_));
+        Self {
+            noise: NoiseRemoval::of(&effects.noise),
+            gate: input.then(|| Gate::of(&effects.gate)),
+            equalizer: Equalizer::of(&effects.equalizer),
+            compressor: Compressor::of(&effects.compressor),
+            limiter: (!input).then(|| Limiter::of(&effects.limiter)),
+        }
+    }
+    pub(crate) fn apply(&self, strip: Strip, controls: &engine::Controls) {
+        let effects = strip.effects(controls);
+        self.noise.apply(&effects.noise);
+        self.equalizer.apply(&effects.equalizer);
+        self.compressor.apply(&effects.compressor);
+        match strip {
+            Strip::Input(_) => self.gate.iter().for_each(|g| g.apply(&effects.gate)),
+            Strip::Bus(_) => self.limiter.iter().for_each(|l| l.apply(&effects.limiter)),
+        }
+    }
+    /// Whether a strip's effects are these, as far as it has them
+    pub fn is_on(&self, strip: Strip, controls: &engine::Controls) -> bool {
+        let now = Self::of(strip, controls);
+        (&now.noise, &now.equalizer, &now.compressor) == (&self.noise, &self.equalizer, &self.compressor)
+            && (now.gate.is_none() || self.gate.is_none() || now.gate == self.gate)
+            && (now.limiter.is_none() || self.limiter.is_none() || now.limiter == self.limiter)
+    }
 }

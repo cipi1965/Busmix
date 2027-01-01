@@ -460,6 +460,7 @@ impl Mixer {
     }
 
     fn change(&mut self, strip: Strip, cx: &mut Context<Self>, change: impl FnOnce(&Effects)) {
+        self.touch_key();
         change(self.effects(strip));
         cx.notify();
     }
@@ -975,6 +976,7 @@ impl Mixer {
         };
         let reset = self.pressable("effects-reset".into(), Role::Button, "Reset".into(), reset, cx);
         let reset = link(reset).child("Reset");
+        let reset = div().flex().items_center().gap(px(24.)).child(self.presets_button(strip, cx)).child(reset);
         let bands = Band::ALL.map(|band| self.band_button(strip, band, cx));
         let dials = self.band.dials();
         let gap = 17.0;

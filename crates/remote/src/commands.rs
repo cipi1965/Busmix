@@ -270,6 +270,14 @@ impl Fades {
     }
 }
 
+/// Sets the mixer as a scene has it: the one with this ID or name, or the next one without.
+pub fn scene(wanted: Option<&str>, session: &Session) -> Result<()> {
+    let Some(wanted) = wanted else { return session.next_scene() };
+    let scenes = session.layout().scenes;
+    let scene = scenes.iter().find(|s| s.id == wanted).or_else(|| scenes.iter().find(|s| s.name == wanted));
+    session.choose_scene(&scene.ok_or_else(|| format!("there is no scene {wanted}"))?.id)
+}
+
 pub fn set(set: &Set, session: &Session, fades: &Fades) -> Result<()> {
     let (layout, controls) = (session.layout(), session.controls());
     let spot = find(set, &layout, controls)?;

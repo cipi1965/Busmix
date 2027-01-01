@@ -311,6 +311,9 @@ impl Render for Field {
             .aria_label(self.label)
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
+            // what's typed isn't a step yet, and the mixer shouldn't change meanwhile
+            .on_action(|_: &crate::Undo, _, _| {})
+            .on_action(|_: &crate::Redo, _, _| {})
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, e: &MouseDownEvent, _, cx| {

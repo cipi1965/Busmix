@@ -176,6 +176,7 @@ impl Mixer {
         let selector = id.clone();
         let (more, less) = (cx.entity().downgrade(), cx.entity().downgrade());
         let nudge = move |this: &mut Self, by: f32, cx: &mut Context<Self>| {
+            this.touch_key();
             late.nudge(this.lag(bus), by);
             cx.notify();
         };

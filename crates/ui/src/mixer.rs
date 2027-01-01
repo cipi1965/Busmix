@@ -4,21 +4,24 @@ use crate::analyzer::{Highest, History, Spectrum};
 use crate::choices::Act;
 use crate::effects::{Band, Dial, MOST, Reach, Shown};
 use crate::field::{Ended, Field};
+use crate::keys::Keys;
 use crate::lag::{Late, Typing};
 use crate::login::{self, Login};
 use crate::look::ROUTE_WIDTH;
 use crate::loudness::Course;
 use crate::options::OPTIONS;
 use crate::plugins::Picker;
+use crate::presets::Presets;
 use crate::recorder::Recorders;
 use crate::remote::Control;
+use crate::scenes::Scenes;
 use crate::timing::Timing;
 use crate::updates;
 use crate::vban::Panels;
 use busmix_io::engine::{BUSES, CHANNELS, Cell, Controls, INPUTS, Level, Routes};
 use busmix_io::{
     App, Bus, Config, Device, From, Goes, Input, Layout, PluginStatus, Recorder, Sendspin, Session, SlotStatus, Source,
-    SourcePlace, Status, Strip, files, new_id, platform,
+    SourcePlace, Status, Strip, fader_decibels, fader_position, files, new_id, platform,
 };
 use gpui::{
     AnyWindowHandle, AppContext, Context, Entity, FocusHandle, KeyDownEvent, MouseButton, MouseMoveEvent, Pixels,
@@ -27,7 +30,7 @@ use gpui::{
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How fast meters fall, in dB per second
 const FALL: f32 = 26.0;
@@ -161,6 +164,10 @@ pub enum List {
     Remote,
     /// Opening with the computer, and closing
     Settings,
+    /// How the mixer can be set at once
+    Scenes,
+    /// Effects to use on a strip
+    Presets(Strip),
     /// Not a list, but it opens and closes like one
     Effects(Strip),
     /// The plugins of an input or a bus
@@ -203,6 +210,7 @@ impl List {
             List::Delay(b) => Some((Strip::Bus(b), self)),
             List::Plugins(f) | List::Matrix(f) => Some((f.strip()?, self)),
             List::Picker(f) => Some((f.strip()?, List::Plugins(f))),
+            List::Presets(s) => Some((s, List::Effects(s))),
             List::End(Fader::Send(s) | Fader::Return(s)) | List::Channels(Fader::Send(s) | Fader::Return(s)) => {
                 Some((s, List::Insert(s)))
             }
@@ -238,6 +246,11 @@ pub struct Mixer {
     pub sendspins: Vec<(Strip, Sendspin)>,
     pub vban: Panels,
     pub recorders: Recorders,
+    pub scenes: Scenes,
+    pub presets: Presets,
+    pub keys: Keys,
+    /// When the step that somebody began is over, if nothing more happens
+    pub touched: Option<Instant>,
     /// How many servers a strip was paired with when another one was wanted, while its panel is open
     pub pairing: Option<usize>,
     pub menu: Option<Menu>,
@@ -321,15 +334,7 @@ pub struct Mixer {
     pub bounds: Option<WindowBounds>,
 }
 
-/// Where a level is on a fader that goes up to `most`, 0 to 1. Most of the path is for the levels used most.
-pub fn fader_position(db: f32, most: f32) -> f32 {
-    let x = ((db - Level::MIN_DB) / (most - Level::MIN_DB)).clamp(0.0, 1.0);
-    x.powf(1.6)
-}
-fn decibels(position: f32, most: f32) -> f32 {
-    Level::MIN_DB + position.clamp(0.0, 1.0).powf(1.0 / 1.6) * (most - Level::MIN_DB)
-}
-/// The same for meters and small sliders, which always go up to +12 dB
+/// Where a level is on meters and small sliders, which always go up to +12 dB
 pub fn position(db: f32) -> f32 {
     fader_position(db, Level::MAX_DB)
 }
@@ -385,6 +390,9 @@ impl Mixer {
                     // it can be changed elsewhere, and asking the system may take a moment
                     let state = cx.background_executor().spawn(async { login::state() }).await;
                     let look = |this: &mut Self, cx: &mut Context<Self>| {
+                        // without a window, nothing else does
+                        this.settle();
+                        this.sync_keys();
                         this.save();
                         let updates = updates::state();
                         let new = std::mem::replace(&mut this.updates, updates) != this.updates;
@@ -410,6 +418,10 @@ impl Mixer {
             sendspins: vec![],
             vban: Panels::default(),
             recorders: Recorders::default(),
+            scenes: Scenes::default(),
+            presets: Presets::new(file.as_deref()),
+            keys: Keys::new(cx),
+            touched: None,
             pairing: None,
             // a file from an older version is saved again in today's form
             saved: Config::default(),
@@ -508,6 +520,9 @@ impl Mixer {
         if list == List::Remote {
             self.remote.look();
         }
+        if list == List::Scenes {
+            self.scenes.open = None;
+        }
         if list == List::Settings {
             self.login.found(login::state());
             self.updates = updates::state();
@@ -536,6 +551,7 @@ impl Mixer {
                 | List::Main
                 | List::Remote
                 | List::Settings
+                | List::Scenes
                 | List::Sendspin(_)
                 | List::Streams(_)
                 | List::Stream(_)
@@ -578,6 +594,7 @@ impl Mixer {
     pub fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.fresh = None;
         self.remote.finish(cx);
+        self.finish_naming(cx);
         self.vban.finish(cx);
         self.session.watch_vban(false);
         if let Some(menu) = self.menu.take() {
@@ -855,6 +872,8 @@ impl Mixer {
         self.is_read = true;
         let time = self.timing.frame();
         let fall = time.as_secs_f32() * FALL;
+        self.settle();
+        self.sync_keys();
         self.status = self.session.status();
         #[cfg(any(test, feature = "pictures"))]
         if let Some(outputs) = self.pretend {
@@ -879,6 +898,7 @@ impl Mixer {
             (status.paired, status.format) = (vec![server.clone()], [48_000, 16, 2]);
         }
         self.update_vban();
+        self.update_scenes();
         self.update_recorders();
         self.remote.update();
         let options = self.options.as_ref().and_then(|m| m.list.tab()).map(|(_, tab)| tab);
@@ -975,6 +995,7 @@ impl Mixer {
     }
 
     pub fn nudge(&mut self, fader: Fader, by: f32, cx: &mut Context<Self>) {
+        self.touch_key();
         let level = fader.level(self.controls());
         level.set_db(level.db() + by);
         cx.notify();
@@ -1000,6 +1021,7 @@ impl Mixer {
     }
     /// Changes a route's level. It isn't turned off by that, but on if it gets louder.
     pub fn nudge_route(&mut self, from: Fader, to: usize, by: f32, cx: &mut Context<Self>) {
+        self.touch_key();
         let controls = self.controls();
         let Some(routes) = from.routes(controls) else { return };
         if from.routed(controls, to) {
@@ -1037,7 +1059,7 @@ impl Mixer {
                 // the other one doesn't move
                 let position = if drag.path[0].is_finite() { across } else { up };
                 let level = fader.level(self.controls());
-                level.set_db(decibels(position, level.most()));
+                level.set_db(fader_decibels(position, level.most()));
             }
             Held::Route(from, to, before) => {
                 // a click that's not quite steady is still one
@@ -2602,8 +2624,200 @@ mod tests {
     fn fader_positions_and_levels_match() {
         for db in [-60.0, -40.0, -12.0, 0.0, 6.0, 12.0] {
             for most in busmix_io::Faders::MOST.into_iter().filter(|most| db <= *most) {
-                assert!((decibels(fader_position(db, most), most) - db).abs() < 0.01);
+                assert!((fader_decibels(fader_position(db, most), most) - db).abs() < 0.01);
             }
         }
+    }
+
+    /// Lets the time pass in which more could belong to a step.
+    fn settle(view: &Entity<Mixer>, cx: &mut VisualTestContext) {
+        cx.run_until_parked();
+        view.update(cx, |m, _| {
+            m.touched = m.touched.map(|_| Instant::now());
+            m.settle();
+        });
+    }
+
+    #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "GPUI knows where things are only in debug builds")]
+    fn what_is_done_can_be_undone(cx: &mut TestAppContext) {
+        let (view, cx) = open(None, cx);
+        cx.update(|_, cx| cx.bind_keys(crate::step_keys()));
+        let steps = |cx: &mut VisualTestContext| read(&view, cx, |m| m.session.steps());
+        let first = config(&view, cx);
+        click(cx, "mute-input-0");
+        // a click after that is a step of its own, without waiting
+        click(cx, "solo-input-0");
+        let from = cx.debug_bounds("fader-input-0").unwrap().center();
+        cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+        for y in [10., 20., 30.] {
+            cx.simulate_mouse_move(point(from.x, from.y + px(y)), MouseButton::Left, Modifiers::none());
+            cx.run_until_parked();
+        }
+        cx.simulate_mouse_up(from, MouseButton::Left, Modifiers::none());
+        settle(&view, cx);
+        assert_eq!(steps(cx), [Some("Level of Tone".into()), None]);
+        let last = config(&view, cx);
+        let (undo, redo) = if cfg!(target_os = "macos") { ("cmd-z", "cmd-shift-z") } else { ("ctrl-z", "ctrl-y") };
+        cx.simulate_keystrokes(undo);
+        assert_eq!(steps(cx)[1].as_deref(), Some("Level of Tone"));
+        let now = config(&view, cx).inputs[0].clone();
+        assert!(now.mute && now.solo && now.gain == 0.0);
+        click(cx, "undo");
+        click(cx, "undo");
+        assert_eq!(config(&view, cx), first);
+        cx.simulate_keystrokes(&format!("{redo} {redo}"));
+        click(cx, "redo");
+        assert_eq!(config(&view, cx), last);
+        // a click that changes nothing isn't a step
+        click(cx, "settings");
+        cx.simulate_keystrokes("escape");
+        settle(&view, cx);
+        assert_eq!(steps(cx), [Some("Level of Tone".into()), None]);
+        // in the other window too, while that shows something else
+        let mut options = tab(&view, cx, "options-input-0", "tab-effects");
+        click(&mut options, "switch-compressor");
+        settle(&view, cx);
+        assert!(config(&view, cx).inputs[0].compressor.on);
+        options.simulate_keystrokes(undo);
+        assert!(!config(&view, cx).inputs[0].compressor.on);
+        assert_eq!(shown(&view, cx), Some(List::Effects(Strip::Input(0))));
+    }
+
+    #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "GPUI knows where things are only in debug builds")]
+    fn scenes_are_made_and_chosen(cx: &mut TestAppContext) {
+        let (view, cx) = open(None, cx);
+        click(cx, "scenes");
+        click(cx, "scene-new");
+        cx.simulate_keystrokes("cmd-a");
+        for _ in 0..8 {
+            cx.simulate_keystrokes("backspace");
+        }
+        cx.simulate_input("Show");
+        cx.simulate_keystrokes("enter");
+        click(cx, "scene-fade-3");
+        click(cx, "scene-sets-effects");
+        let scene = config(&view, cx).scenes[0].clone();
+        assert_eq!((&*scene.name, scene.fade, scene.effects, scene.chosen), ("Show", 3.0, false, true));
+        click(cx, "scene-fade-0");
+        cx.simulate_keystrokes("escape");
+        click(cx, "mute-input-0");
+        let summary = |cx: &mut VisualTestContext| {
+            view.update(cx, |m, _| {
+                m.scenes = Scenes::default();
+                m.update_scenes();
+                m.scene_summary()
+            })
+        };
+        assert_eq!(summary(cx), "Scene: Show, changed");
+        click(cx, "scenes");
+        click(cx, "scene-0");
+        assert!(!config(&view, cx).inputs[0].mute);
+        assert_eq!(summary(cx), "Scene: Show");
+        cx.simulate_keystrokes("escape");
+        click(cx, "mute-input-0");
+        summary(cx);
+        click(cx, "scenes");
+        click(cx, "scene-save");
+        assert_eq!(summary(cx), "Scene: Show");
+        click(cx, "scene-more-0");
+        click(cx, "scene-remove");
+        assert!(config(&view, cx).scenes.is_empty() && config(&view, cx).inputs[0].mute);
+        cx.simulate_keystrokes("escape");
+        settle(&view, cx);
+        click(cx, "undo");
+        assert_eq!(config(&view, cx).scenes.len(), 1);
+    }
+
+    #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "GPUI knows where things are only in debug builds")]
+    fn presets_are_kept_beside_the_setup(cx: &mut TestAppContext) {
+        let folder = std::env::temp_dir().join(format!("busmix-presets-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("setup.toml");
+        let (view, cx) = open(Some(file.clone()), cx);
+        let mut options = tab(&view, cx, "options-input-0", "tab-effects");
+        let on = |cx: &mut VisualTestContext| {
+            let input = config(&view, cx).inputs[0].clone();
+            (input.compressor.on, input.equalizer.on)
+        };
+        click(&mut options, "presets");
+        click(&mut options, "preset-ready-0");
+        assert_eq!(on(cx), (true, true));
+        options.simulate_keystrokes("escape");
+        click(&mut options, "switch-compressor");
+        click(&mut options, "presets");
+        click(&mut options, "preset-new");
+        options.simulate_keystrokes("end shift-home");
+        options.simulate_input("My voice");
+        options.simulate_keystrokes("enter");
+        options.simulate_keystrokes("escape");
+        let text = std::fs::read_to_string(folder.join("presets.toml")).unwrap();
+        assert!(text.contains("My voice"), "{text}");
+        // on another strip, and after it starts again
+        view.update(cx, |m, _| m.presets = Presets::new(Some(&file)));
+        click(&mut options, "effects-reset");
+        click(&mut options, "presets");
+        click(&mut options, "preset-0");
+        assert_eq!(on(cx), (false, true));
+        // nothing goes with one click that can't be undone
+        click(&mut options, "preset-0-remove");
+        assert!(std::fs::read_to_string(folder.join("presets.toml")).unwrap().contains("My voice"));
+        click(&mut options, "preset-0-remove");
+        assert!(!std::fs::read_to_string(folder.join("presets.toml")).unwrap().contains("My voice"));
+        // one that can't be read isn't written over
+        std::fs::write(folder.join("presets.toml"), "what?").unwrap();
+        view.update(cx, |m, _| m.presets = Presets::new(Some(&file)));
+        click(&mut options, "preset-new");
+        assert!(read(&view, cx, |m| m.problem.clone()).unwrap().contains("presets.toml"));
+        assert_eq!(std::fs::read_to_string(folder.join("presets.toml")).unwrap(), "what?");
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "GPUI knows where things are only in debug builds")]
+    fn keys_are_learned_in_their_window(cx: &mut TestAppContext) {
+        let (view, cx) = open(None, cx);
+        cx.update(|_, cx| cx.bind_keys(crate::step_keys()));
+        click(cx, "keys");
+        cx.run_until_parked();
+        let window = read(&view, cx, |m| m.keys.window).expect("no window");
+        let mut keys = VisualTestContext::from_window(window, cx);
+        keys.update(|window, _| window.activate_window());
+        let control = |cx: &mut VisualTestContext, at: usize| config(&view, cx).controls[at].clone();
+        // mute is the first thing of the first strip
+        click(&mut keys, "control-add");
+        click(&mut keys, "offer-0-0");
+        assert_eq!(control(cx, 0).does, busmix_io::Does::Mute("tone".into()));
+        click(&mut keys, "control-key-0");
+        // it has to be one that nobody types
+        keys.simulate_keystrokes("m");
+        assert_eq!(control(cx, 0).key, None);
+        keys.simulate_keystrokes("ctrl-alt-m");
+        assert_eq!(control(cx, 0).key.as_deref(), Some("ctrl-alt-m"));
+        // even one that means something here
+        let undo = if cfg!(target_os = "macos") { "cmd-z" } else { "ctrl-z" };
+        click(&mut keys, "control-key-0");
+        keys.simulate_keystrokes(undo);
+        assert_eq!(control(cx, 0).key.as_deref(), Some(undo));
+        keys.simulate_keystrokes(undo);
+        assert_eq!(control(cx, 0).key.as_deref(), Some("ctrl-alt-m"));
+        click(&mut keys, "control-key-0");
+        keys.simulate_keystrokes("escape");
+        assert_eq!(control(cx, 0).key.as_deref(), Some("ctrl-alt-m"));
+        click(&mut keys, "control-key-0");
+        keys.simulate_keystrokes("backspace");
+        assert_eq!(control(cx, 0).key, None);
+        // a strip that's gone takes its controls along
+        click(&mut keys, "control-midi-0");
+        view.update(cx, |m, _| m.session.remove_input(0));
+        keys.update(|window, _| window.refresh());
+        keys.run_until_parked();
+        assert!(config(&view, cx).controls.is_empty());
+        assert_eq!(read(&view, cx, |m| m.keys.learns), None);
+        keys.simulate_keystrokes("escape");
+        keys.run_until_parked();
+        assert!(!read(&view, cx, |m| m.keys.window.is_some()));
     }
 }

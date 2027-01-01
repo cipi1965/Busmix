@@ -3,12 +3,16 @@
 mod catalog;
 mod clock;
 mod config;
+mod control;
 mod effects;
 pub mod files;
+mod history;
 mod loudness;
+mod midi;
 mod old;
 mod plugins;
 mod recorder;
+mod scenes;
 pub mod sendspin;
 mod session;
 mod stream;
@@ -32,10 +36,13 @@ pub use config::{
     Bus, Config, Conversion, Crossing, Delay, Detour, Faders, From, Input, Plugin, Sound, Source, Way, crossings,
     new_id,
 };
-pub use effects::{Compressor, Ducking, Equalizer, Gate, Limiter, NoiseRemoval};
+pub use control::{Control, Does, MidiSettings, fader_decibels, fader_position};
+pub use effects::{Compressor, Ducking, Equalizer, Gate, Limiter, NoiseRemoval, Preset};
 pub use loudness::Measure;
+pub use midi::{Midi, MidiDevice, Signal};
 pub use plugins::{Condition, PluginPlace, PluginStatus, Strip};
 pub use recorder::{Recorded, Recorder, RecorderStatus, recorded, room};
+pub use scenes::{Kept, Scene};
 pub use session::{BusPlace, DetourPlace, Goes, InputPlace, Layout, Session, SlotStatus, SourcePlace, Status};
 pub use stream::{Activity, InputFn, OutputFn, Shape, Stream};
 pub use vban::{Place, Sent, Stream as VbanStream, Vban, VbanSource};

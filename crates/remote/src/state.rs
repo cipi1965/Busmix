@@ -18,6 +18,16 @@ pub struct State {
     pub most: f32,
     pub inputs: Vec<Strip>,
     pub buses: Vec<Strip>,
+    pub scenes: Vec<Scene>,
+}
+
+/// What the mixer can be set to at once
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Scene {
+    pub id: String,
+    pub name: String,
+    /// The last one that was. What was changed since isn't told.
+    pub chosen: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -258,12 +268,15 @@ impl State {
                 )
             }
         });
+        let scenes = layout.scenes.iter();
+        let scenes = scenes.map(|s| Scene { id: s.id.clone(), name: s.name.clone(), chosen: s.chosen });
         Self {
             rate: layout.sound.rate,
             buffer: layout.sound.buffer,
             most: controls.most(),
             inputs: inputs.collect(),
             buses: buses.collect(),
+            scenes: scenes.collect(),
         }
     }
 
@@ -271,6 +284,7 @@ impl State {
     pub fn changes(&self, new: &Self) -> Option<Changes> {
         let ids = |s: &[Strip], n: &[Strip]| s.len() == n.len() && s.iter().zip(n).all(|(a, b)| a.id == b.id);
         if (self.rate, self.buffer, self.most) != (new.rate, new.buffer, new.most)
+            || self.scenes != new.scenes
             || !ids(&self.inputs, &new.inputs)
             || !ids(&self.buses, &new.buses)
         {

@@ -17,6 +17,8 @@ mod choices;
 mod detour;
 mod effects;
 mod field;
+mod hotkeys;
+mod keys;
 mod lag;
 mod login;
 mod look;
@@ -27,10 +29,13 @@ mod options;
 #[cfg(feature = "pictures")]
 mod pictures;
 mod plugins;
+mod presets;
 mod recorder;
 mod remote;
+mod scenes;
 mod sendspin;
 mod settings;
+mod steps;
 mod strips;
 mod timing;
 mod tray;
@@ -50,7 +55,7 @@ use std::time::Duration;
 const DEMO: &str = include_str!("../demo.toml");
 const FIRST: &str = include_str!("../first.toml");
 
-actions!(busmix, [Quit, Close]);
+actions!(busmix, [Quit, Close, Undo, Redo]);
 
 struct Opened {
     session: Session,
@@ -120,6 +125,7 @@ fn start() -> busmix_io::Result<()> {
     }
     // it ends when `window_closed` says so
     let application = gpui_platform::application().with_quit_mode(QuitMode::Explicit);
+    let works = seconds.is_none() && args.first().is_none_or(|a| a != "--demo");
     let stays = seconds.is_none() && opened.is_ok();
     // in the Dock only once it has a window
     let application = if stays && cfg!(target_os = "macos") {
@@ -146,8 +152,10 @@ fn start() -> busmix_io::Result<()> {
         });
         let (quit_key, close_key) = if cfg!(target_os = "macos") { ("cmd-q", "cmd-w") } else { ("ctrl-q", "ctrl-w") };
         cx.bind_keys([KeyBinding::new(quit_key, Quit, None), KeyBinding::new(close_key, Close, None)]);
+        cx.bind_keys(step_keys());
         cx.set_menus([
-            Menu::new("Busmix").items([MenuItem::action("Close Window", Close), MenuItem::action("Quit Busmix", Quit)])
+            Menu::new("Busmix").items([MenuItem::action("Close Window", Close), MenuItem::action("Quit Busmix", Quit)]),
+            Menu::new("Edit").items([MenuItem::action("Undo", Undo), MenuItem::action("Redo", Redo)]),
         ]);
         cx.on_window_closed(|cx, id| window_closed(id, cx)).detach();
         let Opened { session, file } = match opened {
@@ -159,6 +167,10 @@ fn start() -> busmix_io::Result<()> {
             }
         };
         let mixer = cx.new(|cx| Mixer::new(session, file, seconds.is_some(), cx));
+        // the demo and a timed run may be beside the mixer that has them
+        if works {
+            mixer.update(cx, |mixer, _| mixer.start_controls());
+        }
         cx.set_global(Running { icon: None, mixer, stays, timed: seconds.is_some(), opening: false, window: None });
         #[cfg(target_os = "macos")]
         let at_login = at_login || stays && login::started_it();
@@ -185,6 +197,14 @@ fn start() -> busmix_io::Result<()> {
         }
     });
     Ok(())
+}
+
+fn step_keys() -> Vec<KeyBinding> {
+    if cfg!(target_os = "macos") {
+        return vec![KeyBinding::new("cmd-z", Undo, None), KeyBinding::new("cmd-shift-z", Redo, None)];
+    }
+    let redo = ["ctrl-y", "ctrl-shift-z"].map(|key| KeyBinding::new(key, Redo, None));
+    redo.into_iter().chain([KeyBinding::new("ctrl-z", Undo, None)]).collect()
 }
 
 /// The mixer, which has a window or not.
@@ -276,7 +296,10 @@ fn window_closed(closed: WindowId, cx: &mut App) {
         }
         let mixer = running.mixer.clone();
         cx.global_mut::<Running>().window = None;
-        mixer.update(cx, |mixer, cx| mixer.close_options(cx));
+        mixer.update(cx, |mixer, cx| {
+            mixer.close_options(cx);
+            mixer.close_keys(cx);
+        });
         if !cx.global::<Running>().stays || !mixer.read(cx).login.choices.close_hides {
             quit(cx);
             return;
@@ -295,6 +318,7 @@ fn quit(cx: &mut App) {
     if cx.has_global::<Running>() {
         let running = cx.remove_global::<Running>();
         running.mixer.update(cx, |mixer, _| {
+            mixer.stop_controls();
             mixer.save();
             // others may still have the session
             mixer.session.end_recordings();

@@ -1,3 +1,5 @@
+use crate::control::{Control, MidiSettings};
+use crate::scenes::Scene;
 use crate::{Compressor, Ducking, Equalizer, Gate, Limiter, NoiseRemoval, Recorder, Result, Shape, old, vban};
 use busmix_engine::{BUSES, CHANNELS, Cell, Grid, INPUTS, Lag, Level, Matrix, Mix, Routes, SOURCES};
 use busmix_plugin_link::Kind;
@@ -476,9 +478,9 @@ impl Delay {
         Self { on: lag.on.load(Relaxed), all: round(lag.all.get()), channels }
     }
     pub(crate) fn apply(&self, lag: &Lag) {
-        lag.reset();
         lag.all.set(self.all);
-        self.channels.iter().zip(&lag.channels).for_each(|(ms, channel)| channel.set(*ms));
+        let channels = self.channels.iter().copied().chain(std::iter::repeat(0.0));
+        lag.channels.iter().zip(channels).for_each(|(channel, ms)| channel.set(ms));
         lag.on.store(self.on, Relaxed);
     }
 }
@@ -605,6 +607,10 @@ pub struct Config {
     /// Where VBAN streams come in
     pub vban_port: VbanPort,
     pub faders: Faders,
+    pub scenes: Vec<Scene>,
+    /// What keys and MIDI devices do
+    pub controls: Vec<Control>,
+    pub midi: MidiSettings,
 }
 
 /// The UDP port of VBAN
@@ -633,6 +639,12 @@ struct File {
     inputs: Vec<Input>,
     #[serde(default, rename = "bus", skip_serializing_if = "Vec::is_empty")]
     buses: Vec<Bus>,
+    #[serde(default, rename = "scene", skip_serializing_if = "Vec::is_empty")]
+    scenes: Vec<Scene>,
+    #[serde(default, rename = "control", skip_serializing_if = "Vec::is_empty")]
+    controls: Vec<Control>,
+    #[serde(default, skip_serializing_if = "is_default")]
+    midi: MidiSettings,
 }
 
 #[derive(PartialEq, Serialize, Deserialize)]
@@ -653,13 +665,17 @@ impl Default for FileSound {
 }
 
 impl std::convert::From<File> for Config {
-    fn from(File { sound: FileSound { rate, buffer, main, devices }, vban, faders, inputs, buses }: File) -> Self {
-        Self { sound: Sound { rate, buffer }, buffers: devices, main, inputs, buses, vban_port: vban, faders }
+    fn from(File { sound, vban, faders, inputs, buses, scenes, controls, midi }: File) -> Self {
+        let FileSound { rate, buffer, main, devices } = sound;
+        let sound = Sound { rate, buffer };
+        Self { sound, buffers: devices, main, inputs, buses, vban_port: vban, faders, scenes, controls, midi }
     }
 }
 impl std::convert::From<Config> for File {
-    fn from(Config { sound: Sound { rate, buffer }, buffers, main, inputs, buses, vban_port, faders }: Config) -> Self {
-        Self { sound: FileSound { rate, buffer, main, devices: buffers }, vban: vban_port, faders, inputs, buses }
+    fn from(config: Config) -> Self {
+        let Config { sound, buffers, main, inputs, buses, vban_port, faders, scenes, controls, midi } = config;
+        let sound = FileSound { rate: sound.rate, buffer: sound.buffer, main, devices: buffers };
+        Self { sound, vban: vban_port, faders, inputs, buses, scenes, controls, midi }
     }
 }
 
@@ -697,6 +713,33 @@ impl Config {
         };
         config.check()?;
         Ok(config.numbered())
+    }
+
+    /// Forgets what's said about strips and scenes that aren't there.
+    pub(crate) fn prune(&mut self) {
+        let inputs: HashSet<String> = self.inputs.iter().map(|i| i.id.clone()).collect();
+        let buses: HashSet<String> = self.buses.iter().map(|b| b.id.clone()).collect();
+        let physical = |id: &String| self.buses.iter().any(|b| b.id == *id && b.device.is_some());
+        self.main = self.main.take().filter(physical);
+        macro_rules! ways {
+            ($strip:ident) => {
+                $strip.to.retain(|id| buses.contains(id));
+                $strip.levels.retain(|id, _| buses.contains(id));
+                $strip.grids.retain(|id, _| buses.contains(id));
+                $strip.mixes.retain(|id, _| buses.contains(id));
+                $strip.ducking.listens_to.retain(|id| inputs.contains(id));
+                $strip.ducking.acts_on.iter_mut().for_each(|a| a.retain(|id| buses.contains(id)));
+            };
+        }
+        for input in &mut self.inputs {
+            ways!(input);
+        }
+        for bus in &mut self.buses {
+            ways!(bus);
+        }
+        let scenes = &self.scenes;
+        let there = |id: &str| inputs.contains(id) || buses.contains(id) || scenes.iter().any(|s| s.id == id);
+        self.controls.retain(|c| c.does.ids().iter().all(|id| there(id)));
     }
 
     /// Gives a number to strips without one, and to those with one that's there already.
@@ -744,6 +787,14 @@ impl Config {
                 return Err(format!("the ID {id} is there twice"));
             }
         }
+        let mut scenes = HashSet::new();
+        for scene in &self.scenes {
+            scene.check()?;
+            if scene.id.is_empty() || ids.contains(&scene.id) || !scenes.insert(&scene.id) {
+                return Err(format!("the scene {} needs an ID of its own", scene.name));
+            }
+        }
+        self.controls.iter().try_for_each(Control::check)?;
         if let Some(main) = &self.main
             && !self.buses.iter().any(|b| b.id == *main && b.device.is_some())
         {

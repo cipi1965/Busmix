@@ -5,8 +5,10 @@ use crate::login;
 use crate::mixer::{End, Fader, List, Mixer};
 use crate::updates;
 use busmix_io::engine::{Cell, Mix};
-use busmix_io::{Bus, Config, DetourPlace, FileKind, Measure, Paired, Recorder, Session, Strip};
-use gpui::{AppContext, Bounds, HeadlessAppContext, Point, WindowBounds, px, size};
+use busmix_io::{
+    Bus, Config, Control, DetourPlace, Does, FileKind, Measure, Midi, Paired, Recorder, Session, Signal, Strip,
+};
+use gpui::{AppContext, Bounds, Context, HeadlessAppContext, Point, Window, WindowBounds, px, size};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
@@ -81,6 +83,12 @@ pub fn draw(folder: &Path) -> busmix_io::Result<()> {
         ("recorder-stopped", None),
         ("recorder-settings", Some(List::Recorder(3))),
         ("recorder-wide", Some(List::Recorder(4))),
+        ("scenes-first", Some(List::Scenes)),
+        ("scenes", Some(List::Scenes)),
+        ("scenes-one", Some(List::Scenes)),
+        ("presets", Some(List::Presets(Strip::Input(0)))),
+        ("keys", None),
+        ("keys-add", None),
     ] {
         if name == "recorder-first" {
             let added = window.update(&mut cx, |mixer, _, _| {
@@ -93,6 +101,9 @@ pub fn draw(folder: &Path) -> busmix_io::Result<()> {
                 gone.into_iter().for_each(|i| mixer.session.remove_input(i));
             });
             added.map_err(|e| e.to_string())?;
+        }
+        if name == "scenes" || name == "keys" {
+            window.update(&mut cx, |mixer, window, cx| controls(name, mixer, window, cx)).map_err(|e| e.to_string())?;
         }
         let apart = list.is_some_and(|l| l.tab().is_some());
         let resized = window.update(&mut cx, |mixer, _, cx| {
@@ -195,6 +206,12 @@ pub fn draw(folder: &Path) -> busmix_io::Result<()> {
                     mixer.session.measure(strip, Measure::Start);
                     mixer.session.measure(Strip::Input(0), Measure::Start);
                 }
+                let second = mixer.session.layout().scenes.get(1).map(|s| s.id.clone());
+                mixer.scenes.open = second.filter(|_| name == "scenes-one");
+                if name == "presets" {
+                    mixer.controls().inputs[0].effects.compressor.makeup.set(7.0);
+                }
+                mixer.keys.pretend(name);
                 mixer.reductions[0] = 6.0;
                 mixer.gates[0] = 0.0;
                 if let Some(source) = mixer.sendspin_source(4) {
@@ -225,9 +242,45 @@ pub fn draw(folder: &Path) -> busmix_io::Result<()> {
             cx.run_until_parked();
         }
         let options = window.update(&mut cx, |mixer, _, _| mixer.options_window).ok().flatten();
-        let shown = options.filter(|_| apart).unwrap_or(window.into());
+        let keys = window.update(&mut cx, |mixer, _, _| mixer.keys.window).ok().flatten();
+        let shown = options.filter(|_| apart).or(keys).unwrap_or(window.into());
         let picture = cx.capture_screenshot(shown).map_err(|e| e.to_string())?;
         picture.save(folder.join(format!("{name}.png"))).map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+/// Scenes, presets, and what keys and MIDI devices do
+fn controls(name: &str, mixer: &mut Mixer, window: &mut Window, cx: &mut Context<Mixer>) {
+    let session = mixer.session.clone();
+    if name == "scenes" {
+        let ids: Vec<_> = ["Break", "Meeting", "Show"].into_iter().filter_map(|n| session.add_scene(n).ok()).collect();
+        let order = [&ids[2], &ids[0], &ids[1]];
+        let mut config = session.config();
+        config.scenes.sort_by_key(|s| order.iter().position(|id| **id == s.id));
+        let _ = session.apply(&config, 0.0);
+        let _ = session.set_scene(&ids[0], |s| (s.effects, s.fade) = (false, 3.0));
+        let midi = |channel, signal| Some(Midi { device: "nanoKONTROL2".into(), channel, signal });
+        let key = |k: &str| Some(format!("ctrl-alt-{k}"));
+        let inputs = session.layout().inputs.clone();
+        let (voice, guitar) = (inputs[0].id.clone(), inputs[1].id.clone());
+        let recorder = session.layout().buses.iter().find(|b| b.recorder.is_some()).map(|b| b.id.clone());
+        let control = |does, key, midi| Control { does, key, midi };
+        session.set_controls(vec![
+            control(Does::Mute(voice.clone()), key("m"), midi(1, Signal::Note(36))),
+            control(Does::Heard(voice), Some("f13".into()), None),
+            control(Does::Level(guitar), None, midi(2, Signal::Control(7))),
+            control(Does::Scene(ids[2].clone()), key("1"), None),
+            control(Does::Scene(ids[0].clone()), key("2"), midi(1, Signal::Program(1))),
+            control(Does::Record(recorder.unwrap_or_default()), None, midi(1, Signal::Note(38))),
+        ]);
+        session.set_sends_back("nanoKONTROL2", true);
+        session.begin();
+        session.controls().inputs[1].level.set_db(-7.0);
+        session.end(None);
+        mixer.presets.pretend(Strip::Input(0), "i1", session.controls());
+    } else {
+        mixer.start_controls();
+        mixer.open_keys(window, cx);
+    }
 }

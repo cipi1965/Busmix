@@ -3,9 +3,9 @@
 use crate::choices::{self, Act, Row};
 use crate::effects::MOST;
 use crate::look::*;
-use crate::mixer::{Fader, Held, List, Menu, Mixer, fader_position, is_waiting, position, route_position};
+use crate::mixer::{Fader, Held, List, Menu, Mixer, is_waiting, position, route_position};
 use busmix_io::engine::Level;
-use busmix_io::{From, Goes, SourcePlace, Strip};
+use busmix_io::{From, Goes, SourcePlace, Strip, fader_position};
 use gpui::{
     AccessibleAction, Anchor, AnyElement, Background, Bounds, ClickEvent, Context, DispatchPhase, Div, IntoElement,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Render, Rgba, Role,
@@ -34,8 +34,8 @@ pub const DOWN: &[&[(f32, f32)]] = &[&[(0.1, 0.3), (0.5, 0.7), (0.9, 0.3)]];
 pub const PLUS: &[&[(f32, f32)]] = &[&[(0.5, 0.0), (0.5, 1.0)], &[(0.0, 0.5), (1.0, 0.5)]];
 pub const TICK: &[&[(f32, f32)]] = &[&[(0.1, 0.55), (0.4, 0.85), (0.9, 0.2)]];
 
-const BACK: &[&[(f32, f32)]] = &[&[(0.7, 0.0), (0.25, 0.5), (0.7, 1.0)]];
-const ONWARD: &[&[(f32, f32)]] = &[&[(0.3, 0.0), (0.75, 0.5), (0.3, 1.0)]];
+pub const BACK: &[&[(f32, f32)]] = &[&[(0.7, 0.0), (0.25, 0.5), (0.7, 1.0)]];
+pub const ONWARD: &[&[(f32, f32)]] = &[&[(0.3, 0.0), (0.75, 0.5), (0.3, 1.0)]];
 
 /// Of the lists of devices. ASIO devices have longer details.
 const DEVICES_WIDTH: f32 = if cfg!(windows) { 360. } else { 320. };
@@ -59,7 +59,11 @@ impl Mixer {
             .focusable()
             .tab_stop(true)
             .cursor_pointer()
-            .on_click(cx.listener(move |this, _, window, cx| press(this, window, cx)))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                // a screen reader presses without a mouse
+                this.touch_key();
+                press(this, window, cx)
+            }))
     }
 
     fn button(
@@ -712,6 +716,8 @@ impl Mixer {
             // drawn by their own panels
             List::Remote
             | List::Settings
+            | List::Scenes
+            | List::Presets(_)
             | List::Effects(_)
             | List::Plugins(_)
             | List::Picker(_)
@@ -950,10 +956,12 @@ impl Mixer {
         let shown = self.menu.as_ref().filter(|m| m.list == list).map(|menu| match list {
             List::Remote => self.remote_panel(&menu.focus, cx),
             List::Settings => self.settings_panel(&menu.focus, cx),
+            List::Scenes => self.scenes_panel(&menu.focus, cx),
             _ => self.list(menu, cx),
         });
         let button = self
             .pressable(id.into(), Role::Button, label, open, cx)
+            .max_w(px(220.))
             .h(px(21.))
             .px(px(6.))
             .flex()
@@ -963,15 +971,15 @@ impl Mixer {
             .hover(|s| s.bg(rgb(HIGHLIGHT)))
             .focus_visible(|s| s.bg(rgb(HIGHLIGHT)))
             .text_color(rgb(colour))
-            .child(text);
+            .child(div().min_w_0().truncate().child(text));
         let shown = shown.map(|list| div().absolute().top(px(-6.)).left_0().child(list));
         div().relative().flex_none().child(button).children(shown)
     }
 
     fn footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let main = self.status.master.and_then(|b| self.layout.bus(b));
-        let main = main.map_or("No output connected".to_owned(), |b| format!("Main output: {}", b.name));
-        let label = format!("{main}. Opens the outputs to choose from");
+        let main = main.map_or("No output connected".to_owned(), |b| b.name.clone());
+        let label = format!("Main output: {main}. Opens the outputs to choose from");
         let main = self.foot_button("main", main, label, TEXT, List::Main, cx);
         let in_use = choices::sound_in_use(self.layout.sound, &self.status);
         let label = format!("{in_use}: buffer and sample rate");
@@ -980,11 +988,28 @@ impl Mixer {
         let label = format!("{remote}. Opens the settings of remote control");
         let remote = self.foot_button("remote", remote, label, if wrong { PROBLEM } else { TEXT }, List::Remote, cx);
         let settings = self.foot_button("settings", "Settings".into(), "Settings".into(), TEXT, List::Settings, cx);
+        let scene = self.scene_summary();
+        let label = format!("{scene}. Opens the scenes to choose from");
+        let scene = self.foot_button("scenes", scene, label, TEXT, List::Scenes, cx);
+        let keys = self.keys_summary();
+        let keys = self
+            .pressable("keys".into(), Role::Button, format!("{keys}. Opens their window"), Self::open_keys, cx)
+            .flex_none()
+            .h(px(21.))
+            .px(px(6.))
+            .flex()
+            .items_center()
+            .rounded(px(4.))
+            .bg(rgb(BUTTON))
+            .hover(|s| s.bg(rgb(HIGHLIGHT)))
+            .focus_visible(|s| s.bg(rgb(HIGHLIGHT)))
+            .text_color(rgb(TEXT))
+            .child(keys);
         let update = self.update_button(cx);
         let (saving, wrong) = match (&self.problem, &self.save_problem, &self.file) {
             (Some(problem), _, _) => (problem.clone(), true),
             (_, Some(problem), _) => (format!("Changes aren't saved: {problem}"), true),
-            (_, _, Some(_)) => ("Changes are saved automatically".into(), false),
+            (_, _, Some(_)) => (String::new(), false),
             _ => ("Changes to this setup aren't saved".into(), false),
         };
         div()
@@ -993,21 +1018,33 @@ impl Mixer {
             .px(px(16.))
             .flex()
             .items_center()
-            .justify_between()
+            .gap(px(12.))
             .text_size(px(11.))
             .text_color(rgb(SECONDARY))
             .child(
                 div()
+                    .flex_none()
                     .flex()
                     .items_center()
                     .gap(px(12.))
                     .child(main)
                     .child(sound)
+                    .child(scene)
+                    .child(keys)
                     .child(remote)
                     .child(settings)
                     .children(update),
             )
-            .child(div().when(wrong, |d| d.text_color(rgb(PROBLEM))).child(saving))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_right()
+                    .when(wrong, |d| d.text_color(rgb(PROBLEM)))
+                    .child(saving),
+            )
+            .child(self.step_buttons(cx))
     }
 
     /// While a fader or a route is held, the mouse may be anywhere, even outside the window.
@@ -1097,12 +1134,15 @@ impl Render for Mixer {
             .aria_label("Busmix")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
+            .on_action(cx.listener(Self::on_undo))
+            .on_action(cx.listener(Self::on_redo))
             .size_full()
             .flex()
             .flex_col()
             .bg(rgb(WINDOW))
             .text_color(rgb(TEXT))
             .line_height(px(16.))
+            .child(self.watch(cx))
             .children(self.drag.is_some().then(|| self.follow(cx)))
             .children(cfg!(target_os = "macos").then(title_bar))
             .child(

@@ -23,6 +23,10 @@ the result to speakers, recordings and calls, each with its own mix.
 - **Delay** for each bus and each of its channels, in milliseconds or metres, for speakers further away and for video.
 - **Plugins**: VST3, and Audio Units on the Mac. They run in a program of their own, so one that crashes doesn't take the
   mixer with it.
+- **Scenes** set levels, routes and effects with one click, and levels can fade.
+- **Keys and MIDI**: push to talk, mute, levels and scenes from any application, or from a MIDI controller with lights and motor
+  faders.
+- **Undo** for everything done in the window, and **presets** for effects.
 - **Recorders**: buses that are recorded as WAV, FLAC, Opus or MP3, with up to eight channels.
 - **Inserts** through outboard gear or a DAW.
 - **Up to eight channels** for each input and bus, with a matrix for what goes where.

@@ -25,9 +25,9 @@ with an `Origin` header are refused, as those are from web pages.
 
 ## What Busmix tells
 
-After the login, and whenever strips are added, removed or moved, or the settings of the sound or the faders change, there's all of it:
+After the login, and whenever strips are added, removed or moved, scenes are changed or chosen, or the settings of the sound or the faders change, there's all of it:
 
-    {"type": "state", "rate": 48000, "buffer": 480, "most": 12.0, "inputs": [...], "buses": [...]}
+    {"type": "state", "rate": 48000, "buffer": 480, "most": 12.0, "inputs": [...], "buses": [...], "scenes": [...]}
 
     an input: {"id": "input2", "name": "Music", "level": -10.0, "mute": false, "channels": 2, "solo": false,
                "sources": [{"id": "app:com.spotify.client", "name": "Spotify", "level": 0.0, "mute": false, "problem": null}],
@@ -43,6 +43,9 @@ being measured, and how loud it should be in LUFS, or null. What's measured come
 
 A bus that's a recorder also has `"recording": {"on": true, "seconds": 75, "file": "Recorder 2027-01-01 02.16.flac",
 "problem": null}`. After it ended, these are about the last file; `problem` says why it couldn't start or go on.
+
+Each of `scenes` is `{"id": "...", "name": "Show", "chosen": true}`. At most one is chosen: the last that was, whatever has
+been changed since. Older versions don't have `scenes`.
 
 `most` is how far up the faders of inputs and buses go: 6 to 36, as set in Busmix. Older versions don't say; there it's 12.
 
@@ -92,6 +95,11 @@ the strip or the bus gets another number of channels.
 
     {"type": "set", "input": "input2", "send": "virtual1", "on": "toggle"}
     {"type": "set", "bus": "physical1", "by": -60, "fade": 3}
+
+A scene sets many things at once. Choose it by its ID or its name, or take the one after the chosen one:
+
+    {"type": "scene", "scene": "Show"}
+    {"type": "scene", "next": true}
 
 Any message can have an `id`, a text or number that comes back in `{"type": "done", "id": 7}`. If it doesn't work, nothing
 of it is done, and there's `{"type": "error", "id": 7, "message": "..."}`, also without an `id`.

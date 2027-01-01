@@ -267,6 +267,7 @@ impl Mixer {
         let Some((strip, tab)) = list.tab() else { return };
         let before = self.options.take().and_then(|m| m.list.tab()).map(|(_, tab)| tab);
         (self.picker, self.reach, self.problem) = (None, None, None);
+        self.finish_naming(cx);
         self.typing_late = None;
         let here = self.has_options(window);
         let focus = if list == tab { self.options_focus.clone() } else { cx.focus_handle() };
@@ -354,6 +355,7 @@ impl Mixer {
     }
 
     pub fn close_options(&mut self, cx: &mut Context<Self>) {
+        self.finish_naming(cx);
         (self.options, self.picker, self.reach) = (None, None, None);
         if let Some(options) = self.options_window.take() {
             self.drag = None;
@@ -426,11 +428,15 @@ impl Mixer {
             List::Channels(end) => Some((self.below_end(end), self.channel_panel(end, &menu.focus, cx))),
             _ => None,
         };
+        let presets = matches!(tab, List::Effects(_)) && matches!(menu.list, List::Presets(_));
+        let list = if presets { Some((TOP - 10.0, self.presets_panel(strip, &menu.focus, cx))) } else { list };
         let list = list.map(|(top, list)| {
             let leave = cx.listener(|this, _: &MouseDownEvent, window, cx| this.leave_options(window, cx));
             let cover = div().id("options-cover").absolute().top_0().left_0().size_full().occlude();
             let cover = deferred(cover.on_mouse_down(MouseButton::Left, leave)).with_priority(1);
-            [cover.into_any_element(), div().absolute().top(px(top)).left(px(EDGE)).child(list).into_any_element()]
+            let place = div().absolute().top(px(top));
+            let place = if presets { place.right(px(EDGE)) } else { place.left(px(EDGE)) };
+            [cover.into_any_element(), place.child(list).into_any_element()]
         });
         let tabs = div().flex_none().px(px(EDGE)).pt(px(10.)).pb(px(14.));
         let view = div()
@@ -439,6 +445,8 @@ impl Mixer {
             .aria_label(format!("Options of {name}"))
             .track_focus(&self.options_focus)
             .on_key_down(cx.listener(Self::key))
+            .on_action(cx.listener(Self::on_undo))
+            .on_action(cx.listener(Self::on_redo))
             .relative()
             .size_full()
             .flex()
@@ -447,6 +455,7 @@ impl Mixer {
             .text_color(rgb(TEXT))
             .text_size(px(13.))
             .line_height(px(16.))
+            .child(self.watch(cx))
             .children(self.drag.is_some().then(|| self.follow(cx)))
             .children(cfg!(target_os = "macos").then(|| title_bar(&name)))
             .child(tabs.child(self.option_tabs(strip, tab, action, cx)))

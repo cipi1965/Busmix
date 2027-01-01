@@ -470,6 +470,7 @@ impl Mixer {
         let _ = self.session.set_delay(source, delay_at(position));
     }
     fn nudge_delay(&mut self, source: usize, by: i32, cx: &mut Context<Self>) {
+        self.touch_key();
         let layout = self.session.layout();
         let place = layout.inputs.iter().flat_map(|i| &i.sources).find(|s| s.index == source);
         if let Some(place) = place {

@@ -249,6 +249,7 @@ impl Mixer {
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(folders))) = chosen.await else { return };
             let _ = this.update(cx, |this, cx| {
+                this.touch_key();
                 this.set_recorder(bus, cx, |r| r.folder = folders.into_iter().next());
             });
         })

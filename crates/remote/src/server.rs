@@ -405,6 +405,11 @@ fn obey(shared: &Shared, text: &str, metered: &mut bool) -> (Value, busmix_io::R
         Some("set") => serde_json::from_value::<Set>(Value::Object(message))
             .map_err(|e| e.to_string())
             .and_then(|set| commands::set(&set, &shared.session, &shared.fades)),
+        Some("scene") => match (message.get("scene"), message.get("next")) {
+            (Some(Value::String(scene)), None) => commands::scene(Some(scene), &shared.session),
+            (None, Some(Value::Bool(true))) => commands::scene(None, &shared.session),
+            _ => Err("say which scene, or next: true".into()),
+        },
         Some("meters") => match message.get("on").and_then(Value::as_bool) {
             Some(on) => {
                 if on && !*metered {

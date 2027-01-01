@@ -642,3 +642,30 @@ fn loudness_is_measured_and_told() {
     assert!(c.set(json!({ "bus": "virtual1", "effect": "limiter", "measure": true })).unwrap().contains("no loudness"));
     assert!(!session.is_measured(busmix_io::Strip::Bus(0)));
 }
+
+#[test]
+fn scenes_are_told_and_chosen() {
+    let (session, remote) = start();
+    let mut c = Controller::connect(&remote, "");
+    assert_eq!(c.state["scenes"], json!([]));
+    assert!(c.ask(json!({ "type": "scene", "next": true })).unwrap().contains("no scenes"));
+    let quiet = session.add_scene("Quiet").unwrap();
+    session.controls().inputs[0].level.set_db(-20.0);
+    session.add_scene("Loud").unwrap();
+    c.until("there are two", |s| s["scenes"][1]["chosen"] == true);
+    assert_eq!(c.state["scenes"][0], json!({ "id": quiet, "name": "Quiet", "chosen": false }));
+    let before = session.config().inputs[0].gain;
+    assert_eq!(c.ask(json!({ "type": "scene", "scene": "Quiet" })), None);
+    assert_ne!(session.config().inputs[0].gain, before);
+    c.until("the other one is chosen", |s| s["scenes"][0]["chosen"] == true);
+    assert_eq!(c.ask(json!({ "type": "scene", "next": true })), None);
+    assert_eq!(session.config().inputs[0].gain, before);
+    assert_eq!(c.ask(json!({ "type": "scene", "scene": quiet })), None);
+    for wrong in
+        [json!({}), json!({ "scene": "Gone" }), json!({ "scene": "Quiet", "next": true }), json!({ "next": 1 })]
+    {
+        let mut wrong = wrong;
+        wrong["type"] = "scene".into();
+        assert!(c.ask(wrong).unwrap().contains("scene"));
+    }
+}

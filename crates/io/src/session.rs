@@ -1,14 +1,19 @@
 //! Runs a mixer: opens what the configuration names, and reopens whatever fails or comes back.
 
+mod apply;
+
 use crate::catalog::{Catalog, Found};
 use crate::config::{self, Bus, Config, Conversion, Crossing, Faders, From, Input, Sound, Source, check_name, new_id};
+use crate::control::{Control, MidiSettings};
 use crate::files::{self, Only};
+use crate::history::History;
 use crate::loudness::{Measure, Meters};
 use crate::plugins::{Event, Manager, PluginPlace, PluginStatus, Strip};
 use crate::recorder::{Recorder, RecorderStatus, Recorders};
+use crate::scenes::Scene;
 use crate::stream::{Activity, InputFn, OutputFn, Shape, Stream};
 use crate::{
-    Cable, Compressor, Detour, Device, Ducking, Equalizer, Gate, Limiter, NoiseRemoval, Result, Routed, clock,
+    Cable, Compressor, Detour, Device, Ducking, Equalizer, Gate, Limiter, NoiseRemoval, Result, Routed, clock, midi,
     platform, sendspin, vban, volume,
 };
 use busmix_daw_link::{Name, Server};
@@ -148,6 +153,10 @@ pub struct Layout {
     pub buses: Vec<BusPlace>,
     /// Where VBAN streams come in
     pub vban_port: u16,
+    pub scenes: Vec<Arc<Scene>>,
+    /// What keys and MIDI devices do
+    pub controls: Vec<Control>,
+    pub midi: MidiSettings,
     /// Goes up with each change
     pub version: u64,
 }
@@ -187,6 +196,12 @@ impl Strip {
 }
 
 impl Goes {
+    fn of(bus: &Bus) -> Self {
+        match &bus.device {
+            Some(device) => Goes::Device(device.clone()),
+            None => Goes::Virtual { microphone: bus.microphone, daw: bus.daw },
+        }
+    }
     pub fn is_physical(&self) -> bool {
         matches!(self, Goes::Device(_))
     }
@@ -608,6 +623,9 @@ pub(crate) struct Shared {
     /// To be locked before the layout and the patch
     recorders: Mutex<Recorders>,
     loudness: Mutex<Meters>,
+    /// Levels on their way, after a scene was chosen
+    fades: Mutex<Vec<apply::Fade>>,
+    history: Mutex<History>,
 }
 
 impl Shared {
@@ -647,6 +665,7 @@ pub struct Session {
     catalog: Catalog,
     next_key: AtomicU64,
     threads: Vec<JoinHandle<()>>,
+    pub(crate) midi: midi::Devices,
 }
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -689,6 +708,9 @@ impl Session {
                 sound: config.sound,
                 buffers: config.buffers.clone(),
                 vban_port: config.vban_port.port,
+                scenes: config.scenes.iter().cloned().map(Arc::new).collect(),
+                controls: config.controls.clone(),
+                midi: config.midi.clone(),
                 ..Default::default()
             }),
             changed: Condvar::new(),
@@ -717,12 +739,21 @@ impl Session {
             turns: Mutex::default(),
             recorders: Mutex::new(Recorders::new(config.sound.rate)),
             loudness: Mutex::default(),
+            fades: Mutex::default(),
+            history: Mutex::default(),
         });
         let (events, heard) = channel();
         let catalog = Catalog::load();
         let manager = Manager::new(shared.clone(), catalog.clone(), heard, events.clone());
         let threads = vec![];
-        let mut session = Self { shared: shared.clone(), events, catalog, next_key: AtomicU64::new(1), threads };
+        let mut session = Self {
+            shared: shared.clone(),
+            events,
+            catalog,
+            next_key: AtomicU64::new(1),
+            threads,
+            midi: Default::default(),
+        };
         let config = &config.clone().numbered();
         // first all buses, so that everything can be sent to them
         let buses = config.buses.iter().map(|b| session.add_bus(&Bus { to: vec![], ..b.clone() }));
@@ -862,7 +893,11 @@ impl Session {
         Ok(())
     }
     pub fn remove_input(&self, index: usize) {
-        self.edit(|l| l.inputs.retain(|i| i.index != index));
+        self.edit(|l| {
+            let gone = l.input(index).map(|i| i.id.clone()).unwrap_or_default();
+            l.inputs.retain(|i| i.index != index);
+            l.controls.retain(|c| !c.does.is_about(&gone));
+        });
         // unused, it must not keep others silent
         self.controls().close_input(index);
         lock(&self.shared.loudness).forget(Strip::Input(index).place());
@@ -1035,10 +1070,7 @@ impl Session {
         let level = &self.controls().buses[index].level;
         level.set_db(bus.gain);
         level.mute.store(bus.mute, Relaxed);
-        let goes = match &bus.device {
-            Some(device) => Goes::Device(device.clone()),
-            None => Goes::Virtual { microphone: bus.microphone, daw: bus.daw },
-        };
+        let goes = Goes::of(bus);
         let (id, name, plugins) = (bus.id.clone(), bus.name.clone(), self.places(&bus.plugins));
         let (channels, outputs, detour) = (bus.channels, bus.outputs.clone(), DetourPlace::of(&bus.detour));
         self.edit(|l| {
@@ -1230,7 +1262,9 @@ impl Session {
         let mut recorders = lock(&self.shared.recorders);
         recorders.forget(index, &self.shared.patch);
         self.edit(|l| {
+            let gone = l.bus(index).map(|b| b.id.clone()).unwrap_or_default();
             l.buses.retain(|b| b.index != index);
+            l.controls.retain(|c| !c.does.is_about(&gone));
             l.main = l.main.filter(|m| *m != index);
         });
         self.controls().close_bus(index);
@@ -1403,11 +1437,12 @@ impl Session {
         self.add_input(&input)
     }
 
-    /// The setup as it is now, for saving.
+    /// The setup as it is now, for saving. Levels on their way in a scene are where they go.
     pub fn config(&self) -> Config {
         let (controls, layout) = (self.controls(), self.layout());
         // what a fader shows; exact values would never look tidy
         let round = |db: f32| (db * 10.0).round() / 10.0;
+        let level = |strip: Strip, db: f32| round(self.shared.going(strip).unwrap_or(db));
         let to = |routed: &dyn Fn(usize) -> bool| {
             layout.buses.iter().filter(|b| routed(b.index)).map(|b| b.id.clone()).collect()
         };
@@ -1461,7 +1496,7 @@ impl Session {
                 number: i.number,
                 name: i.name.clone(),
                 channels: i.channels,
-                gain: round(strip.level.db()),
+                gain: level(Strip::Input(i.index), strip.level.db()),
                 mute: strip.level.mute.load(Relaxed),
                 solo: strip.solo.load(Relaxed),
                 to: to(&|b| strip.routed(b)),
@@ -1501,7 +1536,7 @@ impl Session {
                 sendspin: b.sendspin,
                 vban: b.vban.clone(),
                 device_volume: b.device_volume,
-                gain: round(bus.level.db()),
+                gain: level(Strip::Bus(b.index), bus.level.db()),
                 mute: bus.level.mute.load(Relaxed),
                 to: to(&|t| bus.routed(t)),
                 levels: levels(&bus.routes),
@@ -1526,6 +1561,9 @@ impl Session {
             buses: layout.buses.iter().map(bus).collect(),
             vban_port: config::VbanPort { port: layout.vban_port },
             faders: Faders { most: controls.most() },
+            scenes: layout.scenes.iter().map(|s| Scene::clone(s)).collect(),
+            controls: layout.controls.clone(),
+            midi: layout.midi.clone(),
         }
     }
 }

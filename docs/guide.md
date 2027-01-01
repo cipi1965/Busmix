@@ -97,6 +97,74 @@ Changes fade over within 20 ms. In the setup it's in milliseconds, for the chann
 
 Versions up to 0.14.0 can't read a file with a delay of a bus or a target for loudness.
 
+## Undo and redo
+
+"Undo" and "Redo" at the bottom of the window, or ⌘Z and ⇧⌘Z (Ctrl+Z and Ctrl+Y on Windows), take back the last 100 things
+done in Busmix's windows, one by one; rest the mouse on the button to see what it is. Dragging a fader is one step, and so are a
+scene and a preset, however they were chosen. A strip that was removed comes back with all it had. Only what the step changed
+goes back: a level that a controller has moved since stays. Not included are what controllers and devices change, recordings,
+and what's set in plugins' own windows. The steps are forgotten when Busmix quits.
+
+## Scenes
+
+A scene keeps how the mixer is set, to have it like that again with one click: levels, mute and solo, where strips go, and effects
+and delays. "Scenes" at the bottom of the window makes one and lists them. The arrow beside one says which of these it sets, and
+in how many seconds levels get there; everything else changes at once. A level that's moved during that time stays where it's put.
+
+Strips, their sources and devices aren't part of a scene. It doesn't touch a strip that was added after it was saved, nor levels and
+effects that it's told to leave. When something was changed since, the button says so, and the list offers to save that.
+Scenes are `[[scene]]` in the setup, and controllers can choose them too.
+
+## Presets
+
+"Presets" in the tab "Effects" uses the same effects on another strip: noise removal, gate, equalizer, compressor and limiter,
+with their switches. Ducking, the insert and plugins stay as they are. A bus has no gate and an input no limiter, so those are
+left out there. The ready-made ones are starting points: voices and instruments differ, so set at least the thresholds
+of the gate and the compressor by the meters. Your own are in `presets.toml`, next to the setup but for all setups.
+
+## Keys and MIDI
+
+"Keys and MIDI" at the bottom of the window opens a window with what keys and MIDI controllers do. "+ Add" chooses what:
+mute, solo, the level, where a strip goes, recording, scenes, and "is heard while held", which is push to talk (mute the strip
+first). Then click under "Key" or "MIDI", and press the key or move the knob. Backspace instead takes it away, and Escape leaves it as
+it was.
+
+Keys work in every application, also while Busmix's window is closed, and nothing else gets them. So they need ⌃, ⌥ or ⌘ (Ctrl, Alt
+or the Windows key), or have to be function keys. If another application has a key, Busmix says so; macOS doesn't always
+notice that.
+
+Busmix hears every MIDI device that's connected: notes, controls, programs and pitch bend, on any channel. A knob or fader
+without a motor takes hold of a level once it passes where the level is, so that nothing jumps. With "Sends back", the
+device gets the notes and controls that it sends itself, with what the mixer does: lights show what's muted, and motor faders
+move. Programs aren't sent back. Devices need to send plain MIDI; a mode for one music program, such as Mackie Control, works
+as far as its buttons and faders are notes and pitch bend. On Windows, most devices can only be used by one program at
+a time.
+
+In the setup, strips and scenes are given by their IDs:
+
+```toml
+[[control]]
+do = { heard = "mic" }      # mute, heard, silent, solo, level, louder, quieter, record, scene
+key = "ctrl-alt-m"
+
+[[control]]
+do = { level = "music" }
+midi = { device = "nanoKONTROL2", channel = 1, signal = { control = 7 } }  # or note, program, "pitch-bend"
+
+[[control]]
+do = { send = ["mic", "call"] }
+key = "f13"
+
+[[control]]
+do = "next-scene"
+key = "ctrl-alt-right"
+
+[midi]
+sends_back = ["nanoKONTROL2"]
+```
+
+`busmix run` has the MIDI devices, but not the keys. Versions up to 0.14.0 can't read a file with scenes, keys or MIDI.
+
 ## Upmix and downmix
 
 Strips and buses can have 2, 4, 6 (5.1) or 8 (7.1) channels, set in the menu beside their name. Where a strip goes to a bus

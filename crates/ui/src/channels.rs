@@ -157,6 +157,7 @@ impl Mixer {
     }
 
     fn nudge_cell(&mut self, from: Fader, to: End, at: (usize, usize), by: f32, cx: &mut Context<Self>) {
+        self.touch_key();
         let cell = self.cell(from, to, at);
         // it isn't turned off by that, but on if it gets louder, with the level it had
         if cell.on {
@@ -445,6 +446,7 @@ impl Mixer {
         cx.notify();
     }
     fn nudge_centre(&mut self, from: Fader, to: usize, by: f32, cx: &mut Context<Self>) {
+        self.touch_key();
         let now = from.routes(self.session.controls()).map_or(0, |r| r.centre(to));
         self.set_centre(from, to, now as f32 + by, cx);
     }

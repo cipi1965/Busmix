@@ -214,6 +214,7 @@ fn remote_settings() -> Result<Settings> {
 fn run(config: &Config, only: Only, seconds: Option<f64>, plain: bool, remote: bool) -> Result<()> {
     let settings = remote.then(remote_settings).transpose()?;
     let session = Arc::new(Session::start(config, Some(only))?);
+    session.start_midi();
     // it ends before the session
     let _remote = settings.map(|s| Remote::start(session.clone(), s));
     let end = seconds.map(|s| Instant::now() + Duration::from_secs_f64(s));
@@ -251,5 +252,6 @@ fn run(config: &Config, only: Only, seconds: Option<f64>, plain: bool, remote: b
             lines = text.lines().count();
         }
     }
+    session.stop_midi();
     Ok(())
 }
