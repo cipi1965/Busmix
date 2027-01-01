@@ -1897,9 +1897,10 @@ mod tests {
         let main = cx;
         let cx = &mut options(&view, main);
         wait(cx, "tone", &|m| m.spectrum.loudest().is_some_and(|hz| (hz - 440.0).abs() < 2.0));
-        // and it stays in the past
-        wait(cx, "second", &|m| m.spectrum.past(1.0).1 > -30.0);
-        assert!((read(&view, cx, |m| m.spectrum.past(1.0).0) - crate::effects::across(440.0)).abs() < 0.01);
+        // and it stays in the past, which has gaps if frames take long
+        let earlier = |m: &Mixer| (10..30).map(|i| m.spectrum.past(i as f32 / 10.0)).find(|(_, db)| *db > -30.0);
+        wait(cx, "second", &|m| earlier(m).is_some());
+        assert!((read(&view, cx, |m| earlier(m).unwrap().0) - crate::effects::across(440.0)).abs() < 0.01);
         assert!(read(&view, cx, |m| m.spectrum.past(9.9).1) <= -80.0, "nothing is known from before it was opened");
         let past = cx.debug_bounds("analyzer-spectrogram").unwrap();
         let at = past.origin + point(past.size.width * 0.75, past.size.height * 0.25);
@@ -1913,6 +1914,7 @@ mod tests {
         cx.simulate_mouse_move(graph.origin - point(px(5.), px(5.)), None, Modifiers::none());
         assert_eq!(read(&view, cx, |m| m.spectrum.pointer()), None);
         // a stopped picture stays, and goes on
+        wait(cx, "tone", &|m| m.spectrum.loudest().is_some());
         click(cx, "analyzer-freeze");
         view.update(cx, |m, _| m.controls().inputs[0].level.mute.store(true, Relaxed));
         wait(cx, "silence", &|m| m.meters[0][0] <= Level::MIN_DB);

@@ -11,5 +11,12 @@ edition = "2024"
 license = "GPL-3.0-only"
 publish = false
 
+# The tests mix in real time and draw meanwhile, which computers with few processor cores can't do without this. It leaves
+# the checks of debug builds on.
+[profile.dev.package]
+busmix-engine.opt-level = 2
+gpui.opt-level = 2
+image.opt-level = 2
+
 [profile.release]
 debug = 1
