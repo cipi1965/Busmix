@@ -19,9 +19,9 @@ const VENDOR: u16 = 0x1209;
 /// pid.codes' ID for private tests: a release needs its own
 const PRODUCT: u16 = 0x0001;
 
-fn serial(id: &str) -> String {
-    // Windows remembers a device's kind by it
-    format!("{id}-line")
+/// Windows remembers a device's kind by it, and whether it has a volume.
+fn serial(id: &str, volume: bool) -> String {
+    format!("{id}-{}", if volume { "volume" } else { "line" })
 }
 
 /// Whether one of ours, by the path of its USB interface, e.g. `USB\VID_1209&PID_0001&MI_00\7&...`
@@ -29,10 +29,22 @@ pub fn is_own(path: &str) -> bool {
     path.to_ascii_uppercase().contains(&format!("VID_{VENDOR:04X}&PID_{PRODUCT:04X}"))
 }
 
+fn is_called(endpoint: &wasapi::Endpoint, id: &str, volume: bool) -> bool {
+    // Windows' own spelling of the USB device's path is in capitals
+    endpoint.usb_device.to_ascii_uppercase().ends_with(&format!("\\{}", serial(id, volume)).to_ascii_uppercase())
+}
+
 /// Whether an endpoint is the one of a device with this ID.
 pub fn belongs(endpoint: &wasapi::Endpoint, id: &str) -> bool {
-    // Windows' own spelling of the USB device's path is in capitals
-    endpoint.usb_device.to_ascii_uppercase().ends_with(&format!("\\{}", serial(id)).to_ascii_uppercase())
+    [false, true].iter().any(|volume| is_called(endpoint, id, *volume))
+}
+
+/// The ID of the output with a volume that applications see, if it's there. The one without is about to go.
+pub fn output_of(cable: &str) -> Option<String> {
+    wasapi::own_endpoints().ok()?.into_iter().find(|e| is_called(e, cable, true)).map(|e| e.id)
+}
+pub fn is_own_output(id: &str) -> bool {
+    wasapi::own_endpoints().is_ok_and(|all| all.iter().any(|e| e.id == id))
 }
 
 pub fn installed() -> bool {
@@ -191,15 +203,14 @@ impl Drop for Attached {
     }
 }
 
-fn config(id: &str, microphone: bool, shape: Shape) -> Uac2Config {
+fn config(id: &str, microphone: bool, volume: bool, shape: Shape) -> Uac2Config {
     let channels = shape.channels as u16;
     Uac2Config {
         vendor_id: VENDOR,
         product_id: PRODUCT,
         bcd_device: 0x0100,
         manufacturer: "Busmix".into(),
-        // Windows remembers a device's kind by it
-        serial: serial(id),
+        serial: serial(id, volume),
         // Windows shows it in brackets after the name, and never changes it
         product: "Busmix".into(),
         sample_rate: shape.rate,
@@ -208,11 +219,12 @@ fn config(id: &str, microphone: bool, shape: Shape) -> Uac2Config {
         playback_name: None,
         capture_name: None,
         capture_connector: false,
-        playback_volume: false,
+        // Windows leaves it to us then. The mixer follows what Windows shows.
+        playback_volume: volume,
     }
 }
 
-fn open(id: &str, microphone: bool, shape: Shape, callback: Callback) -> Result<Stream> {
+fn open(id: &str, microphone: bool, volume: bool, shape: Shape, callback: Callback) -> Result<Stream> {
     let exe = usbip_exe::find().ok_or("usbip-win2 isn't installed")?;
     let last = removed().get(id).copied();
     if let Some(left) = last.and_then(|t| PAUSE.checked_sub(t.elapsed())) {
@@ -228,7 +240,7 @@ fn open(id: &str, microphone: bool, shape: Shape, callback: Callback) -> Result<
     // never the same again, so that nothing left of an earlier device is in the way
     static COUNT: AtomicU32 = AtomicU32::new(1);
     let bus_id = format!("1-{}", COUNT.fetch_add(1, Relaxed));
-    server.add(&bus_id, Arc::new(Line(Uac2Device::new(config(id, microphone, shape), streams)?)));
+    server.add(&bus_id, Arc::new(Line(Uac2Device::new(config(id, microphone, volume, shape), streams)?)));
     let port = usbip::attach(&exe, server.port(), &bus_id).inspect_err(|_| server.remove(&bus_id))?;
     let attached = Attached { exe, port, bus_id, id: id.into() };
     // Windows transfers audio only while an application uses the device
@@ -243,17 +255,18 @@ pub fn open_virtual_microphone(
     make: impl FnOnce(Shape) -> OutputFn,
 ) -> Result<Stream> {
     let shape = Shape::new(sound.rate, channels);
-    open(id, true, shape, Callback::Output(make(shape)))
+    open(id, true, false, shape, Callback::Output(make(shape)))
 }
 /// Gets what applications play to one of our virtual outputs.
 pub fn open_virtual_output(
     id: &str,
     channels: usize,
+    volume: bool,
     sound: Sound,
     make: impl FnOnce(Shape) -> InputFn,
 ) -> Result<Stream> {
     let shape = Shape::new(sound.rate, channels);
-    open(id, false, shape, Callback::Input(make(shape)))
+    open(id, false, volume, shape, Callback::Input(make(shape)))
 }
 
 #[cfg(test)]
@@ -262,11 +275,12 @@ mod tests {
 
     #[test]
     fn terminals_become_line_connectors_and_nothing_else_changes() {
-        for (microphone, channels) in [(true, 2), (false, 2), (true, 8), (false, 6)] {
+        let all = [(true, false, 2), (false, false, 2), (true, false, 8), (false, false, 6), (false, true, 2)];
+        for (microphone, volume, channels) in all {
             let shape = Shape::new(96_000, channels);
             let callback = Mutex::new((Callback::Input(Box::new(|_, _| ())), scratch(shape.pairs())));
             let streams = Streams { callback, pairs: shape.pairs(), activity: Default::default() };
-            let config = config("test", microphone, shape);
+            let config = config("test", microphone, volume, shape);
             let device = Uac2Device::new(config, streams).unwrap();
             let before = device.configuration_descriptor();
             let after = Line(device).configuration_descriptor();

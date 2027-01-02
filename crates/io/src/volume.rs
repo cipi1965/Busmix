@@ -33,10 +33,10 @@ pub(crate) trait Turns {
 pub(crate) const NONE: &str = "It has none";
 
 /// How often it's looked at
-const OFTEN: Duration = Duration::from_millis(40);
+pub(crate) const OFTEN: Duration = Duration::from_millis(40);
 const SELDOM: Duration = Duration::from_millis(200);
 /// When to look for a device again that can't be turned
-const AGAIN: Duration = Duration::from_secs(2);
+pub(crate) const AGAIN: Duration = Duration::from_secs(2);
 /// Devices take a moment, and have steps: what they show so soon after a change of ours is no one else's
 const OURS: Duration = Duration::from_millis(500);
 /// Smaller changes are none
@@ -49,8 +49,10 @@ fn fader(volume: f32, floor: f32) -> f32 {
     if volume <= floor + SAME { Level::MIN_DB } else { volume.clamp(Level::MIN_DB, 0.0) }
 }
 
-struct Follow<D> {
+pub(crate) struct Follow<D> {
     dial: D,
+    /// The device only shows a volume, and the engine does all of it
+    shown: bool,
     floor: f32,
     /// What the fader and the device were when they agreed
     fader: f32,
@@ -61,18 +63,27 @@ struct Follow<D> {
 
 impl<D: Turns> Follow<D> {
     /// The device keeps its volume, and the fader what's above it.
-    fn new(dial: D, level: &Level) -> Option<Self> {
+    pub fn new(dial: D, level: &Level) -> Option<Self> {
         let (now, floor) = (dial.read()?, dial.floor());
         let boost = level.db().max(0.0);
         level.set_device(Some(now.db));
         level.set_db(if now.db < -SAME { fader(now.db, floor) } else { boost });
         now.muted.iter().for_each(|m| level.mute.store(*m, Relaxed));
         let muted = level.mute.load(Relaxed);
-        Some(Self { dial, floor, fader: level.db(), device: now.db, muted, changed: None })
+        Some(Self { dial, shown: false, floor, fader: level.db(), device: now.db, muted, changed: None })
+    }
+
+    /// For one of ours, which only shows a volume: it gets the fader's.
+    pub fn show(dial: D, level: &Level, now: Instant) -> Option<Self> {
+        let (floor, fader, muted) = (dial.floor(), level.db(), level.mute.load(Relaxed));
+        dial.set(fader.clamp(floor, 0.0));
+        dial.mute(muted);
+        let device = dial.read()?.db;
+        Some(Self { dial, shown: true, floor, fader, device, muted, changed: Some(now) })
     }
 
     /// The device's volume in percent. None if it's gone.
-    fn step(&mut self, level: &Level, now: Instant) -> Option<u32> {
+    pub fn step(&mut self, level: &Level, now: Instant) -> Option<u32> {
         let device = |fader: f32| fader.clamp(self.floor, 0.0);
         let wanted = level.db();
         let turn = (wanted != self.fader && device(wanted) != device(self.fader)).then(|| device(wanted));
@@ -86,7 +97,9 @@ impl<D: Turns> Follow<D> {
             self.changed = Some(now);
         }
         let found = self.dial.read()?;
-        level.set_device(Some(found.db));
+        if !self.shown {
+            level.set_device(Some(found.db));
+        }
         if self.changed.is_none_or(|c| now.duration_since(c) > OURS) {
             if (found.db - self.device).abs() > SAME {
                 level.set_db(fader(found.db, self.floor));
@@ -283,6 +296,30 @@ mod tests {
         device.db.set(-40.0);
         step(&mut follow);
         assert_eq!(level.db(), Level::MIN_DB);
+    }
+
+    #[test]
+    fn one_of_ours_only_shows_the_volume() {
+        let device = device(0.0);
+        let level = Level::default();
+        level.set_db(-20.0);
+        level.mute.store(true, Relaxed);
+        let mut now = Instant::now();
+        let mut follow = Follow::show(&device, &level, now).unwrap();
+        assert!(device.db.get() == -20.0 && device.muted.get() && close(level.db(), -20.0));
+        let mut step = |follow: &mut Follow<&Fake>| {
+            now += Duration::from_millis(600);
+            follow.step(&level, now);
+        };
+        device.db.set(-30.0);
+        device.muted.set(false);
+        step(&mut follow);
+        assert!(close(level.db(), -30.0) && !level.mute.load(Relaxed));
+        assert!(close(level.device_db(), 0.0), "the engine does it all");
+        // louder than can be shown
+        level.set_db(6.0);
+        (0..2).for_each(|_| step(&mut follow));
+        assert!(device.db.get() == 0.0 && close(level.db(), 6.0));
     }
 
     #[test]

@@ -340,6 +340,10 @@ pub struct Input {
 }
 
 impl Input {
+    /// Whether applications see it as an output
+    fn is_output(&self) -> bool {
+        self.sources.iter().any(|s| s.from == From::Output)
+    }
     /// One without sources that goes nowhere yet
     pub fn new(id: String, name: String) -> Self {
         Self {
@@ -614,6 +618,10 @@ pub struct Config {
     /// The ID of the microphone for all applications that don't record a bus, while some do (Mac). Without it, it's the
     /// default input.
     pub microphone: Option<String>,
+    /// The ID of the input whose virtual output is kept as the system's default output
+    pub output: Option<String>,
+    /// The ID of the bus that the system's volume buttons control meanwhile. Without it, it's the main output.
+    pub volume_buttons: Option<String>,
     pub inputs: Vec<Input>,
     /// Without that one, the first with a connected device is the clock
     pub buses: Vec<Bus>,
@@ -669,25 +677,32 @@ struct FileSound {
     main: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     microphone: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    volume_buttons: Option<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     devices: BTreeMap<String, u32>,
 }
 impl Default for FileSound {
     fn default() -> Self {
         let Sound { rate, buffer } = Sound::default();
-        Self { rate, buffer, main: None, microphone: None, devices: BTreeMap::new() }
+        let devices = BTreeMap::new();
+        Self { rate, buffer, main: None, microphone: None, output: None, volume_buttons: None, devices }
     }
 }
 
 impl std::convert::From<File> for Config {
     fn from(File { sound, vban, faders, inputs, buses, scenes, controls, midi }: File) -> Self {
-        let FileSound { rate, buffer, main, microphone, devices } = sound;
+        let FileSound { rate, buffer, main, microphone, output, volume_buttons, devices } = sound;
         let sound = Sound { rate, buffer };
         Self {
             sound,
             buffers: devices,
             main,
             microphone,
+            output,
+            volume_buttons,
             inputs,
             buses,
             vban_port: vban,
@@ -700,9 +715,10 @@ impl std::convert::From<File> for Config {
 }
 impl std::convert::From<Config> for File {
     fn from(config: Config) -> Self {
-        let Config { sound, buffers, main, microphone, inputs, buses, vban_port, faders, scenes, controls, midi } =
-            config;
-        let sound = FileSound { rate: sound.rate, buffer: sound.buffer, main, microphone, devices: buffers };
+        let Config { sound, buffers, main, microphone, output, volume_buttons, .. } = config;
+        let Config { inputs, buses, vban_port, faders, scenes, controls, midi, .. } = config;
+        let Sound { rate, buffer } = sound;
+        let sound = FileSound { rate, buffer, main, microphone, output, volume_buttons, devices: buffers };
         Self { sound, vban: vban_port, faders, inputs, buses, scenes, controls, midi }
     }
 }
@@ -749,6 +765,8 @@ impl Config {
         let buses: HashSet<String> = self.buses.iter().map(|b| b.id.clone()).collect();
         let physical = |id: &String| self.buses.iter().any(|b| b.id == *id && b.device.is_some());
         self.main = self.main.take().filter(physical);
+        self.output = self.output.take().filter(|id| self.inputs.iter().any(|i| i.id == *id && i.is_output()));
+        self.volume_buttons = self.volume_buttons.take().filter(|id| buses.contains(id));
         macro_rules! ways {
             ($strip:ident) => {
                 $strip.to.retain(|id| buses.contains(id));
@@ -827,6 +845,18 @@ impl Config {
             && !self.buses.iter().any(|b| b.id == *main && b.device.is_some())
         {
             return Err(format!("the main output can't be {main}: there is no bus with that ID and a device"));
+        }
+        if let Some(output) = &self.output
+            && !self.inputs.iter().any(|i| i.id == *output && i.is_output())
+        {
+            return Err(format!(
+                "the system's output can't be {output}: there is no input with that ID that shows as one"
+            ));
+        }
+        if let Some(bus) = &self.volume_buttons
+            && !self.buses.iter().any(|b| b.id == *bus)
+        {
+            return Err(format!("the volume buttons can't control {bus}: there is no bus with that ID"));
         }
         for plugins in self.inputs.iter().map(|i| &i.plugins).chain(self.buses.iter().map(|b| &b.plugins)) {
             if plugins.len() > PLUGINS {

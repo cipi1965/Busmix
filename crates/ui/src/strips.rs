@@ -6,6 +6,7 @@ use crate::hearing::{self, HEARS};
 use crate::look::*;
 use crate::mixer::{Fader, Held, List, Menu, Mixer, is_waiting, position, route_position};
 use crate::order::Kind;
+use crate::output;
 use crate::typing::{Value, level_text, over};
 use busmix_io::engine::Level;
 use busmix_io::{From, Goes, SourcePlace, Strip, fader_position};
@@ -758,6 +759,10 @@ impl Mixer {
                 let rows = found.map(|(devices, _)| hearing::microphones(chosen, devices, usual));
                 ("Microphone for all other applications", rows, 340.)
             }
+            List::SystemOutput => ("Sound goes to", Some(output::inputs(&self.layout)), 340.),
+            List::VolumeButtons => {
+                ("Volume buttons control", Some(output::volumes(&self.layout, self.status.master)), 340.)
+            }
             List::Sources(input) => {
                 let rows = found.map(|(devices, apps)| choices::sources(&self.layout, input, devices, apps, label));
                 ("Sources", rows, DEVICES_WIDTH)
@@ -1018,7 +1023,8 @@ impl Mixer {
             this.open_menu(list, window, cx);
         };
         // the settings lead to another list in their place
-        let here = |m: &&Menu| m.list == list || (m.list, list) == (List::OtherMicrophone, List::Settings);
+        let under = |l: List| matches!(l, List::OtherMicrophone | List::SystemOutput | List::VolumeButtons);
+        let here = |m: &&Menu| m.list == list || list == List::Settings && under(m.list);
         let shown = self.menu.as_ref().filter(here).map(|menu| match menu.list {
             List::Remote => self.remote_panel(&menu.focus, cx),
             List::Settings => self.settings_panel(&menu.focus, cx),
@@ -1209,7 +1215,8 @@ impl Render for Mixer {
         let press = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| this.open_menu(new, window, cx);
         kinds[1].push(self.add("add-virtual", "bus", "Add virtual bus or recorder", Some(new), press, cx));
         let [physical, virtual_] = kinds;
-        self.width = f32::from(window.viewport_size().width);
+        let size = window.viewport_size();
+        (self.width, self.height) = (size.width.into(), size.height.into());
         let left = self.split_at();
         self.actions(div().id("mixer"), cx)
             .role(Role::Application)

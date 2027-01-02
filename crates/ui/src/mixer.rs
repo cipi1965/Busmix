@@ -171,6 +171,10 @@ pub enum List {
     Main,
     /// The microphones for applications that have no bus
     OtherMicrophone,
+    /// The inputs that the system's sound can go to
+    SystemOutput,
+    /// The buses that the system's volume buttons can control
+    VolumeButtons,
     /// Who may set the mixer from elsewhere
     Remote,
     /// Opening with the computer, and closing
@@ -316,6 +320,8 @@ pub struct Mixer {
     /// The name of the microphone for applications that have no bus, when the settings were opened
     pub other_microphone: String,
     #[cfg(any(test, feature = "pictures"))]
+    pub pretend_lost: bool,
+    #[cfg(any(test, feature = "pictures"))]
     pub pretend_listeners: Option<Vec<Listener>>,
     /// The value that's being typed
     pub typing: Option<Typing>,
@@ -354,6 +360,7 @@ pub struct Mixer {
     pub sides: [ScrollHandle; 2],
     /// How wide its window is inside
     pub width: f32,
+    pub height: f32,
     /// Its window, as long as there is one
     pub window: Option<AnyWindowHandle>,
     /// Where it is, or was
@@ -482,6 +489,8 @@ impl Mixer {
             app_names: BTreeMap::new(),
             other_microphone: String::new(),
             #[cfg(any(test, feature = "pictures"))]
+            pretend_lost: false,
+            #[cfg(any(test, feature = "pictures"))]
             pretend_listeners: None,
             typing: None,
             moving: None,
@@ -505,6 +514,7 @@ impl Mixer {
             timing: Timing::new(timed),
             sides: [ScrollHandle::new(), ScrollHandle::new()],
             width: 1256.0,
+            height: 720.0,
             window: None,
             bounds: None,
         }
@@ -586,6 +596,8 @@ impl Mixer {
             list,
             List::Sound
                 | List::Main
+                | List::SystemOutput
+                | List::VolumeButtons
                 | List::Remote
                 | List::Settings
                 | List::Scenes
@@ -832,6 +844,19 @@ impl Mixer {
         if let Act::OtherMicrophone(id) = act {
             self.session.set_microphone(id);
             self.open_menu(List::Settings, window, cx);
+            return;
+        }
+        if let Act::Keep(input) = act {
+            self.keep_at(input);
+            let problem = self.problem.take();
+            self.open_menu(List::Settings, window, cx);
+            self.problem = problem;
+            return;
+        }
+        if let Act::VolumeButtons(bus) = act {
+            let chosen = self.session.set_volume_buttons(bus);
+            self.open_menu(List::Settings, window, cx);
+            self.problem = chosen.err();
             return;
         }
         if act == Act::Settings {
@@ -1775,6 +1800,50 @@ mod tests {
             assert_eq!((read(&view, cx, |m| m.login.choices), kept), (wanted, wanted));
         }
         std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "GPUI knows where things are only in debug builds")]
+    fn the_system_is_kept_at_an_output(cx: &mut TestAppContext) {
+        let (view, cx) = open(None, cx);
+        click(cx, "settings");
+        assert!(cx.debug_bounds("output-input").is_none());
+        // without an input for it, there's a new one
+        click(cx, "output-on");
+        let now = config(&view, cx);
+        let new = now.inputs.last().unwrap();
+        assert_eq!((now.inputs.len(), new.name.as_str(), now.output.as_ref()), (2, "System audio", Some(&new.id)));
+        assert_eq!((new.sources.len(), new.to.as_slice()), (1, &["out".to_owned()][..]));
+        // what the volume buttons control
+        click(cx, "output-volume");
+        click(cx, "choice-Second");
+        assert_eq!(config(&view, cx).volume_buttons.as_deref(), Some("b"));
+        click(cx, "output-volume");
+        click(cx, "choice-Main output");
+        assert_eq!(config(&view, cx).volume_buttons, None);
+        // another one
+        click(cx, "output-input");
+        click(cx, "choice-New virtual input");
+        let two = config(&view, cx);
+        assert_eq!((two.inputs.len(), two.output.as_ref()), (3, Some(&two.inputs[2].id)));
+        click(cx, "output-input");
+        click(cx, "choice-System audio");
+        assert_eq!(config(&view, cx).output, now.output);
+        // off, and on again with what's there
+        click(cx, "output-on");
+        assert_eq!(config(&view, cx).output, None);
+        click(cx, "output-on");
+        assert_eq!((config(&view, cx).output, config(&view, cx).inputs.len()), (now.output, 3));
+        // each choice is a step
+        for (output, inputs) in [(None, 3), (Some(1), 3), (Some(2), 3), (Some(1), 2)] {
+            view.update(cx, |m, _| m.session.undo().unwrap());
+            let is = config(&view, cx);
+            assert_eq!((is.inputs.len(), is.output), (inputs, output.map(|o: usize| two.inputs[o].id.clone())));
+        }
+        // a window without room for all of it
+        cx.simulate_resize(size(px(1500.), px(400.)));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("settings-panel").is_none_or(|b| b.size.height <= px(384.)));
     }
 
     #[gpui::test]

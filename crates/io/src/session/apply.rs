@@ -135,6 +135,9 @@ impl Session {
         let (now, layout) = (self.config(), self.layout());
         let bus = |id: &String| layout.buses.iter().find(|b| b.id == *id).map(|b| b.index);
         tried(self.set_main(wanted.main.as_ref().and_then(bus)));
+        let input = |id: &String| layout.inputs.iter().find(|i| i.id == *id).map(|i| i.index);
+        tried(self.keep_output(wanted.output.as_ref().and_then(input)));
+        tried(self.set_volume_buttons(wanted.volume_buttons.as_ref().and_then(bus)));
         // a way that ends may be in the way of one that begins
         for begins in [false, true] {
             for (wanted, now) in wanted.buses.iter().filter_map(|w| Some((w, now.buses.iter().find(|n| n.id == w.id)?)))

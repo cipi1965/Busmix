@@ -227,6 +227,10 @@ const POLICY_CONFIG: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2b
 pub fn default_endpoint(flow: EDataFlow, role: ERole) -> Option<String> {
     id(&unsafe { enumerator().ok()?.GetDefaultAudioEndpoint(flow, role) }.ok()?)
 }
+pub fn is_there(id: &str) -> bool {
+    let device = enumerator().and_then(|e| unsafe { e.GetDevice(&HSTRING::from(id)) }.map_err(at("GetDevice")));
+    device.is_ok_and(|d| unsafe { d.GetState() } == Ok(DEVICE_STATE_ACTIVE))
+}
 /// Of its kind, which the device itself says
 pub fn set_default_endpoint(id: &str, role: ERole) -> Result<()> {
     com();

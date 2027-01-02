@@ -75,6 +75,10 @@ pub fn draw(folder: &Path) -> busmix_io::Result<()> {
         ("sound", Some(List::Sound)),
         ("settings", Some(List::Settings)),
         ("other-microphone", Some(List::OtherMicrophone)),
+        ("output", Some(List::Settings)),
+        ("output-lost", Some(List::Settings)),
+        ("output-input", Some(List::SystemOutput)),
+        ("output-volume", Some(List::VolumeButtons)),
         ("update", Some(List::Settings)),
         ("device-volume", Some(List::Strip(Fader::Bus(0)))),
         ("buffer", Some(List::Sound)),
@@ -203,6 +207,15 @@ pub fn draw(folder: &Path) -> busmix_io::Result<()> {
                 if name == "settings" && login::state() == Some(login::State::Off) {
                     login::toggle();
                     mixer.login.found(login::state());
+                }
+                mixer.pretend_lost = name == "output-lost";
+                if name == "output" && mixer.layout.kept_output().is_none() {
+                    mixer.keep_at(None);
+                }
+                if name == "update" && mixer.layout.kept_output().is_some() {
+                    let _ = mixer.session.keep_output(None);
+                    let added = mixer.session.layout().inputs.last().map(|i| i.index);
+                    added.into_iter().for_each(|i| mixer.session.remove_input(i));
                 }
                 updates::system::pretend((name == "update").then_some("0.14.0"));
                 mixer.updates = updates::state();

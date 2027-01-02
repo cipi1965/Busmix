@@ -151,6 +151,8 @@ fn describe(edits: &[Edit], before: &Config, after: &Config) -> String {
         }
         ["sound", "main", ..] => "Main output".into(),
         ["sound", "microphone", ..] => "Microphone for all other applications".into(),
+        ["sound", "output", ..] => "Keep Busmix as the output".into(),
+        ["sound", "volume_buttons", ..] => "Volume buttons".into(),
         ["sound", ..] => "Sample rate and buffer".into(),
         ["faders", ..] => "Range of faders".into(),
         ["vban", ..] => "Port for VBAN".into(),

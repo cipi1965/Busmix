@@ -70,6 +70,22 @@ A physical bus's fader can also be its device's volume ("Fader sets the device's
 system's volume and mute move the fader as well. When it's first asked, the device is turned down by 3 dB for a moment, as
 some, like NDI's on the Mac, only claim to have a volume. ASIO devices have none.
 
+## Busmix as the system's output
+
+"Keep Busmix as the output" in Settings makes one of the mixer's virtual outputs the default output of the Mac or of
+Windows, so that all sound comes through the mixer (`output = "<ID of an input that shows as an output>"` under `[sound]`
+in the file). If there's no such input, turning it on adds "System audio". When you connect a device or choose one in the
+system's sound menu, Busmix takes the default back, and buses set to "Default output" play on that device. Buses with a
+device of their own stay there. Applications with their own choice of output keep it, and so do the Mac's alert sounds.
+Music may still pause for a moment as a device is connected: the system changes the output first.
+
+Meanwhile the volume buttons, and the system's volume, are the fader of the bus chosen at "Volume buttons control"
+(`volume_buttons = "<bus ID>"`, or the main output without it). 0 dB is 100 %, and a fader above that shows as 100 % too.
+Muting mutes the bus.
+
+Turning it off or quitting Busmix gives the system the last real output back. If another program changes the output all
+the time, Busmix gives up and says so there. On a Mac this needs the Busmix driver of this version.
+
 ## Applications that record a bus
 
 "+ Add application" at the bottom of a virtual bus makes an application record that bus instead of the microphone,

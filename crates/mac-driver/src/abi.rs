@@ -177,9 +177,9 @@ unsafe extern "C" fn add_device_client(_: Driver, device: u32, info: *const Clie
 }
 unsafe extern "C" fn remove_device_client(_: Driver, device: u32, info: *const ClientInfo) -> i32 {
     let Some(info) = (unsafe { info.as_ref() }) else { return ILLEGAL };
-    let shared = objects::is_shared(device);
+    let owned = objects::needs_owner(device);
     let known = objects::remove_client(device, info.id);
-    if shared {
+    if owned {
         host::ended(info.process);
     }
     status(known)
@@ -274,6 +274,8 @@ unsafe extern "C" fn get_property_data(
         Err(e) => return e,
     };
     let size = size as usize;
+    let asked = || if size < 4 { 0.0 } else { unsafe { out.cast::<f32>().read_unaligned() } };
+    let value = objects::converted(object, unsafe { (*address).mSelector }, asked).unwrap_or(value);
     let written = match value {
         Value::Text(text) => {
             if size < size_of::<*const CFString>() {
@@ -298,7 +300,7 @@ unsafe extern "C" fn get_property_data(
     0
 }
 
-/// Besides the list of cables, which sets the rate too: a device has one rate and one format, so setting succeeds only for what is already set.
+/// Besides the list of cables, which sets the rate too, and volumes: a device has one rate and one format, so setting succeeds only for what is already set.
 unsafe extern "C" fn set_property_data(
     _: Driver,
     object: u32,
@@ -338,6 +340,10 @@ unsafe extern "C" fn set_property_data(
         return kAudioHardwareBadPropertySizeError;
     }
     let wanted = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), bytes.len()) };
+    if let Some(changed) = wanted.try_into().ok().and_then(|to| objects::set_control(object, selector, to)) {
+        host::control_changed(object, changed);
+        return 0;
+    }
     if objects::accepts(selector, &bytes, wanted) { 0 } else { kAudioDeviceUnsupportedFormatError }
 }
 

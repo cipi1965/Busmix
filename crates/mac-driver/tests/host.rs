@@ -833,3 +833,78 @@ fn changes_during_audio_are_safe() {
         assert!(n > 100, "{n} changes");
     });
 }
+
+#[test]
+fn an_output_can_have_a_volume() {
+    let _lease = lease();
+    let (d, i) = driver();
+    let list = |word: &str| format!("mic\tb1\tCall mic\n{word}\tin1\tMusic\t4\n");
+    assert_eq!(set_text_as(4321, &list("out")), 0);
+    let music = device("busmix:in1");
+    let controls = |id: u32| values::<u32>(id, kAudioObjectPropertyControlList, GLOBAL);
+    assert!(controls(music).is_empty());
+    // the device stays as it gets one
+    assert_eq!(set_text_as(4321, &list("vol")), 0);
+    assert_eq!((device("busmix:in1"), string(1, LIST)), (music, list("vol")));
+    told("the controls", |t| t.contains(&(music, kAudioObjectPropertyControlList)));
+    stored(&list("out"));
+    let all = controls(music);
+    let [volume, mute] = all[..] else { panic!("{all:?}") };
+    assert!(controls(device("busmix:in1:mixer")).is_empty() && controls(device("busmix:b1")).is_empty());
+    assert_eq!(values::<u32>(music, kAudioObjectPropertyOwnedObjects, OUTPUT), [music + 1, volume, mute]);
+    assert_eq!(value::<u32>(volume, kAudioObjectPropertyClass), kAudioVolumeControlClassID);
+    assert_eq!(value::<u32>(mute, kAudioObjectPropertyClass), kAudioMuteControlClassID);
+    for id in [volume, mute] {
+        assert_eq!(value::<u32>(id, kAudioObjectPropertyOwner), music);
+        assert_eq!(value::<u32>(id, kAudioControlPropertyScope), OUTPUT);
+        assert_eq!(value::<u32>(id, kAudioControlPropertyElement), 0);
+    }
+
+    let set = |id: u32, selector: u32, to: [u8; 4]| {
+        let (a, mut can) = (address(selector, GLOBAL), 0);
+        assert_eq!(unsafe { (i.is_property_settable)(d, id, 0, &a, &mut can) }, 0);
+        assert_eq!(can, 1);
+        assert_eq!(unsafe { (i.set_property_data)(d, id, 0, &a, 0, null(), 4, to.as_ptr().cast()) }, 0);
+    };
+    let [scalar, db] = [kAudioLevelControlPropertyScalarValue, kAudioLevelControlPropertyDecibelValue];
+    let now = || (value::<f32>(volume, scalar), value::<f32>(volume, db));
+    let range: AudioValueRange = value(volume, kAudioLevelControlPropertyDecibelRange);
+    assert_eq!((range.mMinimum, range.mMaximum, now()), (-60.0, 0.0, (1.0, 0.0)));
+    let clear = || TOLD.lock().unwrap().clear();
+    clear();
+    set(volume, scalar, 0.25f32.to_ne_bytes());
+    assert_eq!(now(), (0.25, -30.0));
+    told("the volume", |t| t.contains(&(volume, scalar)) && t.contains(&(volume, db)));
+    for (to, is) in [(-60.0, (0.0, -60.0)), (-99.0, (0.0, -60.0)), (7.0, (1.0, 0.0)), (f32::NAN, (0.0, -60.0))] {
+        set(volume, db, f32::to_ne_bytes(to));
+        assert_eq!(now(), is);
+    }
+    set(mute, kAudioBooleanControlPropertyValue, 1u32.to_ne_bytes());
+    assert_eq!(value::<u32>(mute, kAudioBooleanControlPropertyValue), 1);
+    told("the mute", |t| t.contains(&(mute, kAudioBooleanControlPropertyValue)));
+    let convert = |selector: u32, from: f32| {
+        let (a, mut x, mut used) = (address(selector, GLOBAL), from, 0);
+        let e = unsafe { (i.get_property_data)(d, volume, 0, &a, 0, null(), 4, &mut used, (&raw mut x).cast()) };
+        assert_eq!((e, used), (0, 4));
+        x
+    };
+    assert_eq!(convert(kAudioLevelControlPropertyConvertScalarToDecibels, 0.25), -30.0);
+    assert_eq!(convert(kAudioLevelControlPropertyConvertDecibelsToScalar, -30.0), 0.25);
+
+    // what's played isn't changed here
+    let mut block = vec![[0.5; 2]; 64 * 2];
+    assert_eq!(wide_io(music, WRITE, 7e6, 2, &mut block), 0);
+    let mut heard = vec![[9.0; 2]; 64 * 2];
+    assert_eq!(wide_io(device("busmix:in1:mixer"), READ, 7e6, 2, &mut heard), 0);
+    assert_eq!(heard, block);
+
+    // it can lose it, and goes with the program that wanted it
+    assert_eq!(set_text_as(4321, &list("out")), 0);
+    assert_eq!(device("busmix:in1"), music);
+    assert_eq!(read(volume, scalar, GLOBAL), Err(kAudioHardwareBadObjectError));
+    assert_eq!(set_text_as(4321, &list("vol")), 0);
+    let info = ClientInfo { id: 5, process: 4321, native_endian: 1, bundle: null() };
+    assert_eq!(unsafe { (i.add_device_client)(d, music, &info) }, 0);
+    assert_eq!(unsafe { (i.remove_device_client)(d, music, &info) }, 0);
+    assert_eq!(string(1, LIST), "mic\tb1\tCall mic\n");
+}

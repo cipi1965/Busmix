@@ -41,27 +41,40 @@ pub unsafe fn start(host: *const Host) {
     }
 }
 
-/// Changes, and what to store after each
-type News = mpsc::Sender<(Changes, String)>;
+enum News {
+    /// Changes of the list, and what to store after them
+    List(Changes, String),
+    /// A control, and which of its properties changed
+    Control(AudioObjectID, &'static [u32]),
+}
+static NEWS: Mutex<Option<mpsc::Sender<News>>> = Mutex::new(None);
 
 pub fn set(setup: Setup) {
-    static NEWS: Mutex<Option<News>> = Mutex::new(None);
     let mut news = NEWS.lock().unwrap_or_else(|e| e.into_inner());
     let changes = objects::set(setup);
-    if changes == Changes::default() {
-        return;
+    if changes != Changes::default() {
+        send(&mut news, News::List(changes, objects::lasting_text()));
     }
+}
+pub fn control_changed(control: AudioObjectID, what: &'static [u32]) {
+    if !what.is_empty() {
+        send(&mut NEWS.lock().unwrap_or_else(|e| e.into_inner()), News::Control(control, what));
+    }
+}
+
+fn send(news: &mut Option<mpsc::Sender<News>>, new: News) {
     // Core Audio may be holding a lock while it sets a property, and telling it may need the same one. One thread
     // does it all, so that what's stored last is what was set last.
     let news = news.get_or_insert_with(|| {
-        let (news, all) = mpsc::channel::<(Changes, String)>();
-        std::thread::spawn(move || all.iter().for_each(|(changes, list)| tell(changes, &list)));
+        let (news, all) = mpsc::channel();
+        std::thread::spawn(move || all.iter().for_each(tell));
         news
     });
-    let _ = news.send((changes, objects::lasting_text()));
+    let _ = news.send(new);
 }
 
-/// The program that wants the shared microphone. Others would hear silence from it when that ends.
+/// The program that wants the shared microphone, or to follow a volume. When that ends, others would hear silence from
+/// the one, and nobody would hear what they play to the other.
 static OWNER: AtomicI32 = AtomicI32::new(0);
 
 pub fn set_owner(pid: i32) {
@@ -77,7 +90,7 @@ pub fn ended(pid: i32) {
     }
 }
 
-fn tell(changes: Changes, list: &str) {
+fn tell(news: News) {
     let host = HOST.load(Acquire).cast_const();
     let Some(interface) = (unsafe { host.as_ref() }) else { return };
     let changed = |object: u32, selectors: &[u32]| {
@@ -89,14 +102,21 @@ fn tell(changes: Changes, list: &str) {
         let addresses: Vec<_> = selectors.iter().map(address).collect();
         unsafe { (interface.properties_changed)(host, object, addresses.len() as u32, addresses.as_ptr()) };
     };
+    let (changes, list) = match news {
+        News::List(changes, list) => (changes, list),
+        News::Control(control, what) => return changed(control, what),
+    };
     if changes.devices {
         changed(objects::PLUG_IN, &[kAudioPlugInPropertyDeviceList, kAudioObjectPropertyOwnedObjects]);
     }
     for id in changes.renamed {
         changed(id, &[kAudioObjectPropertyName]);
     }
+    for id in changes.volumes {
+        changed(id, &[kAudioObjectPropertyControlList, kAudioObjectPropertyOwnedObjects]);
+    }
     changed(objects::PLUG_IN, &[objects::LIST]);
-    let (key, text) = (CFString::from_str(KEY), CFString::from_str(list));
+    let (key, text) = (CFString::from_str(KEY), CFString::from_str(&list));
     unsafe { (interface.write_to_storage)(host, &*key, (&raw const *text).cast()) };
     for (id, rate) in changes.rates {
         // it stops the device, calls `perform_configuration_change` and starts it again

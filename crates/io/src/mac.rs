@@ -815,6 +815,7 @@ pub fn watch(watcher: Watcher) {
 const NOT_INSTALLED: &str = "the Busmix driver isn't installed (see crates/mac-driver/install.sh)";
 const OLD_RATE: &str = "The virtual devices stay at 48 kHz until the new Busmix driver is installed";
 const OLD_CHANNELS: &str = "The virtual devices keep 2 channels until the new Busmix driver is installed";
+const OLD_VOLUME: &str = "The volume buttons can't control a bus until the new Busmix driver is installed";
 const OLD_GIVES: &str = "Applications can't be given a bus until the new Busmix driver is installed";
 /// The driver's property with the list of its devices
 const LIST: u32 = u32::from_be_bytes(*b"bmxl");
@@ -824,6 +825,34 @@ pub fn can_share(_app: &str) -> bool {
     false
 }
 
+/// The ID of the output that applications see, if it's there
+pub fn output_of(cable: &str) -> Option<String> {
+    let uid = format!("busmix:{cable}");
+    find(&uid).map(|_| uid)
+}
+pub fn is_own_output(id: &str) -> bool {
+    id.starts_with("busmix:")
+}
+/// There is only one. Alerts have another, which stays as it is.
+pub fn default_outputs() -> Vec<Option<String>> {
+    let now = get(SYSTEM, kAudioHardwarePropertyDefaultOutputDevice, GLOBAL);
+    vec![now.and_then(|d| text(d, kAudioDevicePropertyDeviceUID))]
+}
+pub fn set_default_output(_role: usize, id: &str) -> bool {
+    find(id).is_some_and(|d| set(SYSTEM, kAudioHardwarePropertyDefaultOutputDevice, GLOBAL, &d, 4) == 0)
+}
+/// Outputs stay without their volumes: with one, they'd go when this program ends.
+pub fn end_volumes() {
+    let _line = lock(&hear::LINE);
+    let Some(driver) = driver() else { return };
+    let Some(now) = text(driver, LIST) else { return };
+    let plain = |l: &str| l.strip_prefix("vol\t").map_or_else(|| l.to_owned(), |rest| format!("out\t{rest}"));
+    let without: String = now.split_inclusive('\n').map(plain).collect();
+    if without != now {
+        let _ = send(driver, &without);
+    }
+}
+
 /// Makes the driver have exactly these devices, all with this rate. Those that stay aren't interrupted, unless the
 /// rate changes. The answer is false if some take longer to appear or change.
 pub fn set_cables(cables: &[Cable], rate: u32) -> Result<bool> {
@@ -831,12 +860,13 @@ pub fn set_cables(cables: &[Cable], rate: u32) -> Result<bool> {
     let shared = lock(&hear::LINE);
     let usual = rate == Sound::default().rate;
     // what's as usual isn't said, as older drivers don't know that there's a choice
-    let text_for = |rated: bool, wide: bool, given: bool| {
+    let text_for = |rated: bool, wide: bool, given: bool, volume: bool| {
         let line = |c: &Cable| {
             let channels = if wide && c.channels != 2 { format!("\t{}", c.channels) } else { String::new() };
             let kind = match c.microphone {
                 true if c.hidden && given => "own",
                 true => "mic",
+                false if c.volume && volume => "vol",
                 false => "out",
             };
             format!("{kind}\t{}\t{}{channels}\n", c.id, c.name)
@@ -844,7 +874,7 @@ pub fn set_cables(cables: &[Cable], rate: u32) -> Result<bool> {
         let first = if rated && !usual { format!("rate\t{rate}\n") } else { String::new() };
         first + &cables.iter().map(line).collect::<String>() + if given { &shared } else { "" }
     };
-    let wanted = text_for(true, true, true);
+    let wanted = text_for(true, true, true, true);
     let now = text(driver, LIST).ok_or("the installed Busmix driver is too old (see crates/mac-driver/install.sh)")?;
     let ready = || {
         cables.iter().all(|c| {
@@ -862,8 +892,13 @@ pub fn set_cables(cables: &[Cable], rate: u32) -> Result<bool> {
     }
     if let Err(e) = send(driver, &wanted) {
         // an older driver: the devices themselves still work, and are converted
-        for (rated, wide, why) in [(true, true, OLD_GIVES), (true, false, OLD_CHANNELS), (false, false, OLD_RATE)] {
-            let less = text_for(rated, wide, false);
+        for (rated, wide, given, why) in [
+            (true, true, true, OLD_VOLUME),
+            (true, true, false, OLD_GIVES),
+            (true, false, false, OLD_CHANNELS),
+            (false, false, false, OLD_RATE),
+        ] {
+            let less = text_for(rated, wide, given, false);
             if less != wanted && (now == less || send(driver, &less).is_ok()) {
                 return Err(why.into());
             }
@@ -915,6 +950,7 @@ pub fn open_virtual_microphone(
 pub fn open_virtual_output(
     id: &str,
     _channels: usize,
+    _volume: bool,
     sound: Sound,
     make: impl FnOnce(Shape) -> InputFn,
 ) -> Result<Stream> {

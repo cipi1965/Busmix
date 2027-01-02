@@ -1,4 +1,4 @@
-use busmix_io::{Bus, Config, From, Input, Source, new_id};
+use busmix_io::{Bus, Config, From, Input, Session, Source, new_id};
 
 fn again(config: &Config) -> Config {
     Config::parse(&toml::to_string(config).unwrap()).unwrap()
@@ -34,6 +34,29 @@ fn mistakes_are_explained() {
     assert!(Config::parse(&(line.clone() + &bus("c", ""))).is_ok());
     assert!(error(&(line + &bus("c", "to = [\"a\"]"))).contains("comes back"));
     assert!(error(&bus("a", "to = [\"a\"]")).contains("comes back"));
+}
+
+#[test]
+fn the_system_can_be_kept_at_an_output() {
+    let strips = "[[input]]\nid = \"a\"\nname = \"A\"\nsource = [{ from = \"output\" }]\n\
+                  [[input]]\nid = \"b\"\nname = \"B\"\n[[bus]]\nid = \"c\"\nname = \"C\"\n";
+    let sound = |line: &str| Config::parse(&format!("[sound]\n{line}\n{strips}"));
+    let config = sound("output = \"a\"\nvolume_buttons = \"c\"").unwrap();
+    assert_eq!((config.output.as_deref(), config.volume_buttons.as_deref()), (Some("a"), Some("c")));
+    assert_eq!(again(&config), config);
+    assert!(sound("output = \"b\"").unwrap_err().contains("output can't be b"));
+    assert!(sound("volume_buttons = \"a\"").unwrap_err().contains("can't control a"));
+
+    let session = Session::start(&config, None).unwrap();
+    assert_eq!(session.config(), config);
+    let layout = session.layout();
+    assert!(session.keep_output(Some(layout.inputs[1].index)).is_err());
+    session.remove_bus(layout.buses[0].index);
+    session.remove_input(layout.inputs[0].index);
+    let now = session.config();
+    assert_eq!((now.output, now.volume_buttons), (None, None));
+    session.apply(&config, 0.0).unwrap();
+    assert_eq!(session.config(), config);
 }
 
 #[test]

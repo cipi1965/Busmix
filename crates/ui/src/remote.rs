@@ -16,6 +16,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const WIDTH: f32 = 340.0;
+/// Around a panel
+const MARGIN: f32 = 8.0;
 /// Where the values start
 const LABEL: f32 = 104.0;
 /// Meters per second to choose from
@@ -117,11 +119,24 @@ pub fn small(text: impl Into<SharedString>, colour: u32) -> Div {
 
 /// A part of a panel, between lines
 pub fn part() -> Div {
-    div().px(px(15.)).py(px(12.)).flex().flex_col()
+    div().flex_none().px(px(15.)).py(px(12.)).flex().flex_col()
 }
 
-/// The panel of a button at the bottom of the window
-pub fn foot_panel(id: &'static str, name: &'static str, focus: &FocusHandle, parts: Vec<AnyElement>) -> AnyElement {
+impl Mixer {
+    /// The height a panel over the window can have
+    pub fn room(&self) -> f32 {
+        self.height - 2.0 * MARGIN
+    }
+}
+
+/// The panel of a button at the bottom of the window. What has no room is scrolled to.
+pub fn foot_panel(
+    id: &'static str,
+    name: &'static str,
+    focus: &FocusHandle,
+    parts: Vec<AnyElement>,
+    room: f32,
+) -> AnyElement {
     let panel = div()
         .id(id)
         .role(Role::Dialog)
@@ -130,6 +145,8 @@ pub fn foot_panel(id: &'static str, name: &'static str, focus: &FocusHandle, par
         .tab_stop(true)
         .occlude()
         .w(px(WIDTH))
+        .max_h(px(room))
+        .overflow_y_scroll()
         .flex()
         .flex_col()
         .rounded(px(8.))
@@ -141,7 +158,7 @@ pub fn foot_panel(id: &'static str, name: &'static str, focus: &FocusHandle, par
         .text_size(px(12.))
         .children(parts);
     // at the bottom of the window it opens upwards
-    let panel = anchored().anchor(Anchor::BottomLeft).snap_to_window_with_margin(px(8.)).child(panel);
+    let panel = anchored().anchor(Anchor::BottomLeft).snap_to_window_with_margin(px(MARGIN)).child(panel);
     deferred(panel).with_priority(2).into_any_element()
 }
 
@@ -339,6 +356,6 @@ impl Mixer {
             parts.extend([line().into_any_element(), middle.into_any_element()]);
             parts.extend([line().into_any_element(), last.into_any_element()]);
         }
-        foot_panel("remote-panel", "Remote control", focus, parts)
+        foot_panel("remote-panel", "Remote control", focus, parts, self.room())
     }
 }

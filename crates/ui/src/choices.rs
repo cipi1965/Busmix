@@ -25,6 +25,10 @@ pub enum Act {
     Sendspin(bool),
     /// Chooses what all applications record that have no bus, or the default input
     OtherMicrophone(Option<String>),
+    /// Keeps the system at the output of an input, or of a new one
+    Keep(Option<usize>),
+    /// Chooses the bus that the volume buttons control, or the main output
+    VolumeButtons(Option<usize>),
     /// Back to the settings
     Settings,
     /// Whether an application records a bus
@@ -115,7 +119,7 @@ fn real(devices: &[Device], input: bool) -> Vec<(&str, String, &Device)> {
     all.iter().map(|d| (d.name.as_str(), reference(d, &all), *d)).collect()
 }
 
-fn channels(count: u32) -> String {
+pub fn channels(count: u32) -> String {
     if count == 1 { "1 channel".into() } else { format!("{count} channels") }
 }
 fn sentence(text: &str) -> String {

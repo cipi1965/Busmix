@@ -1,4 +1,5 @@
-//! The panel behind Settings: opening with the computer, the close button, how far up faders go and updates. From the
+//! The panel behind Settings: opening with the computer, the close button, how far up faders go, the system's
+//! output and updates. From the
 //! design (FigCraft, "Open at login" and "Settings and updates").
 
 use crate::effects::drawn_switch;
@@ -25,6 +26,20 @@ fn title(text: &'static str) -> Div {
 fn choice() -> Div {
     let row = div().p(px(1.)).flex().rounded(px(5.)).border_1();
     row.border_color(rgb(POPUP_BORDER)).bg(rgb(WINDOW))
+}
+
+/// A button that shows what's chosen and opens a list
+pub fn opener(button: Stateful<Div>, now: String) -> Stateful<Div> {
+    button
+        .h(px(24.))
+        .px(px(10.))
+        .flex()
+        .items_center()
+        .rounded(px(4.))
+        .bg(rgb(HIGHLIGHT))
+        .hover(|s| s.opacity(0.85))
+        .focus_visible(|s| s.border_1().border_color(rgb(PHYSICAL.0)))
+        .child(div().min_w_0().truncate().child(now))
 }
 
 impl Mixer {
@@ -62,7 +77,7 @@ impl Mixer {
     }
 
     /// A title with a switch
-    fn headed(
+    pub fn headed(
         &self,
         id: &str,
         name: &'static str,
@@ -128,18 +143,8 @@ impl Mixer {
         let open = |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
             this.open_menu(List::OtherMicrophone, window, cx);
         };
-        let button = self
-            .pressable("other-microphone".into(), Role::Button, format!("{TITLE}: {name}"), open, cx)
-            .w(px(220.))
-            .h(px(24.))
-            .px(px(10.))
-            .flex()
-            .items_center()
-            .rounded(px(4.))
-            .bg(rgb(HIGHLIGHT))
-            .hover(|s| s.opacity(0.85))
-            .focus_visible(|s| s.border_1().border_color(rgb(PHYSICAL.0)))
-            .child(div().min_w_0().truncate().child(name.clone()));
+        let button = self.pressable("other-microphone".into(), Role::Button, format!("{TITLE}: {name}"), open, cx);
+        let button = opener(button, name.clone()).w(px(220.));
         let about = "While a bus has applications, \"Busmix Microphone\" is the Mac's default input. It passes this one \
                      on to all others. Without such applications, or when Busmix quits, the default is as before.";
         part().gap(px(8.)).child(title(TITLE)).child(button).child(small(about, SECONDARY))
@@ -196,7 +201,7 @@ impl Mixer {
 
     pub fn settings_panel(&self, focus: &FocusHandle, cx: &mut Context<Self>) -> AnyElement {
         let mut parts: Vec<_> = self.login.state.map(|state| self.login_part(state, cx)).into_iter().collect();
-        parts.extend([self.close_part(cx), self.faders_part(cx)]);
+        parts.extend([self.close_part(cx), self.faders_part(cx), self.output_part(cx)]);
         parts.extend(hearing::PASSES.then(|| self.microphone_part(cx)));
         parts.extend(self.updates.as_ref().map(|state| self.updates_part(state, cx)));
         let mut all = vec![];
@@ -204,6 +209,6 @@ impl Mixer {
             all.extend((n > 0).then(|| line().into_any_element()));
             all.push(part.into_any_element());
         }
-        foot_panel("settings-panel", "Settings", focus, all)
+        foot_panel("settings-panel", "Settings", focus, all, self.room())
     }
 }

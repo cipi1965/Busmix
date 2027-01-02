@@ -10,6 +10,7 @@ mod history;
 mod loudness;
 mod midi;
 mod old;
+mod output;
 mod plugins;
 #[cfg(all(feature = "probe", target_os = "macos"))]
 pub mod probe;
@@ -140,4 +141,6 @@ pub struct Cable {
     pub channels: usize,
     /// Only chosen applications use it. Others don't see it, where that's possible.
     pub hidden: bool,
+    /// The system shows a volume for it, and leaves that to us
+    pub volume: bool,
 }

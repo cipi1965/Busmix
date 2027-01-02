@@ -4,7 +4,7 @@ use crate::ring::{PAIRS, Ring};
 use objc2_core_audio::*;
 use objc2_core_audio_types::*;
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::{Mutex, MutexGuard};
 
 /// What the devices run at unless the list says otherwise
@@ -34,6 +34,9 @@ pub struct Cable {
     /// For [`Kind::Shared`]: applications, and the IDs of the microphones they get. `*` is for all others; without it
     /// they get what the mixer plays to this one.
     pub gives: Vec<(String, String)>,
+    /// For [`Kind::Output`]: it has a volume and a mute, for the system's volume buttons. They change nothing here: the
+    /// mixer follows them. It's there only while the program that wants it runs.
+    pub volume: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -52,6 +55,9 @@ impl Kind {
     const ALL: [(Kind, &str); 4] =
         [(Kind::Output, "out"), (Kind::Microphone, "mic"), (Kind::Hidden, "own"), (Kind::Shared, "app")];
 
+    /// An output with a volume
+    const VOLUME: &str = "vol";
+
     fn microphone(self) -> bool {
         self != Kind::Output
     }
@@ -66,14 +72,15 @@ pub struct Setup {
 
 /// One line for each cable: `mic`, `out` or `own` (a hidden microphone), its ID and its name, and its number of channels
 /// if that isn't 2, with tabs in between. `app` is a shared microphone: after its name comes what it gives to whom, such
-/// as `com.example.calls=b1`. Before them there can be one
+/// as `com.example.calls=b1`. `vol` is an `out` with a volume. Before them there can be one
 /// with `rate` and the sample rate, if it isn't the usual one. None if anything is wrong.
 pub fn parse(text: &str) -> Option<Setup> {
     let mut ids = HashSet::new();
     let cable = |line: &str| {
         let mut parts = line.split('\t');
         let (kind, id, name) = (parts.next()?, parts.next()?, parts.next()?);
-        let kind = Kind::ALL.iter().find(|(_, word)| *word == kind)?.0;
+        let volume = kind == Kind::VOLUME;
+        let kind = if volume { Kind::Output } else { Kind::ALL.iter().find(|(_, word)| *word == kind)?.0 };
         let known = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
         let gives = if kind == Kind::Shared {
             let give = |part: &str| {
@@ -97,7 +104,7 @@ pub fn parse(text: &str) -> Option<Setup> {
             && (1..=64).contains(&name.chars().count())
             && !name.chars().any(char::is_control)
             && ids.insert(id.to_owned());
-        valid.then(|| Cable { id: id.into(), name: name.into(), kind, pairs, gives })
+        valid.then(|| Cable { id: id.into(), name: name.into(), kind, pairs, gives, volume })
     };
     // more than any valid list needs
     if text.len() > MAX * 400 {
@@ -123,6 +130,10 @@ struct Slot {
     /// Of both sides. While Core Audio changes one after the other they differ, and the sample times are so far apart
     /// that nothing of one is heard on the other.
     rates: [AtomicU32; 2],
+    /// Whether it has a volume, which that is in dB (as bits), and whether it's muted
+    has_volume: AtomicBool,
+    volume: AtomicU32,
+    muted: AtomicBool,
     ring: Ring,
 }
 static SLOTS: [Slot; MAX] = [const {
@@ -130,6 +141,9 @@ static SLOTS: [Slot; MAX] = [const {
         state: AtomicU32::new(0),
         running: [const { AtomicU32::new(0) }; 2],
         rates: [const { AtomicU32::new(RATE) }; 2],
+        has_volume: AtomicBool::new(false),
+        volume: AtomicU32::new(0),
+        muted: AtomicBool::new(false),
         ring: Ring::new(),
     }
 }; MAX];
@@ -150,28 +164,32 @@ fn cables() -> MutexGuard<'static, Cables> {
 }
 
 pub fn list_text() -> String {
-    text_of(|_| true)
+    text_of(|_| true, true)
 }
-/// What may come back after a restart: nobody would play to a shared microphone then.
+/// What may come back after a restart: nobody would play to a shared microphone then, or follow a volume.
 pub fn lasting_text() -> String {
-    text_of(|c| c.kind != Kind::Shared)
+    text_of(|c| c.kind != Kind::Shared, false)
 }
-fn text_of(which: impl Fn(&Cable) -> bool) -> String {
+fn text_of(which: impl Fn(&Cable) -> bool, volumes: bool) -> String {
     let line = |c: &Cable| {
         let channels = if c.pairs == 1 { String::new() } else { format!("\t{}", 2 * c.pairs) };
         let gives: String = c.gives.iter().map(|(app, id)| format!("\t{app}={id}")).collect();
-        let kind = Kind::ALL.iter().find(|(k, _)| *k == c.kind).map_or("", |(_, word)| word);
+        let kind = match Kind::ALL.iter().find(|(k, _)| *k == c.kind) {
+            Some(_) if c.volume && volumes => Kind::VOLUME,
+            found => found.map_or("", |(_, word)| word),
+        };
         format!("{kind}\t{}\t{}{channels}{gives}\n", c.id, c.name)
     };
     let cables = cables();
     let rate = if cables.rate == RATE { String::new() } else { format!("rate\t{}\n", cables.rate) };
     rate + &cables.all.iter().map(|(_, c)| c).filter(|c| which(c)).map(line).collect::<String>()
 }
-/// The cables without the shared microphone, if there is one.
+/// The cables without the shared microphone and outputs with a volume, if there are any. The system was kept at those,
+/// and finds another one itself when they're gone.
 pub fn unshared() -> Option<Setup> {
     let now = cables();
     let all = now.all.iter().map(|(_, c)| c);
-    let cables: Vec<_> = all.filter(|c| c.kind != Kind::Shared).cloned().collect();
+    let cables: Vec<_> = all.filter(|c| c.kind != Kind::Shared && !c.volume).cloned().collect();
     (cables.len() < now.all.len()).then_some(Setup { rate: now.rate, cables })
 }
 
@@ -183,6 +201,8 @@ pub struct Changes {
     pub gives: bool,
     /// The devices and streams with another name
     pub renamed: Vec<AudioObjectID>,
+    /// The devices that got or lost their volume
+    pub volumes: Vec<AudioObjectID>,
     /// The devices that need another rate, and which. That happens only when Core Audio has stopped them.
     pub rates: Vec<(AudioObjectID, u32)>,
 }
@@ -202,6 +222,10 @@ pub fn set(Setup { rate, cables: list }: Setup) -> Changes {
             let (number, was) = old.swap_remove(i);
             let sides = [false, true].map(|mixer| Side { number, mixer, kind: cable.kind, pairs: cable.pairs });
             changes.gives |= was.gives != cable.gives;
+            if was.volume != cable.volume {
+                SLOTS[number as usize % MAX].has_volume.store(cable.volume, SeqCst);
+                changes.volumes.push(sides[0].device());
+            }
             if new_rate {
                 changes.rates.extend(sides.iter().map(|s| (s.device(), rate)));
             }
@@ -224,6 +248,9 @@ pub fn set(Setup { rate, cables: list }: Setup) -> Changes {
             let slot = &SLOTS[next as usize % MAX];
             slot.running.iter().for_each(|r| r.store(0, SeqCst));
             slot.rates.iter().for_each(|r| r.store(rate, SeqCst));
+            slot.has_volume.store(cable.volume, SeqCst);
+            slot.volume.store(0f32.to_bits(), SeqCst);
+            slot.muted.store(false, SeqCst);
             slot.ring.clear();
             slot.state.store(next << 4 | (cable.pairs - 1) << 2 | cable.kind as u32, SeqCst);
             Some(next)
@@ -341,6 +368,10 @@ pub fn remove_client(id: AudioObjectID, client: u32) -> bool {
 pub fn is_shared(id: AudioObjectID) -> bool {
     device(id).is_some_and(|side| side.kind == Kind::Shared && !side.mixer)
 }
+/// Whether a device is there only while the program that wants it runs
+pub fn needs_owner(id: AudioObjectID) -> bool {
+    is_shared(id) || device(id).is_some_and(Side::has_volume)
+}
 
 fn program(pid: i32) -> Option<String> {
     let mut path = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
@@ -361,13 +392,21 @@ pub fn read_shared(device: AudioObjectID, client: u32, time: i64, audio: &mut [[
     }
 }
 
-/// A cable has four objects, from 2 on: the device applications see, its stream, and the same for the mixer.
+/// A cable has up to six objects, and eight numbers for them, from 2 on: the device applications see, its stream, the same
+/// for the mixer, and the volume and mute of the first one.
 #[derive(Clone, Copy, PartialEq)]
 enum Object {
     PlugIn,
     Device(Side),
     Stream(Side),
+    Volume(Side),
+    Mute(Side),
 }
+/// From one cable's objects to the next one's
+const STRIDE: u32 = 8;
+/// From a device to its controls
+const VOLUME: u32 = 4;
+const MUTE: u32 = 5;
 
 /// One end of a cable.
 #[derive(Clone, Copy, PartialEq)]
@@ -381,13 +420,19 @@ struct Side {
 
 impl Side {
     fn device(self) -> AudioObjectID {
-        2 + 4 * self.number + 2 * self.mixer as u32
+        2 + STRIDE * self.number + 2 * self.mixer as u32
     }
     fn slot(self) -> &'static Slot {
         &SLOTS[self.number as usize % MAX]
     }
     fn rate(self) -> f64 {
         self.slot().rates[self.mixer as usize].load(Acquire) as f64
+    }
+    fn has_volume(self) -> bool {
+        self.kind == Kind::Output && !self.mixer && self.slot().has_volume.load(Acquire)
+    }
+    fn controls(self) -> Vec<AudioObjectID> {
+        if self.has_volume() { vec![self.device() + VOLUME, self.device() + MUTE] } else { vec![] }
     }
     fn input(self) -> bool {
         self.kind.microphone() != self.mixer
@@ -423,14 +468,20 @@ fn object(id: AudioObjectID) -> Option<Object> {
         return Some(Object::PlugIn);
     }
     let index = id.checked_sub(2)?;
-    let number = index / 4;
+    let number = index / STRIDE;
     let state = SLOTS[number as usize % MAX].state.load(Acquire);
     if number == 0 || state >> 4 != number {
         return None;
     }
     let kind = Kind::ALL[state as usize & 3].0;
     let side = Side { number, kind, mixer: index & 2 != 0, pairs: (state >> 2 & 3) + 1 };
-    Some(if index.is_multiple_of(2) { Object::Device(side) } else { Object::Stream(side) })
+    match index % STRIDE {
+        0 | 2 => Some(Object::Device(side)),
+        1 | 3 => Some(Object::Stream(side)),
+        VOLUME if side.has_volume() => Some(Object::Volume(side)),
+        MUTE if side.has_volume() => Some(Object::Mute(side)),
+        _ => None,
+    }
 }
 
 fn device(id: AudioObjectID) -> Option<Side> {
@@ -651,6 +702,8 @@ pub fn get(id: AudioObjectID, address: &AudioObjectPropertyAddress, uid: Option<
         Object::PlugIn => plug_in(selector, uid),
         Object::Device(side) => device_property(side, address),
         Object::Stream(side) => stream(side, selector),
+        Object::Volume(side) => volume(side, selector),
+        Object::Mute(side) => mute(side, selector),
     }
 }
 
@@ -679,6 +732,7 @@ fn device_property(side: Side, address: &AudioObjectPropertyAddress) -> Result<V
         || address.mScope
             == if side.input() { kAudioObjectPropertyScopeInput } else { kAudioObjectPropertyScopeOutput };
     let streams: &[u32] = if ours { &[side.device() + 1] } else { &[] };
+    let controls = side.controls();
     Ok(match address.mSelector {
         kAudioObjectPropertyBaseClass => one(kAudioObjectClassID),
         kAudioObjectPropertyClass => one(kAudioDeviceClassID),
@@ -689,8 +743,9 @@ fn device_property(side: Side, address: &AudioObjectPropertyAddress) -> Result<V
             (1, _) => "Right".into(),
             (_, n) => n.to_string(),
         }),
-        kAudioObjectPropertyOwnedObjects | kAudioDevicePropertyStreams => list(streams),
-        kAudioObjectPropertyControlList => list::<AudioObjectID>(&[]),
+        kAudioObjectPropertyOwnedObjects => list(&[streams, if ours { &controls } else { &[] }].concat()),
+        kAudioDevicePropertyStreams => list(streams),
+        kAudioObjectPropertyControlList => list(&controls),
         kAudioDevicePropertyDeviceUID => text(side.uid()?),
         kAudioDevicePropertyModelUID => text("busmix:cable"),
         kAudioDevicePropertyTransportType => one(kAudioDeviceTransportTypeVirtual),
@@ -737,6 +792,82 @@ fn stream(side: Side, selector: u32) -> Result<Value, Failure> {
     })
 }
 
+/// The quietest a volume gets, in dB, which is where faders end
+const QUIETEST: f32 = -60.0;
+
+/// The system's volume, from 0 to 1, has finer steps where it's loud.
+fn decibels(scalar: f32) -> f32 {
+    QUIETEST * (1.0 - scalar.clamp(0.0, 1.0).sqrt())
+}
+fn scalar(decibels: f32) -> f32 {
+    (1.0 - decibels.clamp(QUIETEST, 0.0) / QUIETEST).powi(2)
+}
+
+fn control(side: Side, selector: u32, class: u32, base: u32) -> Result<Value, Failure> {
+    Ok(match selector {
+        kAudioObjectPropertyBaseClass => one(base),
+        kAudioObjectPropertyClass => one(class),
+        kAudioObjectPropertyOwner => one(side.device()),
+        kAudioObjectPropertyOwnedObjects => list::<AudioObjectID>(&[]),
+        kAudioControlPropertyScope => one(kAudioObjectPropertyScopeOutput),
+        kAudioControlPropertyElement => one(MAIN),
+        _ => return Err(Failure::Property),
+    })
+}
+
+fn volume(side: Side, selector: u32) -> Result<Value, Failure> {
+    let now = f32::from_bits(side.slot().volume.load(Acquire));
+    Ok(match selector {
+        kAudioLevelControlPropertyScalarValue => one(scalar(now)),
+        kAudioLevelControlPropertyDecibelValue => one(now),
+        kAudioLevelControlPropertyDecibelRange => one(AudioValueRange { mMinimum: QUIETEST as f64, mMaximum: 0.0 }),
+        // `converted` has the answers
+        kAudioLevelControlPropertyConvertScalarToDecibels | kAudioLevelControlPropertyConvertDecibelsToScalar => {
+            one(0f32)
+        }
+        _ => return control(side, selector, kAudioVolumeControlClassID, kAudioLevelControlClassID),
+    })
+}
+
+fn mute(side: Side, selector: u32) -> Result<Value, Failure> {
+    Ok(match selector {
+        kAudioBooleanControlPropertyValue => one(side.slot().muted.load(Acquire) as u32),
+        _ => return control(side, selector, kAudioMuteControlClassID, kAudioBooleanControlClassID),
+    })
+}
+
+/// For the two properties that turn what's asked with them into something else
+pub fn converted(id: AudioObjectID, selector: u32, from: impl FnOnce() -> f32) -> Option<Value> {
+    let Some(Object::Volume(_)) = object(id) else { return None };
+    match selector {
+        kAudioLevelControlPropertyConvertScalarToDecibels => Some(one(decibels(from()))),
+        kAudioLevelControlPropertyConvertDecibelsToScalar => Some(one(scalar(from()))),
+        _ => None,
+    }
+}
+
+/// Sets a volume or mute to four bytes. None if it isn't one of those, otherwise what has changed.
+pub fn set_control(id: AudioObjectID, selector: u32, to: [u8; 4]) -> Option<&'static [u32]> {
+    let changed = match (object(id)?, selector) {
+        (Object::Volume(side), kAudioLevelControlPropertyScalarValue | kAudioLevelControlPropertyDecibelValue) => {
+            let to = f32::from_ne_bytes(to);
+            let to = if selector == kAudioLevelControlPropertyScalarValue { decibels(to) } else { to };
+            let to = if to.is_nan() { QUIETEST } else { to.clamp(QUIETEST, 0.0) };
+            side.slot().volume.swap(to.to_bits(), AcqRel) != to.to_bits()
+        }
+        (Object::Mute(side), kAudioBooleanControlPropertyValue) => {
+            let to = u32::from_ne_bytes(to) != 0;
+            side.slot().muted.swap(to, AcqRel) != to
+        }
+        _ => return None,
+    };
+    Some(match selector {
+        _ if !changed => &[],
+        kAudioBooleanControlPropertyValue => &[kAudioBooleanControlPropertyValue],
+        _ => &[kAudioLevelControlPropertyScalarValue, kAudioLevelControlPropertyDecibelValue],
+    })
+}
+
 pub fn settable(selector: u32) -> bool {
     matches!(
         selector,
@@ -744,6 +875,9 @@ pub fn settable(selector: u32) -> bool {
             | kAudioStreamPropertyVirtualFormat
             | kAudioStreamPropertyPhysicalFormat
             | kAudioStreamPropertyIsActive
+            | kAudioLevelControlPropertyScalarValue
+            | kAudioLevelControlPropertyDecibelValue
+            | kAudioBooleanControlPropertyValue
     )
 }
 

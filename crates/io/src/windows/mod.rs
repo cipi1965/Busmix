@@ -9,8 +9,8 @@ mod wasapi;
 
 pub use apps::{app_name, apps, listeners, recorders};
 pub use asio::{show_panel, try_device, try_devices};
-pub use route::{HEARS, PASSES, Router, can_share, usual_microphone};
-pub use virtual_usb::{open_virtual_microphone, open_virtual_output, set_cables};
+pub use route::{HEARS, PASSES, Router, can_share, default_outputs, set_default_output, usual_microphone};
+pub use virtual_usb::{is_own_output, open_virtual_microphone, open_virtual_output, output_of, set_cables};
 pub use wasapi::{Dial, open_app, raw, volume};
 
 use crate::stream::{InputFn, OutputFn, Shape, Stream};
@@ -59,6 +59,9 @@ pub fn is_played(_id: &str) -> bool {
 pub fn daw_memory() -> Result<Memory> {
     Memory::create()
 }
+
+/// Devices go with this program here, so their volumes do too.
+pub fn end_volumes() {}
 
 /// Prepares the calling thread for COM.
 fn com() {

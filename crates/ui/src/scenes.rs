@@ -131,7 +131,7 @@ impl Mixer {
             Some(scene) => self.one_scene(&scene.clone(), cx),
             None => self.all_scenes(cx),
         };
-        foot_panel("scenes-panel", "Scenes", focus, parts)
+        foot_panel("scenes-panel", "Scenes", focus, parts, self.room())
     }
 
     fn all_scenes(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {

@@ -141,6 +141,14 @@ pub fn can_share(app: &str) -> bool {
     *POSSIBLE.get_or_init(|| Policy::new().is_some()) && virtual_usb::installed() && !refused().contains(app)
 }
 
+/// For each role
+pub fn default_outputs() -> Vec<Option<String>> {
+    ROLES.iter().map(|role| wasapi::default_endpoint(eRender, *role)).collect()
+}
+pub fn set_default_output(role: usize, id: &str) -> bool {
+    ROLES.get(role).is_some_and(|role| wasapi::is_there(id) && wasapi::set_default_endpoint(id, *role).is_ok())
+}
+
 /// The default output and input for each role
 #[derive(Default)]
 struct Defaults([[Option<String>; 3]; 2]);

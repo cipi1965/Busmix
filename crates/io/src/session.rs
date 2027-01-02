@@ -16,7 +16,7 @@ use crate::scenes::Scene;
 use crate::stream::{Activity, InputFn, OutputFn, Shape, Stream};
 use crate::{
     Cable, Compressor, Detour, Device, Ducking, Equalizer, Gate, Hears, Limiter, Listener, NoiseRemoval, Result,
-    Routed, clock, midi, platform, sendspin, vban, volume,
+    Routed, clock, midi, output, platform, sendspin, vban, volume,
 };
 use busmix_daw_link::{Name, Server};
 use busmix_engine::{
@@ -109,6 +109,13 @@ pub struct DetourPlace {
     pub inputs: Vec<usize>,
 }
 
+impl InputPlace {
+    /// Whether applications see it as an output
+    pub fn is_output(&self) -> bool {
+        self.sources.iter().any(|s| s.from == From::Output)
+    }
+}
+
 impl DetourPlace {
     fn of(detour: &Detour) -> Self {
         let Detour { daw, output, outputs, input, inputs, .. } = detour.clone();
@@ -167,6 +174,10 @@ pub struct Layout {
     pub main: Option<usize>,
     /// The microphone for all applications that don't record a bus, or none for the default input (Mac)
     pub microphone: Option<String>,
+    /// The ID of the input that was chosen as the system's output. See [`Layout::kept_output`].
+    pub output: Option<String>,
+    /// The bus that the system's volume buttons control meanwhile, or none for the main output
+    pub volume_buttons: Option<usize>,
     pub inputs: Vec<InputPlace>,
     pub buses: Vec<BusPlace>,
     /// Where VBAN streams come in
@@ -385,8 +396,12 @@ impl Layout {
     }
     /// The inputs with a virtual output that's only for those
     fn hidden<'a>(&'a self, shared: &'a [Routed]) -> impl Iterator<Item = &'a InputPlace> {
-        let shown = |i: &InputPlace| i.sources.iter().any(|s| s.from == From::Output);
-        self.inputs.iter().filter(move |i| !shown(i) && shared.iter().any(|s| s.cable == i.id))
+        self.inputs.iter().filter(move |i| !i.is_output() && shared.iter().any(|s| s.cable == i.id))
+    }
+
+    /// The input whose virtual output is kept as the system's output
+    pub fn kept_output(&self) -> Option<&InputPlace> {
+        self.inputs.iter().find(|i| self.output.as_ref() == Some(&i.id) && i.is_output())
     }
 
     /// Which applications record which bus
@@ -396,7 +411,8 @@ impl Layout {
     }
 
     fn cables(&self, shared: &[Routed]) -> Vec<Cable> {
-        let outputs = self.inputs.iter().filter(|i| i.sources.iter().any(|s| s.from == From::Output));
+        let outputs = self.inputs.iter().filter(|i| i.is_output());
+        let kept = self.kept_output().map(|i| &i.id);
         let outputs = outputs.chain(self.hidden(shared));
         let outputs = outputs.map(|i| Cable {
             id: i.id.clone(),
@@ -404,6 +420,7 @@ impl Layout {
             microphone: false,
             channels: outside(i.channels),
             hidden: false,
+            volume: kept == Some(&i.id),
         });
         let microphones = self.buses.iter().filter(|b| b.is_microphone());
         let microphones = microphones.map(|b| Cable {
@@ -412,6 +429,7 @@ impl Layout {
             microphone: true,
             channels: outside(b.channels),
             hidden: b.is_private(),
+            volume: false,
         });
         let detours = self.detours().filter(|(.., d)| d.daw && !ASIO).flat_map(|(_, id, name, _)| {
             [(config::SEND, "send", true), (config::RETURN, "return", false)].map(|(end, what, microphone)| Cable {
@@ -420,6 +438,7 @@ impl Layout {
                 microphone,
                 channels: 2,
                 hidden: false,
+                volume: false,
             })
         });
         microphones.chain(outputs).chain(detours).collect()
@@ -668,6 +687,7 @@ pub(crate) struct Shared {
     main: Mutex<Option<(Arc<Activity>, f64)>>,
     /// See [`Session::listeners`]
     listeners: Mutex<Vec<Listener>>,
+    pub output: output::Kept,
     sendspin: sendspin::Devices,
     vban: Arc<vban::Network>,
     controls: Arc<Controls>,
@@ -689,6 +709,17 @@ impl Shared {
     }
     pub(crate) fn stops(&self) -> bool {
         self.stop.load(SeqCst)
+    }
+    /// The bus that's the main output now
+    pub(crate) fn master(&self) -> Option<usize> {
+        lock(&self.status).master
+    }
+    /// Lets the supervisor look at once.
+    pub(crate) fn nudge(&self) {
+        self.nudged.store(true, SeqCst);
+        // not between looking at that and waiting
+        drop(lock(&self.layout));
+        self.changed.notify_all();
     }
     /// The ID of the device a physical bus has now
     pub(crate) fn device_of(&self, bus: usize) -> Option<String> {
@@ -792,6 +823,7 @@ impl Session {
             main: Mutex::default(),
             // others may have the same strips
             listeners: Mutex::default(),
+            output: Default::default(),
             sendspin: sendspin::Devices::new(controls.clone(), only.is_none()),
             vban: Arc::new(vban::Network::new(only.is_none())),
             controls,
@@ -827,6 +859,10 @@ impl Session {
         config.inputs.iter().try_for_each(|i| session.add_input(i).map(drop))?;
         // now that all they listen to is there
         let layout = session.layout();
+        let of = |id: &String| layout.inputs.iter().find(|i| i.id == *id).map(|i| i.index);
+        session.keep_output(config.output.as_ref().and_then(of))?;
+        let of = |id: &String| layout.buses.iter().find(|b| b.id == *id).map(|b| b.index);
+        session.set_volume_buttons(config.volume_buttons.as_ref().and_then(of))?;
         for (place, input) in layout.inputs.iter().zip(&config.inputs) {
             session.listen(Strip::Input(place.index), &input.ducking);
         }
@@ -836,10 +872,7 @@ impl Session {
         let nudged = Arc::downgrade(&shared);
         platform::watch(Box::new(move || {
             let Some(shared) = nudged.upgrade() else { return false };
-            shared.nudged.store(true, SeqCst);
-            // not between looking at that and waiting
-            drop(lock(&shared.layout));
-            shared.changed.notify_all();
+            shared.nudge();
             true
         }));
         let volumes = shared.clone();
@@ -925,6 +958,38 @@ impl Session {
     /// Chooses what applications record that weren't given a bus, while others were (Mac). None for the default input.
     pub fn set_microphone(&self, id: Option<String>) {
         self.edit(|l| l.microphone = id);
+    }
+
+    /// Keeps the virtual output of an input as the system's default output, or none. The system gets its last real one
+    /// back then.
+    pub fn keep_output(&self, input: Option<usize>) -> Result<()> {
+        let layout = self.layout();
+        let id = match input {
+            Some(i) => {
+                let place = layout.input(i).filter(|i| i.is_output());
+                Some(place.ok_or("only an input that shows as an output can be the system's")?.id.clone())
+            }
+            None => None,
+        };
+        if id != layout.output {
+            self.edit(|l| l.output = id);
+        }
+        Ok(())
+    }
+    /// Chooses the bus that the system's volume buttons control while it's kept at our output, or none for the main one.
+    pub fn set_volume_buttons(&self, bus: Option<usize>) -> Result<()> {
+        let layout = self.layout();
+        if bus.is_some_and(|b| layout.bus(b).is_none()) {
+            return Err("the bus is gone".into());
+        }
+        if bus != layout.volume_buttons {
+            self.edit(|l| l.volume_buttons = bus);
+        }
+        Ok(())
+    }
+    /// Whether another program changed the system's output so often that it's no longer kept
+    pub fn output_is_lost(&self) -> bool {
+        self.shared.output.lost.load(Relaxed)
     }
 
     /// Adds an input with its sources at the end. Buses that aren't there are left out.
@@ -1364,6 +1429,7 @@ impl Session {
             l.buses.retain(|b| b.index != index);
             l.controls.retain(|c| !c.does.is_about(&gone));
             l.main = l.main.filter(|m| *m != index);
+            l.volume_buttons = l.volume_buttons.filter(|b| *b != index);
         });
         self.controls().close_bus(index);
         lock(&self.shared.loudness).forget(Strip::Bus(index).place());
@@ -1688,6 +1754,8 @@ impl Session {
             buffers: layout.buffers.clone(),
             main: layout.main.and_then(|b| layout.bus(b)).map(|b| b.id.clone()),
             microphone: layout.microphone.clone(),
+            output: layout.kept_output().map(|i| i.id.clone()),
+            volume_buttons: layout.volume_buttons.and_then(|b| layout.bus(b)).map(|b| b.id.clone()),
             inputs: layout.inputs.iter().map(input).collect(),
             buses: layout.buses.iter().map(bus).collect(),
             vban_port: config::VbanPort { port: layout.vban_port },
@@ -1750,8 +1818,9 @@ enum Plug {
         direct: bool,
     },
     Tone(f32),
-    /// The mixer's side of a virtual device, by its ID and with its channels
-    Apps(String, usize),
+    /// The mixer's side of a virtual device, by its ID and with its channels. And whether it has to be another one as it
+    /// has a volume, which is so on Windows.
+    Apps(String, usize, bool),
     Microphone(String, usize),
     /// A strip that Sendspin servers use, by its ID
     Sendspin(String, Role),
@@ -1870,6 +1939,8 @@ struct Supervisor {
     cable_problem: Option<String>,
     /// The applications that play to those
     router: platform::Router,
+    /// Keeps the system at our output
+    keeper: Option<output::Keeper>,
     shared_apps: Vec<Routed>,
     /// When to look again who records
     listened: Option<Instant>,
@@ -1981,7 +2052,7 @@ fn label(what: &What, devices: &[Device]) -> String {
 }
 
 /// What has to be opened for a slot, what to call it, and its channels for the left and right side.
-fn plug(slot: usize, want: &Want, devices: &[Device]) -> Result<(Plug, String, [usize; 2])> {
+fn plug(slot: usize, want: &Want, devices: &[Device], kept: Option<&str>) -> Result<(Plug, String, [usize; 2])> {
     let plug = match &want.what {
         What::Source(From::Device(d), _) => {
             let d = resolve(devices, d, true)?;
@@ -1995,7 +2066,7 @@ fn plug(slot: usize, want: &Want, devices: &[Device]) -> Result<(Plug, String, [
         What::Source(From::Tone(hz), _) => Plug::Tone(*hz),
         What::Source(From::Vban(stream), _) => Plug::Arriving(stream.clone(), slot),
         What::Source(From::Output | From::Daw | From::Sendspin, _) | What::Daw => return Err("it has no device".into()),
-        What::Apps(id) | What::Shared(_, id) => Plug::Apps(id.clone(), want.width),
+        What::Apps(id) | What::Shared(_, id) => Plug::Apps(id.clone(), want.width, cfg!(windows) && kept == Some(id)),
         What::Microphone(id) => Plug::Microphone(id.clone(), want.width),
         What::Sendspin(id, role) => Plug::Sendspin(id.clone(), *role),
         What::Vban(id) => Plug::Sent(id.clone(), want.width),
@@ -2043,6 +2114,7 @@ impl Supervisor {
             cables: None,
             cable_problem: None,
             router: platform::Router::new(controls),
+            keeper: None,
             shared_apps: vec![],
             listened: None,
             openings: 0,
@@ -2070,6 +2142,7 @@ impl Supervisor {
         }
         self.shared.sendspin.close();
         // applications leave before their devices do
+        self.keep(None);
         self.router.set(vec![], vec![], None, &[], self.sound.rate, vec![]);
         (0..self.lines.len()).for_each(|i| self.close(i));
     }
@@ -2082,6 +2155,20 @@ impl Supervisor {
         let result = platform::set_cables(&layout.cables(&self.shared_apps), self.sound.rate);
         self.cables = (result != Ok(true)).then(|| Instant::now() + CHECK);
         self.cable_problem = result.err();
+    }
+
+    /// Keeps the system at the output of this input, or no longer.
+    fn keep(&mut self, input: Option<&InputPlace>) {
+        let id = input.filter(|_| self.only.is_some()).map(|i| &i.id);
+        if self.keeper.as_ref().map(|k| &k.id) == id {
+            return;
+        }
+        // the system goes back first
+        if self.keeper.take().is_some() {
+            platform::end_volumes();
+        }
+        self.keeper =
+            id.and_then(|id| output::Keeper::start(self.shared.clone(), id.clone(), self.defaults[1].clone()));
     }
 
     /// Notes which applications record, if that matters to a bus.
@@ -2199,8 +2286,13 @@ impl Supervisor {
             self.version = u64::MAX;
             self.shared_apps = apps;
         }
+        self.keep(layout.kept_output());
         let mut devices = platform::devices().unwrap_or_default();
         let before = self.defaults.clone();
+        // it was the system's for a moment only
+        if let Some(chosen) = lock(&self.shared.output.chosen).take() {
+            self.defaults[1] = Some(chosen);
+        }
         real_defaults(&mut devices, &mut self.defaults);
         if self.defaults != before {
             save_defaults(&self.defaults);
@@ -2234,7 +2326,8 @@ impl Supervisor {
             }
             slot.want = want.cloned();
         }
-        let plugs: Vec<_> = wants.iter().map(|(i, want)| (*i, plug(*i, want, &devices))).collect();
+        let kept = layout.kept_output().map(|i| i.id.as_str());
+        let plugs: Vec<_> = wants.iter().map(|(i, want)| (*i, plug(*i, want, &devices, kept))).collect();
         self.change_over();
         for i in 0..self.lines.len() {
             let Some(line) = &mut self.lines[i] else { continue };
@@ -2791,7 +2884,7 @@ fn open_input(plug: &Plug, sound: Sound, make: impl FnOnce(Shape) -> InputFn) ->
     match plug {
         Plug::Input(id) => platform::open_input(id, sound, make),
         Plug::App { id, direct } => platform::open_app(id, !direct, sound, make),
-        Plug::Apps(id, channels) => platform::open_virtual_output(id, *channels, sound, make),
+        Plug::Apps(id, channels, volume) => platform::open_virtual_output(id, *channels, *volume, sound, make),
         Plug::Tone(hz) => Ok(clock::tone(*hz, sound.rate, make)),
         _ => Err("it can't be recorded".into()),
     }
