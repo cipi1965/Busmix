@@ -2,9 +2,10 @@
 //! design (FigCraft, "Open at login" and "Settings and updates").
 
 use crate::effects::drawn_switch;
+use crate::hearing;
 use crate::login::{Choices, State};
 use crate::look::*;
-use crate::mixer::Mixer;
+use crate::mixer::{List, Mixer};
 use crate::plugins::line;
 use crate::remote::{foot_panel, part, small};
 use crate::updates;
@@ -120,6 +121,30 @@ impl Mixer {
         part().gap(px(8.)).child(title("Faders")).child(choice().children(all)).child(about)
     }
 
+    /// Only where all applications get their microphone through the mixer while some record a bus
+    fn microphone_part(&self, cx: &mut Context<Self>) -> Div {
+        const TITLE: &str = "Microphone for all other applications";
+        let name = &self.other_microphone;
+        let open = |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+            this.open_menu(List::OtherMicrophone, window, cx);
+        };
+        let button = self
+            .pressable("other-microphone".into(), Role::Button, format!("{TITLE}: {name}"), open, cx)
+            .w(px(220.))
+            .h(px(24.))
+            .px(px(10.))
+            .flex()
+            .items_center()
+            .rounded(px(4.))
+            .bg(rgb(HIGHLIGHT))
+            .hover(|s| s.opacity(0.85))
+            .focus_visible(|s| s.border_1().border_color(rgb(PHYSICAL.0)))
+            .child(div().min_w_0().truncate().child(name.clone()));
+        let about = "While a bus has applications, \"Busmix Microphone\" is the Mac's default input. It passes this one \
+                     on to all others. Without such applications, or when Busmix quits, the default is as before.";
+        part().gap(px(8.)).child(title(TITLE)).child(button).child(small(about, SECONDARY))
+    }
+
     fn updates_part(&self, state: &updates::State, cx: &mut Context<Self>) -> Div {
         let to = !state.on;
         let turn = move |this: &mut Self| {
@@ -172,6 +197,7 @@ impl Mixer {
     pub fn settings_panel(&self, focus: &FocusHandle, cx: &mut Context<Self>) -> AnyElement {
         let mut parts: Vec<_> = self.login.state.map(|state| self.login_part(state, cx)).into_iter().collect();
         parts.extend([self.close_part(cx), self.faders_part(cx)]);
+        parts.extend(hearing::PASSES.then(|| self.microphone_part(cx)));
         parts.extend(self.updates.as_ref().map(|state| self.updates_part(state, cx)));
         let mut all = vec![];
         for (n, part) in parts.into_iter().enumerate() {

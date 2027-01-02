@@ -4,7 +4,7 @@ use crate::objects::{self, Changes, Setup};
 use objc2_core_audio::*;
 use objc2_core_foundation::{CFRetained, CFString, CFType};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicPtr, Ordering::*};
+use std::sync::atomic::{AtomicI32, AtomicPtr, Ordering::*};
 use std::sync::{Mutex, mpsc};
 
 /// `AudioServerPlugInHostInterface`
@@ -41,7 +41,7 @@ pub unsafe fn start(host: *const Host) {
     }
 }
 
-/// Changes, and the list after each
+/// Changes, and what to store after each
 type News = mpsc::Sender<(Changes, String)>;
 
 pub fn set(setup: Setup) {
@@ -58,7 +58,23 @@ pub fn set(setup: Setup) {
         std::thread::spawn(move || all.iter().for_each(|(changes, list)| tell(changes, &list)));
         news
     });
-    let _ = news.send((changes, objects::list_text()));
+    let _ = news.send((changes, objects::lasting_text()));
+}
+
+/// The program that wants the shared microphone. Others would hear silence from it when that ends.
+static OWNER: AtomicI32 = AtomicI32::new(0);
+
+pub fn set_owner(pid: i32) {
+    OWNER.store(pid, Release);
+}
+/// Core Audio no longer knows a program, which is so when it ends.
+pub fn ended(pid: i32) {
+    if pid != 0
+        && OWNER.load(Acquire) == pid
+        && let Some(rest) = objects::unshared()
+    {
+        set(rest);
+    }
 }
 
 fn tell(changes: Changes, list: &str) {

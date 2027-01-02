@@ -17,6 +17,7 @@ mod choices;
 mod detour;
 mod effects;
 mod field;
+mod hearing;
 mod hotkeys;
 mod keys;
 mod lag;

@@ -15,8 +15,8 @@ use crate::recorder::{Recorder, RecorderStatus, Recorders};
 use crate::scenes::Scene;
 use crate::stream::{Activity, InputFn, OutputFn, Shape, Stream};
 use crate::{
-    Cable, Compressor, Detour, Device, Ducking, Equalizer, Gate, Limiter, NoiseRemoval, Result, Routed, clock, midi,
-    platform, sendspin, vban, volume,
+    Cable, Compressor, Detour, Device, Ducking, Equalizer, Gate, Hears, Limiter, Listener, NoiseRemoval, Result,
+    Routed, clock, midi, platform, sendspin, vban, volume,
 };
 use busmix_daw_link::{Name, Server};
 use busmix_engine::{
@@ -62,6 +62,9 @@ const SLOTS: usize = RETURNS + STRIPS;
 fn brings(slot: usize) -> bool {
     !(SOURCES..RETURNS).contains(&slot)
 }
+
+/// Whether applications can be given a bus as their microphone
+const HEARS: bool = platform::HEARS || cfg!(test);
 
 /// Music programs reach inserts through the mixer's own ASIO device, and elsewhere through two virtual ones.
 const ASIO: bool = cfg!(windows);
@@ -138,6 +141,8 @@ pub struct BusPlace {
     /// 2, 4, 6 or 8
     pub channels: usize,
     pub goes: Goes,
+    /// The applications that record it instead of a microphone
+    pub heard_by: Vec<String>,
     /// It's recorded into files. Then it goes nowhere else but to other buses.
     pub recorder: Option<Recorder>,
     /// Which channels of its device, counted from 1. Without any, the usual ones.
@@ -160,6 +165,8 @@ pub struct Layout {
     pub buffers: BTreeMap<String, u32>,
     /// The bus that was chosen as the main output, or none for the first one that's connected
     pub main: Option<usize>,
+    /// The microphone for all applications that don't record a bus, or none for the default input (Mac)
+    pub microphone: Option<String>,
     pub inputs: Vec<InputPlace>,
     pub buses: Vec<BusPlace>,
     /// Where VBAN streams come in
@@ -203,6 +210,20 @@ impl Strip {
             Strip::Input(index) => &controls.inputs[index].routes,
             Strip::Bus(index) => &controls.buses[index].routes,
         }
+    }
+}
+
+impl BusPlace {
+    /// Whether it needs a virtual microphone, be it for all applications or only for its own
+    fn is_microphone(&self) -> bool {
+        match self.goes {
+            Goes::Virtual { microphone, .. } => microphone || (HEARS && !self.heard_by.is_empty()),
+            Goes::Device(_) => false,
+        }
+    }
+    /// That's only for its own applications, and others aren't meant to use it
+    fn is_private(&self) -> bool {
+        self.is_microphone() && !matches!(self.goes, Goes::Virtual { microphone: true, .. })
     }
 }
 
@@ -368,6 +389,12 @@ impl Layout {
         self.inputs.iter().filter(move |i| !shown(i) && shared.iter().any(|s| s.cable == i.id))
     }
 
+    /// Which applications record which bus
+    fn hearing(&self) -> Vec<Hears> {
+        let buses = self.buses.iter().filter(|b| HEARS && !b.goes.is_physical());
+        buses.flat_map(|b| b.heard_by.iter().map(|a| Hears { app: a.clone(), cable: b.id.clone() })).collect()
+    }
+
     fn cables(&self, shared: &[Routed]) -> Vec<Cable> {
         let outputs = self.inputs.iter().filter(|i| i.sources.iter().any(|s| s.from == From::Output));
         let outputs = outputs.chain(self.hidden(shared));
@@ -376,13 +403,15 @@ impl Layout {
             name: i.name.clone(),
             microphone: false,
             channels: outside(i.channels),
+            hidden: false,
         });
-        let microphones = self.buses.iter().filter(|b| matches!(b.goes, Goes::Virtual { microphone: true, .. }));
+        let microphones = self.buses.iter().filter(|b| b.is_microphone());
         let microphones = microphones.map(|b| Cable {
             id: b.id.clone(),
             name: b.name.clone(),
             microphone: true,
             channels: outside(b.channels),
+            hidden: b.is_private(),
         });
         let detours = self.detours().filter(|(.., d)| d.daw && !ASIO).flat_map(|(_, id, name, _)| {
             [(config::SEND, "send", true), (config::RETURN, "return", false)].map(|(end, what, microphone)| Cable {
@@ -390,6 +419,7 @@ impl Layout {
                 name: end_name(name, what),
                 microphone,
                 channels: 2,
+                hidden: false,
             })
         });
         microphones.chain(outputs).chain(detours).collect()
@@ -400,7 +430,7 @@ impl Layout {
         let buses = self.buses.iter().filter_map(|b| {
             let what = match &b.goes {
                 Goes::Device(device) => What::Output(device.clone()),
-                Goes::Virtual { microphone: true, .. } => What::Microphone(b.id.clone()),
+                _ if b.is_microphone() => What::Microphone(b.id.clone()),
                 Goes::Virtual { .. } => return None,
             };
             let want = Want { what, strip: b.index, width: outside(b.channels), channels: b.outputs.clone() };
@@ -636,6 +666,8 @@ pub(crate) struct Shared {
     pub plugin_status: Mutex<PluginStatus>,
     /// What the main output reports, and how long the sound takes to get to it from the engine, in nanoseconds
     main: Mutex<Option<(Arc<Activity>, f64)>>,
+    /// See [`Session::listeners`]
+    listeners: Mutex<Vec<Listener>>,
     sendspin: sendspin::Devices,
     vban: Arc<vban::Network>,
     controls: Arc<Controls>,
@@ -732,6 +764,7 @@ impl Session {
             layout: Mutex::new(Layout {
                 sound: config.sound,
                 buffers: config.buffers.clone(),
+                microphone: config.microphone.clone(),
                 vban_port: config.vban_port.port,
                 scenes: config.scenes.iter().cloned().map(Arc::new).collect(),
                 controls: config.controls.clone(),
@@ -758,6 +791,7 @@ impl Session {
             plugin_status: Mutex::default(),
             main: Mutex::default(),
             // others may have the same strips
+            listeners: Mutex::default(),
             sendspin: sendspin::Devices::new(controls.clone(), only.is_none()),
             vban: Arc::new(vban::Network::new(only.is_none())),
             controls,
@@ -886,6 +920,11 @@ impl Session {
             self.edit(|l| l.main = bus);
         }
         Ok(())
+    }
+
+    /// Chooses what applications record that weren't given a bus, while others were (Mac). None for the default input.
+    pub fn set_microphone(&self, id: Option<String>) {
+        self.edit(|l| l.microphone = id);
     }
 
     /// Adds an input with its sources at the end. Buses that aren't there are left out.
@@ -1111,7 +1150,7 @@ impl Session {
         let (channels, outputs, detour) = (bus.channels, bus.outputs.clone(), DetourPlace::of(&bus.detour));
         self.edit(|l| {
             let number = number(bus.number, l.bus_numbers(goes.is_physical()));
-            let recorder = bus.recorder.clone();
+            let (recorder, heard_by) = (bus.recorder.clone(), bus.heard_by.clone());
             let (sendspin, vban, device_volume) = (bus.sendspin, bus.vban.clone(), bus.device_volume);
             l.buses.push(BusPlace {
                 index,
@@ -1120,6 +1159,7 @@ impl Session {
                 name,
                 channels,
                 goes,
+                heard_by,
                 recorder,
                 outputs,
                 sendspin,
@@ -1161,6 +1201,9 @@ impl Session {
                     bus.number = other;
                 }
                 bus.device_volume &= goes.is_physical();
+                if goes.is_physical() {
+                    bus.heard_by.clear();
+                }
                 bus.recorder = bus.recorder.take().filter(|_| plain);
                 if bus.goes != goes {
                     // another device has other channels
@@ -1237,6 +1280,25 @@ impl Session {
     /// Ends all files, and waits until they're whole.
     pub fn end_recordings(&self) {
         lock(&self.shared.recorders).end();
+    }
+    /// Lets an application record a virtual bus instead of its microphone, or gives that back. It records one at a time.
+    pub fn set_heard_by(&self, bus: usize, app: &str, on: bool) -> Result<()> {
+        let layout = self.layout();
+        let place = layout.bus(bus).ok_or("the bus is gone")?;
+        if on && (place.goes.is_physical() || place.recorder.is_some()) {
+            return Err("only virtual buses can be recorded by applications".into());
+        }
+        self.edit(|l| {
+            l.buses.iter_mut().filter(|b| on || b.index == bus).for_each(|b| {
+                b.heard_by.retain(|a| !a.eq_ignore_ascii_case(app));
+            });
+            l.buses.iter_mut().filter(|b| on && b.index == bus).for_each(|b| b.heard_by.push(app.into()));
+        });
+        Ok(())
+    }
+    /// The applications that record now. It's only looked at while a bus is for some.
+    pub fn listeners(&self) -> Vec<Listener> {
+        lock(&self.shared.listeners).clone()
     }
     /// Offers a bus to Sendspin servers, or not any more: then they're forgotten.
     pub fn set_sendspin(&self, bus: usize, on: bool) {
@@ -1466,6 +1528,8 @@ impl Session {
         bus.detour = Detour::default();
         // the device's volume is the first one's, and two streams with one name are taken for one
         bus.device_volume = false;
+        // applications record only one
+        bus.heard_by.clear();
         bus.vban = vban::Sent::default();
         let copy = self.add_bus(&bus)?;
         let controls = self.controls();
@@ -1597,6 +1661,7 @@ impl Session {
                 adaptive: bus.outputs.adaptive() && b.goes.is_physical(),
                 microphone,
                 daw,
+                heard_by: b.heard_by.clone(),
                 recorder: b.recorder.clone(),
                 sendspin: b.sendspin,
                 vban: b.vban.clone(),
@@ -1622,6 +1687,7 @@ impl Session {
             sound: layout.sound,
             buffers: layout.buffers.clone(),
             main: layout.main.and_then(|b| layout.bus(b)).map(|b| b.id.clone()),
+            microphone: layout.microphone.clone(),
             inputs: layout.inputs.iter().map(input).collect(),
             buses: layout.buses.iter().map(bus).collect(),
             vban_port: config::VbanPort { port: layout.vban_port },
@@ -1805,6 +1871,8 @@ struct Supervisor {
     /// The applications that play to those
     router: platform::Router,
     shared_apps: Vec<Routed>,
+    /// When to look again who records
+    listened: Option<Instant>,
     openings: u64,
     /// The default input and output last seen that weren't our own
     defaults: [Option<String>; 2],
@@ -1976,6 +2044,7 @@ impl Supervisor {
             cable_problem: None,
             router: platform::Router::new(controls),
             shared_apps: vec![],
+            listened: None,
             openings: 0,
             defaults: load_defaults(),
             daw,
@@ -2001,7 +2070,7 @@ impl Supervisor {
         }
         self.shared.sendspin.close();
         // applications leave before their devices do
-        self.router.set(vec![], &[], self.sound.rate, vec![]);
+        self.router.set(vec![], vec![], None, &[], self.sound.rate, vec![]);
         (0..self.lines.len()).for_each(|i| self.close(i));
     }
 
@@ -2013,6 +2082,20 @@ impl Supervisor {
         let result = platform::set_cables(&layout.cables(&self.shared_apps), self.sound.rate);
         self.cables = (result != Ok(true)).then(|| Instant::now() + CHECK);
         self.cable_problem = result.err();
+    }
+
+    /// Notes which applications record, if that matters to a bus.
+    fn listen(&mut self, layout: &Layout) {
+        let mut cables: Vec<_> = layout.hearing().into_iter().map(|h| h.cable).collect();
+        cables.dedup();
+        if cables.is_empty() {
+            lock(&self.shared.listeners).clear();
+            self.listened = None;
+        } else if self.listened.is_none_or(|t| Instant::now() >= t) {
+            let now = platform::listeners(&layout.hearing(), &cables);
+            *lock(&self.shared.listeners) = now;
+            self.listened = Some(Instant::now() + CHECK);
+        }
     }
 
     /// Tells music programs which channels there are, and joins them to the engine.
@@ -2106,8 +2189,12 @@ impl Supervisor {
         let apps = layout.shared(platform::can_share);
         let wants = layout.wants(&apps);
         if self.version != layout.version || self.shared_apps != apps {
-            let hidden = layout.hidden(&apps).map(|i| i.id.clone()).collect();
-            self.router.set(apps.clone(), &layout.cables(&apps), layout.sound.rate, hidden);
+            let private = layout.buses.iter().filter(|b| b.is_private()).map(|b| b.id.clone());
+            let hidden = layout.hidden(&apps).map(|i| i.id.clone()).chain(private).collect();
+            // never for a test, nor for a second one that leaves the devices alone
+            let hearing = if self.only.is_some() { layout.hearing() } else { vec![] };
+            let (cables, others) = (layout.cables(&apps), layout.microphone.clone());
+            self.router.set(apps.clone(), hearing, others, &cables, layout.sound.rate, hidden);
             // Windows may just have refused one, without a change of the layout
             self.version = u64::MAX;
             self.shared_apps = apps;
@@ -2126,6 +2213,7 @@ impl Supervisor {
                 platform::try_device(&device.id);
             }
         }
+        self.listen(&layout);
         self.set_daws(&layout);
         self.shared.sendspin.set(&layout.offered());
         let mut sources = layout.inputs.iter().flat_map(|i| &i.sources);
@@ -2817,6 +2905,63 @@ mod tests {
         assert!(none.is_empty());
         assert_eq!(ids(&none), ["music"]);
         assert_eq!(layout.wants(&none).len(), 6);
+    }
+
+    #[test]
+    fn applications_record_a_bus() {
+        let bus = |id: &str| Bus::new(id.into(), id.to_uppercase());
+        let config = Config { buses: vec![bus("call"), bus("film")], ..Default::default() };
+        let session = Session::start(&config, None).unwrap();
+        let heard = |b: usize| session.layout().bus(b).unwrap().heard_by.clone();
+        let needs = || {
+            let layout = session.layout();
+            let cables: Vec<_> = layout.cables(&[]).into_iter().map(|c| (c.id, c.microphone)).collect();
+            (cables, layout.wants(&[]).into_iter().map(|(slot, w)| (slot, w.what)).collect::<Vec<_>>())
+        };
+        assert_eq!(needs(), (vec![], vec![]));
+        session.set_heard_by(0, "chat.exe", true).unwrap();
+        session.set_heard_by(0, "calls.exe", true).unwrap();
+        session.set_heard_by(0, "Chat.exe", true).unwrap();
+        assert_eq!(heard(0), ["calls.exe", "Chat.exe"], "each is there once");
+        let microphone = (vec![("call".into(), true)], vec![(SOURCES, What::Microphone("call".into()))]);
+        assert_eq!(needs(), microphone);
+        assert!(session.layout().bus(0).unwrap().is_private());
+        session.set_goes(0, Goes::Virtual { microphone: true, daw: false });
+        assert_eq!(needs(), microphone, "others need no second one");
+        assert!(!session.layout().bus(0).unwrap().is_private());
+
+        // to another one, and back
+        let before = session.config();
+        assert_eq!(before.buses[0].heard_by, ["calls.exe", "Chat.exe"]);
+        assert_eq!(Config::parse(&toml::to_string(&before).unwrap()).unwrap(), before);
+        session.set_heard_by(1, "chat.exe", true).unwrap();
+        assert_eq!((heard(0), heard(1)), (vec!["calls.exe".into()], vec!["chat.exe".into()]));
+        let after = session.config();
+        session.apply(&before, 0.0).unwrap();
+        assert_eq!(session.config(), before);
+        session.apply(&after, 0.0).unwrap();
+        assert_eq!(session.config(), after);
+        session.set_heard_by(0, "chat.exe", false).unwrap();
+        assert_eq!(heard(1), ["chat.exe"], "only from that one");
+
+        // what all others record
+        let usual = session.config();
+        session.set_microphone(Some("desk".into()));
+        let after = session.config();
+        assert_eq!(after.microphone.as_deref(), Some("desk"));
+        assert_eq!(Config::parse(&toml::to_string(&after).unwrap()).unwrap(), after);
+        assert_eq!(Session::start(&after, None).unwrap().config(), after);
+        session.apply(&usual, 0.0).unwrap();
+        assert_eq!(session.config(), usual);
+
+        let copy = session.duplicate_bus(1).unwrap();
+        assert!(heard(copy).is_empty());
+        session.set_goes(1, Goes::Device("busmix-none".into()));
+        assert!(heard(1).is_empty() && session.set_heard_by(1, "chat.exe", true).is_err());
+
+        let mut twice = before.clone();
+        twice.buses[1].heard_by = vec!["CHAT.EXE".into()];
+        assert!(twice.check().is_err());
     }
 
     #[test]

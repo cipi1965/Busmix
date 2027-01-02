@@ -1,13 +1,14 @@
-//! Sends what applications play to the virtual outputs of their inputs, so that they're heard only through the mixer.
+//! Sends what applications play to the virtual outputs of their inputs, so that they're heard only through the mixer, and
+//! has others record the virtual microphones of their buses.
 //!
-//! This is what Windows' own volume mixer does when an output is chosen there for an application. Microsoft doesn't
-//! document it. Windows remembers it by the program's file. Without the device, the application plays to the default one.
+//! This is what Windows' own volume mixer does when a device is chosen there for an application. Microsoft doesn't
+//! document it. Windows remembers it by the program's file. Without the device, the application has the default one.
 //!
 //! Windows mixes the applications of an input, so it also has to set how loud each one is.
 
 use super::virtual_usb;
 use super::{apps, com, wasapi};
-use crate::{Cable, Routed, files};
+use crate::{Cable, Hears, Routed, files};
 use busmix_engine::{Controls, Level};
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::c_void;
@@ -16,7 +17,7 @@ use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use windows::Win32::Media::Audio::{ERole, eCommunications, eConsole, eMultimedia, eRender};
+use windows::Win32::Media::Audio::{EDataFlow, ERole, eCapture, eCommunications, eConsole, eMultimedia, eRender};
 use windows::core::{GUID, HRESULT, HSTRING, IInspectable, Interface};
 
 /// How soon a fader is followed
@@ -25,9 +26,54 @@ const TICK: Duration = Duration::from_millis(50);
 const LOOK: Duration = Duration::from_millis(500);
 /// For so long, a new device that becomes the default one does so because Windows wants it, and not the user.
 const NEW: Duration = Duration::from_secs(10);
+/// Windows can take long to set a device up that it hasn't had before. One that still isn't there won't come.
+const SETUP: Duration = Duration::from_secs(300);
 /// If Windows moves nothing of an application for so long, it won't.
 const PATIENCE: Duration = Duration::from_secs(5);
-const ROLES: [ERole; 3] = [eConsole, eMultimedia, eCommunications];
+const ROLES: [ERole; 3] = [eMultimedia, eConsole, eCommunications];
+/// Whether applications can be given a microphone
+pub const HEARS: bool = true;
+/// Whether all others get theirs through us
+pub const PASSES: bool = false;
+pub fn usual_microphone() -> Option<String> {
+    None
+}
+
+/// What's chosen for applications: their output, or their input
+struct Way {
+    flow: EDataFlow,
+    /// How the paths of such devices end
+    kind: &'static str,
+    /// What's chosen, the first of them for all others that aren't remembered
+    roles: &'static [ERole],
+    /// How many of them are remembered
+    kept: usize,
+    /// Where it's remembered
+    file: &'static str,
+}
+/// Not for calls, as applications choose that output themselves.
+static PLAYS: Way = Way {
+    flow: eRender,
+    kind: "{e6327cad-dcec-4949-ae8a-991e976a79d2}",
+    roles: ROLES.split_at(2).0,
+    kept: 1,
+    file: "moved-apps",
+};
+/// A microphone is mostly for calls.
+static RECORDS: Way = Way {
+    flow: eCapture,
+    kind: "{2eef81be-33fa-4800-9670-1cd474972c3f}",
+    roles: &ROLES,
+    kept: 3,
+    file: "hearing-apps",
+};
+
+impl Way {
+    /// How Windows names a device here
+    fn path(&self, endpoint: &str) -> HSTRING {
+        format!(r"\\?\SWD#MMDEVAPI#{endpoint}#{}", self.kind).into()
+    }
+}
 
 #[link(name = "runtimeobject")]
 unsafe extern "system" {
@@ -36,7 +82,7 @@ unsafe extern "system" {
 type Set = unsafe extern "system" fn(*mut c_void, u32, i32, i32, *mut c_void) -> HRESULT;
 type Get = unsafe extern "system" fn(*mut c_void, u32, i32, i32, *mut *mut c_void) -> HRESULT;
 
-/// Which output each application has.
+/// Which devices each application has.
 struct Policy(IInspectable);
 
 impl Policy {
@@ -58,27 +104,29 @@ impl Policy {
     unsafe fn method(&self, place: usize) -> *const c_void {
         unsafe { *(*self.0.as_raw().cast::<*const *const c_void>()).add(place) }
     }
-    /// The path of the output chosen for a process's program. Empty if there is none.
-    fn get(&self, process: u32) -> HSTRING {
+    /// The path of the device chosen for a process's program. Empty if there is none.
+    fn get(&self, process: u32, flow: EDataFlow, role: ERole) -> HSTRING {
         let mut path = HSTRING::new();
         unsafe {
             let get: Get = std::mem::transmute(self.method(Self::SET + 1));
-            let _ = get(self.0.as_raw(), process, eRender.0, eMultimedia.0, (&raw mut path).cast());
+            let _ = get(self.0.as_raw(), process, flow.0, role.0, (&raw mut path).cast());
         }
         path
     }
-    fn set(&self, process: u32, path: &HSTRING) -> HRESULT {
-        // the third one is for calls, which apps ask for themselves
-        let set = |role: &ERole| unsafe {
-            let set: Set = std::mem::transmute(self.method(Self::SET));
-            set(self.0.as_raw(), process, eRender.0, role.0, std::mem::transmute_copy(path))
-        };
-        ROLES[..2].iter().map(set).find(|r| r.is_err()).unwrap_or_default()
+    fn is(&self, process: u32, way: &Way, path: &HSTRING) -> bool {
+        way.roles[..way.kept].iter().all(|role| self.get(process, way.flow, *role) == *path)
     }
-}
-
-fn path(endpoint: &str) -> HSTRING {
-    format!(r"\\?\SWD#MMDEVAPI#{endpoint}#{{e6327cad-dcec-4949-ae8a-991e976a79d2}}").into()
+    /// Sets the devices for the roles. If there are fewer, the first one is also for the others.
+    fn set(&self, process: u32, way: &Way, paths: &[HSTRING]) -> HRESULT {
+        let none = HSTRING::new();
+        let set = |(i, role): (usize, &ERole)| unsafe {
+            let path = paths.get(i).or(paths.first()).unwrap_or(&none);
+            let set: Set = std::mem::transmute(self.method(Self::SET));
+            set(self.0.as_raw(), process, way.flow.0, role.0, std::mem::transmute_copy(path))
+        };
+        // all of them, whatever happens with one
+        way.roles.iter().enumerate().map(set).fold(HRESULT(0), |all, one| if all.is_err() { all } else { one })
+    }
 }
 
 /// Applications that Windows didn't let us move
@@ -93,74 +141,104 @@ pub fn can_share(app: &str) -> bool {
     *POSSIBLE.get_or_init(|| Policy::new().is_some()) && virtual_usb::installed() && !refused().contains(app)
 }
 
-/// The default output for each role
+/// The default output and input for each role
 #[derive(Default)]
-struct Defaults([Option<String>; 3]);
+struct Defaults([[Option<String>; 3]; 2]);
 
 impl Defaults {
     /// Notes changes, and undoes those to a device that's only for the applications in the mixer.
-    fn look(&mut self, hidden: &[String], undo: bool) {
-        let Ok(ours) = wasapi::own_endpoints() else { return };
+    fn look(&mut self, ours: &[wasapi::Endpoint], hidden: &[String], undo: bool) {
         let is_hidden = |id: &str| ours.iter().any(|e| e.id == id && hidden.iter().any(|h| virtual_usb::belongs(e, h)));
-        for (role, last) in ROLES.into_iter().zip(&mut self.0) {
-            let Some(now) = wasapi::default_output(role) else { continue };
+        let all = [eRender, eCapture].into_iter().zip(&mut self.0);
+        for (flow, role, last) in all.flat_map(|(flow, all)| ROLES.into_iter().zip(all).map(move |(r, l)| (flow, r, l)))
+        {
+            let Some(now) = wasapi::default_endpoint(flow, role) else { continue };
             if !is_hidden(&now) {
                 *last = Some(now);
             } else if let Some(last) = last.as_ref().filter(|_| undo) {
-                let _ = wasapi::set_default_output(last, role);
+                let _ = wasapi::set_default_endpoint(last, role);
             }
         }
     }
 }
 
-/// The outputs an application had and has
+/// A device that Windows may make the default one
+struct New {
+    cable: String,
+    asked: Instant,
+    came: Option<Instant>,
+}
+
+impl New {
+    fn is_recent(&self, now: Instant) -> bool {
+        self.came.map_or(now < self.asked + SETUP, |came| now < came + NEW)
+    }
+}
+
+/// The devices an application had and has
 #[derive(Clone, Debug, PartialEq)]
 struct Moved {
-    before: String,
+    /// For as many roles as are kept
+    before: Vec<String>,
     there: String,
 }
 
 /// Those that aren't back where they were, by application. One that doesn't run can't be told, and Windows would send
-/// it to an output of ours the next time, so this is also kept for the next run of the mixer.
+/// it to a device of ours the next time, so this is also kept for the next run of the mixer.
 type Away = BTreeMap<String, Moved>;
-const AWAY: &str = "moved-apps";
 
-fn load_away() -> Away {
-    let text = files::folder().ok().and_then(|f| std::fs::read_to_string(f.join(AWAY)).ok()).unwrap_or_default();
+fn load_away(file: &str) -> Away {
+    let text = files::folder().ok().and_then(|f| std::fs::read_to_string(f.join(file)).ok()).unwrap_or_default();
     read_away(&text)
 }
 fn read_away(text: &str) -> Away {
     let line = |l: &str| {
         let mut parts = l.split('\t').map(String::from);
-        Some((parts.next()?, Moved { there: parts.next()?, before: parts.next()? }))
+        let (app, there, before) = (parts.next()?, parts.next()?, parts.collect::<Vec<_>>());
+        (!before.is_empty()).then_some((app, Moved { there, before }))
     };
     text.lines().filter_map(line).collect()
 }
 fn write_away(away: &Away) -> String {
-    away.iter().map(|(app, m)| format!("{app}\t{}\t{}\n", m.there, m.before)).collect()
+    away.iter().map(|(app, m)| format!("{app}\t{}\t{}\n", m.there, m.before.join("\t"))).collect()
+}
+
+struct Want {
+    app: String,
+    /// The virtual device's ID
+    cable: String,
+    /// Whose level is the application's, if it plays
+    source: Option<usize>,
 }
 
 struct App {
-    want: Routed,
+    want: Want,
     /// The processes that were told
     moved: HashSet<u32>,
     /// Since when Windows moves none of them
     refusing: Option<Instant>,
-    /// The endpoint it plays to and how loud it was made there
+    /// The endpoint it has and how loud it was made there
     endpoint: Option<String>,
     gain: f32,
 }
 
-struct State {
-    controls: Arc<Controls>,
+/// The applications that were given an output, or an input
+struct Moves {
+    way: &'static Way,
     apps: Vec<App>,
     away: Away,
+}
+
+struct State {
+    controls: Arc<Controls>,
+    plays: Moves,
+    records: Moves,
     cables: Vec<Cable>,
     rate: u32,
     /// The devices that aren't meant to be seen
     hidden: Vec<String>,
-    /// When there was a new one of those
-    new: Option<Instant>,
+    /// Those of them that are new
+    new: Vec<New>,
     defaults: Defaults,
     looked: Option<Instant>,
 }
@@ -176,42 +254,51 @@ fn gain(level: &Level) -> f32 {
 
 /// Makes what processes play to an endpoint so loud, without touching the volume that they and the user set.
 fn set_gain(processes: &[u32], endpoint: &str, gain: f32) {
-    for session in apps::sessions(Some(endpoint)).unwrap_or_default() {
+    for session in apps::sessions(eRender, Some(endpoint)).unwrap_or_default() {
         if processes.contains(&session.process) {
             session.set_gain(gain);
         }
     }
 }
 
-impl State {
+impl Moves {
+    fn new(way: &'static Way) -> Self {
+        Self { way, apps: vec![], away: load_away(way.file) }
+    }
+    fn is_idle(&self) -> bool {
+        self.apps.is_empty() && self.away.is_empty()
+    }
+
     fn save(&self) {
         // without it, only what a crash leaves behind isn't put right
-        let _ = files::folder().and_then(|f| files::write(&f.join(AWAY), &write_away(&self.away)));
+        let _ = files::folder().and_then(|f| files::write(&f.join(self.way.file), &write_away(&self.away)));
     }
 
     /// Lets an application return to where it was. False if it can't be told now.
-    fn send_back(policy: &Policy, app: &str, moved: &Moved) -> bool {
+    fn send_back(way: &Way, policy: &Policy, app: &str, moved: &Moved) -> bool {
         let there = HSTRING::from(&moved.there);
+        let before: Vec<_> = moved.before.iter().map(HSTRING::from).collect();
         let mut told = false;
         for process in apps::processes_of(app) {
             // not if the user has chosen something else since
-            told |= policy.get(process) != there || policy.set(process, &HSTRING::from(&moved.before)).is_ok();
+            let chosen = policy.get(process, way.flow, way.roles[0]) != there;
+            told |= chosen || policy.set(process, way, &before).is_ok();
         }
         told
     }
 
     fn remove(&mut self, policy: &Policy, app: App) {
-        if let Some(endpoint) = &app.endpoint {
+        if let Some(endpoint) = app.endpoint.as_ref().filter(|_| app.want.source.is_some()) {
             set_gain(&apps::processes_of(&app.want.app), endpoint, 1.0);
         }
         let key = app.want.app.to_lowercase();
-        if self.away.get(&key).is_some_and(|moved| Self::send_back(policy, &app.want.app, moved)) {
+        if self.away.get(&key).is_some_and(|moved| Self::send_back(self.way, policy, &app.want.app, moved)) {
             self.away.remove(&key);
             self.save();
         }
     }
 
-    fn set(&mut self, wanted: Vec<Routed>, cables: &[Cable], rate: u32, hidden: Vec<String>) {
+    fn set(&mut self, wanted: Vec<Want>) {
         let gone = |a: &App| !wanted.iter().any(|w| w.app.eq_ignore_ascii_case(&a.want.app));
         let (gone, stay): (Vec<_>, Vec<_>) = std::mem::take(&mut self.apps).into_iter().partition(gone);
         self.apps = stay;
@@ -232,52 +319,23 @@ impl State {
                 }
             }
         }
-        (self.cables, self.rate) = (cables.to_vec(), rate);
-        if hidden.iter().any(|h| !self.hidden.contains(h)) {
-            // from before they are there
-            self.defaults.look(&hidden, false);
-            self.new = Some(Instant::now());
-        }
-        self.hidden = hidden;
-    }
-
-    fn step(&mut self, policy: &Policy) {
-        let recent = self.new.is_some_and(|t| t.elapsed() < NEW);
-        // others mustn't play to a new device for longer than it takes to notice
-        let often = if recent { LOOK / 5 } else { LOOK };
-        let look = self.looked.is_none_or(|t| t.elapsed() >= often);
-        if look {
-            self.looked = Some(Instant::now());
-            if recent {
-                self.defaults.look(&self.hidden, true);
-            }
-            self.look(policy);
-        }
-        for app in &mut self.apps {
-            let gain = gain(&self.controls.sources[app.want.source]);
-            // also for sessions that are new
-            if let Some(endpoint) = app.endpoint.as_ref().filter(|_| look || app.gain != gain) {
-                set_gain(&apps::processes_of(&app.want.app), endpoint, gain);
-                app.gain = gain;
-            }
-        }
     }
 
     /// Moves processes that are new, or whose device is.
-    fn look(&mut self, policy: &Policy) {
-        if self.apps.is_empty() && self.away.is_empty() {
+    fn look(&mut self, policy: &Policy, cables: &[Cable], rate: u32) {
+        if self.is_idle() {
             return;
         }
+        let way = self.way;
         let (all, endpoints) = (apps::processes(), wasapi::own_endpoints().unwrap_or_default());
         let mut changed = false;
         for app in &mut self.apps {
             // not before it has its format, as that would interrupt the application again
             let ready = |e: &&wasapi::Endpoint| {
                 virtual_usb::belongs(e, &app.want.cable)
-                    && self
-                        .cables
+                    && cables
                         .iter()
-                        .any(|c| c.id == app.want.cable && (e.rate, e.channels) == (self.rate, c.channels as u32))
+                        .any(|c| c.id == app.want.cable && (e.rate, e.channels) == (rate, c.channels as u32))
             };
             app.endpoint = endpoints.iter().find(ready).map(|e| e.id.clone());
             let Some(endpoint) = &app.endpoint else {
@@ -285,19 +343,22 @@ impl State {
                 app.moved.clear();
                 continue;
             };
-            let there = path(endpoint);
+            let there = way.path(endpoint);
             let processes = apps::belonging_to(&all, &app.want.app);
             app.moved.retain(|p| processes.contains(p));
             let first = app.moved.is_empty();
             let key = app.want.app.to_lowercase();
             let mut failed = None;
             for process in processes.iter().filter(|p| !app.moved.contains(p)).copied().collect::<Vec<_>>() {
-                let now = policy.get(process);
-                if now == there && first && plays_elsewhere(&processes, endpoint) {
-                    // Windows remembered the device from another time, but what plays already hasn't moved
-                    let _ = policy.set(process, &HSTRING::new());
+                let before = way.roles[..way.kept].iter().map(|r| policy.get(process, way.flow, *r).to_string());
+                let before: Vec<_> = before.collect();
+                if policy.is(process, way, &there) && first && is_elsewhere(way.flow, &processes, endpoint) {
+                    // Windows remembered the device from another time, but what runs already hasn't moved
+                    let _ = policy.set(process, way, &[]);
                 }
-                let result = if policy.get(process) == there { HRESULT(0) } else { policy.set(process, &there) };
+                let there_now = policy.is(process, way, &there);
+                let result =
+                    if there_now { HRESULT(0) } else { policy.set(process, way, std::slice::from_ref(&there)) };
                 if result.is_err() {
                     // one that has just started can't be moved yet
                     failed = Some(result);
@@ -305,7 +366,7 @@ impl State {
                 }
                 let moved = self.away.entry(key.clone()).or_insert_with(|| {
                     changed = true;
-                    Moved { before: now.to_string(), there: String::new() }
+                    Moved { before, there: String::new() }
                 });
                 if moved.there != there.to_string() {
                     moved.there = there.to_string();
@@ -317,14 +378,16 @@ impl State {
                 None => app.refusing = None,
                 Some(_) if app.refusing.get_or_insert_with(Instant::now).elapsed() > PATIENCE => {
                     // from now on it's recorded
-                    refused().insert(app.want.app.clone());
+                    if app.want.source.is_some() {
+                        refused().insert(app.want.app.clone());
+                    }
                 }
                 _ => {}
             }
         }
         // those that weren't running when they should have returned
         let back = |(key, moved): &(&String, &Moved)| {
-            !self.apps.iter().any(|a| a.want.app.eq_ignore_ascii_case(key)) && Self::send_back(policy, key, moved)
+            !self.apps.iter().any(|a| a.want.app.eq_ignore_ascii_case(key)) && Self::send_back(way, policy, key, moved)
         };
         let back: Vec<_> = self.away.iter().filter(back).map(|(key, _)| key.clone()).collect();
         for key in back {
@@ -337,14 +400,62 @@ impl State {
     }
 }
 
-/// Whether some of these processes play, but none to this endpoint.
-fn plays_elsewhere(processes: &[u32], endpoint: &str) -> bool {
-    let sessions = apps::sessions(None).unwrap_or_default();
+impl State {
+    fn set(&mut self, plays: Vec<Want>, records: Vec<Want>, cables: &[Cable], rate: u32, hidden: Vec<String>) {
+        self.plays.set(plays);
+        self.records.set(records);
+        (self.cables, self.rate) = (cables.to_vec(), rate);
+        self.new.retain(|n| hidden.contains(&n.cable));
+        let asked = Instant::now();
+        let new = hidden.iter().filter(|h| !self.hidden.contains(h));
+        let new: Vec<_> = new.map(|h| New { cable: h.clone(), asked, came: None }).collect();
+        if !new.is_empty() {
+            // from before they are there
+            self.defaults.look(&wasapi::own_endpoints().unwrap_or_default(), &hidden, false);
+            self.new.extend(new);
+        }
+        self.hidden = hidden;
+    }
+
+    fn step(&mut self, policy: &Policy) {
+        self.new.retain(|n| n.is_recent(Instant::now()));
+        let recent = !self.new.is_empty();
+        // others mustn't play to a new device for longer than it takes to notice
+        let often = if recent { LOOK / 5 } else { LOOK };
+        let look = self.looked.is_none_or(|t| t.elapsed() >= often);
+        if look {
+            self.looked = Some(Instant::now());
+            if recent {
+                let ours = wasapi::own_endpoints().unwrap_or_default();
+                for new in self.new.iter_mut().filter(|n| n.came.is_none()) {
+                    new.came = ours.iter().any(|e| virtual_usb::belongs(e, &new.cable)).then(Instant::now);
+                }
+                self.defaults.look(&ours, &self.hidden, true);
+            }
+            self.plays.look(policy, &self.cables, self.rate);
+            self.records.look(policy, &self.cables, self.rate);
+        }
+        for app in &mut self.plays.apps {
+            let Some(source) = app.want.source else { continue };
+            let gain = gain(&self.controls.sources[source]);
+            // also for sessions that are new
+            if let Some(endpoint) = app.endpoint.as_ref().filter(|_| look || app.gain != gain) {
+                set_gain(&apps::processes_of(&app.want.app), endpoint, gain);
+                app.gain = gain;
+            }
+        }
+    }
+}
+
+/// Whether some of these processes play or record, but none with this endpoint.
+fn is_elsewhere(flow: EDataFlow, processes: &[u32], endpoint: &str) -> bool {
+    let sessions = apps::sessions(flow, None).unwrap_or_default();
     let mut playing = sessions.iter().filter(|s| s.playing && processes.contains(&s.process)).peekable();
     playing.peek().is_some() && playing.all(|s| s.endpoint != endpoint)
 }
 
-/// Keeps applications on the outputs of their inputs, as loud as their faders say. When dropped, they return to where
+/// Keeps applications on the outputs of their inputs, as loud as their faders say, and others on the microphones of their
+/// buses. When dropped, they return to where
 /// they were.
 pub struct Router {
     state: Arc<Mutex<State>>,
@@ -355,12 +466,12 @@ impl Router {
     pub fn new(controls: Arc<Controls>) -> Self {
         let state = State {
             controls,
-            apps: vec![],
-            away: load_away(),
+            plays: Moves::new(&PLAYS),
+            records: Moves::new(&RECORDS),
             cables: vec![],
             rate: 0,
             hidden: vec![],
-            new: None,
+            new: vec![],
             defaults: Defaults::default(),
             looked: None,
         };
@@ -368,11 +479,22 @@ impl Router {
     }
 
     /// `hidden` are the devices that are only for these applications. To be called before devices come or go.
-    pub fn set(&mut self, apps: Vec<Routed>, cables: &[Cable], rate: u32, hidden: Vec<String>) {
+    /// All other applications keep their microphones, so `_others` is only for Macs.
+    pub fn set(
+        &mut self,
+        apps: Vec<Routed>,
+        hearing: Vec<Hears>,
+        _others: Option<String>,
+        cables: &[Cable],
+        rate: u32,
+        hidden: Vec<String>,
+    ) {
+        let plays = apps.into_iter().map(|r| Want { app: r.app, cable: r.cable, source: Some(r.source) }).collect();
+        let records = hearing.into_iter().map(|h| Want { app: h.app, cable: h.cable, source: None }).collect();
         let idle = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.set(apps, cables, rate, hidden);
-            state.apps.is_empty() && state.away.is_empty()
+            state.set(plays, records, cables, rate, hidden);
+            state.plays.is_idle() && state.records.is_idle()
         };
         if idle || self.thread.is_some() {
             return;
@@ -394,7 +516,7 @@ impl Drop for Router {
             drop(stop);
             let _ = thread.join();
         }
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).set(vec![], &[], 0, vec![]);
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).set(vec![], vec![], &[], 0, vec![]);
     }
 }
 
@@ -404,10 +526,18 @@ mod tests {
 
     #[test]
     fn what_is_away_is_kept() {
-        let moved = |before: &str| Moved { before: before.into(), there: r"\\?\SWD#MMDEVAPI#{0}".into() };
-        let away: Away = [("a.exe".into(), moved("")), ("b c.exe".into(), moved("speakers"))].into();
+        let moved = |before: &[&str]| Moved {
+            before: before.iter().map(|b| (*b).into()).collect(),
+            there: r"\\?\SWD#MMDEVAPI#{0}".into(),
+        };
+        let away: Away = [
+            ("a.exe".into(), moved(&[""])),
+            ("b c.exe".into(), moved(&["speakers"])),
+            ("d.exe".into(), moved(&["", "a", ""])),
+        ]
+        .into();
         assert_eq!(read_away(&write_away(&away)), away);
-        assert!(read_away("nonsense\n\n").is_empty());
+        assert!(read_away("nonsense\n\na\tb\n").is_empty());
     }
 
     #[test]
@@ -422,5 +552,14 @@ mod tests {
         level.set_db(0.0);
         level.mute.store(true, Relaxed);
         assert_eq!(gain(&level), 0.0);
+    }
+
+    #[test]
+    fn a_device_is_new_from_when_it_comes() {
+        let asked = Instant::now();
+        let new = |came| New { cable: "b1".into(), asked, came };
+        let after = |seconds| asked + Duration::from_secs(seconds);
+        assert!(new(None).is_recent(after(60)) && !new(None).is_recent(after(301)));
+        assert!(new(Some(after(60))).is_recent(after(69)) && !new(Some(after(60))).is_recent(after(71)));
     }
 }

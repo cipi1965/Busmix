@@ -224,15 +224,16 @@ unsafe trait IPolicyConfig: IUnknown {
 }
 const POLICY_CONFIG: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
 
-pub fn default_output(role: ERole) -> Option<String> {
-    id(&unsafe { enumerator().ok()?.GetDefaultAudioEndpoint(eRender, role) }.ok()?)
+pub fn default_endpoint(flow: EDataFlow, role: ERole) -> Option<String> {
+    id(&unsafe { enumerator().ok()?.GetDefaultAudioEndpoint(flow, role) }.ok()?)
 }
-pub fn set_default_output(id: &str, role: ERole) -> Result<()> {
+/// Of its kind, which the device itself says
+pub fn set_default_endpoint(id: &str, role: ERole) -> Result<()> {
     com();
     unsafe {
         let config: IPolicyConfig = CoCreateInstance(&POLICY_CONFIG, None, CLSCTX_ALL).map_err(at("PolicyConfig"))?;
         let id = HSTRING::from(id);
-        config.set_default_endpoint(PCWSTR(id.as_ptr()), role).ok().map_err(at("choosing the default output"))
+        config.set_default_endpoint(PCWSTR(id.as_ptr()), role).ok().map_err(at("choosing the default device"))
     }
 }
 

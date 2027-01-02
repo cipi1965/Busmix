@@ -110,6 +110,24 @@ pub struct Routed {
     pub source: usize,
 }
 
+/// An application that records one of our virtual microphones instead of the default one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hears {
+    pub app: String,
+    /// The virtual microphone's ID
+    pub cable: String,
+}
+
+/// An application that records now
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Listener {
+    pub app: String,
+    /// Which of our virtual microphones, by their IDs
+    pub hears: Vec<String>,
+    /// Another microphone, perhaps besides
+    pub others: bool,
+}
+
 /// A virtual device, as applications see it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cable {
@@ -120,4 +138,6 @@ pub struct Cable {
     pub microphone: bool,
     /// 2, 4, 6 or 8
     pub channels: usize,
+    /// Only chosen applications use it. Others don't see it, where that's possible.
+    pub hidden: bool,
 }

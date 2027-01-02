@@ -28,10 +28,33 @@ pub struct Cable {
     /// `busmix:` and this; the mixer's side has `:mixer` after it.
     pub id: String,
     pub name: String,
-    /// Applications record from it, rather than play to it
-    pub microphone: bool,
+    pub kind: Kind,
     /// Of channels: 1 to 4
     pub pairs: u32,
+    /// For [`Kind::Shared`]: applications, and the IDs of the microphones they get. `*` is for all others; without it
+    /// they get what the mixer plays to this one.
+    pub gives: Vec<(String, String)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+    /// Applications play to it
+    Output,
+    /// They record from it
+    Microphone,
+    /// One that only a shared one gives to applications
+    Hidden,
+    /// It gives each application another microphone. It's there only while the program that wants it runs.
+    Shared,
+}
+
+impl Kind {
+    const ALL: [(Kind, &str); 4] =
+        [(Kind::Output, "out"), (Kind::Microphone, "mic"), (Kind::Hidden, "own"), (Kind::Shared, "app")];
+
+    fn microphone(self) -> bool {
+        self != Kind::Output
+    }
 }
 
 /// The rate of all devices, and the cables.
@@ -41,20 +64,27 @@ pub struct Setup {
     pub cables: Vec<Cable>,
 }
 
-/// One line for each cable: `mic` or `out`, its ID and its name, and its number of channels if that isn't 2, with tabs in
-/// between. Before them there can be one
+/// One line for each cable: `mic`, `out` or `own` (a hidden microphone), its ID and its name, and its number of channels
+/// if that isn't 2, with tabs in between. `app` is a shared microphone: after its name comes what it gives to whom, such
+/// as `com.example.calls=b1`. Before them there can be one
 /// with `rate` and the sample rate, if it isn't the usual one. None if anything is wrong.
 pub fn parse(text: &str) -> Option<Setup> {
     let mut ids = HashSet::new();
     let cable = |line: &str| {
         let mut parts = line.split('\t');
         let (kind, id, name) = (parts.next()?, parts.next()?, parts.next()?);
-        let microphone = match kind {
-            "mic" => true,
-            "out" => false,
-            _ => return None,
-        };
+        let kind = Kind::ALL.iter().find(|(_, word)| *word == kind)?.0;
         let known = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+        let gives = if kind == Kind::Shared {
+            let give = |part: &str| {
+                let (app, id) = part.rsplit_once('=')?;
+                let valid = !app.is_empty() && !app.chars().any(char::is_control) && id.chars().all(known);
+                valid.then(|| (app.to_owned(), id.to_owned()))
+            };
+            parts.by_ref().map(give).collect::<Option<_>>()?
+        } else {
+            vec![]
+        };
         let pairs = match parts.next() {
             Some(channels) => {
                 channels.parse().ok().filter(|c| c % 2 == 0 && (4..=2 * PAIRS as u32).contains(c)).map(|c| c / 2)?
@@ -67,7 +97,7 @@ pub fn parse(text: &str) -> Option<Setup> {
             && (1..=64).contains(&name.chars().count())
             && !name.chars().any(char::is_control)
             && ids.insert(id.to_owned());
-        valid.then(|| Cable { id: id.into(), name: name.into(), microphone, pairs })
+        valid.then(|| Cable { id: id.into(), name: name.into(), kind, pairs, gives })
     };
     // more than any valid list needs
     if text.len() > MAX * 400 {
@@ -81,12 +111,13 @@ pub fn parse(text: &str) -> Option<Setup> {
         None => (RATE, text),
     };
     let cables: Option<Vec<_>> = text.lines().map(cable).collect();
-    cables.filter(|c| c.len() <= MAX).map(|cables| Setup { rate, cables })
+    let shared = |c: &[Cable]| c.iter().filter(|c| c.kind == Kind::Shared).count();
+    cables.filter(|c| c.len() <= MAX && shared(c) <= 1).map(|cables| Setup { rate, cables })
 }
 
 /// Where a cable's audio is. Audio threads read only this, never the names.
 struct Slot {
-    /// 0 if free, otherwise its number (see `Side`), then two bits for its pairs less one, and one for a microphone
+    /// 0 if free, otherwise its number (see `Side`), then two bits for its pairs less one, and two for its kind
     state: AtomicU32,
     running: [AtomicU32; 2],
     /// Of both sides. While Core Audio changes one after the other they differ, and the sample times are so far apart
@@ -119,19 +150,37 @@ fn cables() -> MutexGuard<'static, Cables> {
 }
 
 pub fn list_text() -> String {
-    let line = |(_, c): &(u32, Cable)| {
+    text_of(|_| true)
+}
+/// What may come back after a restart: nobody would play to a shared microphone then.
+pub fn lasting_text() -> String {
+    text_of(|c| c.kind != Kind::Shared)
+}
+fn text_of(which: impl Fn(&Cable) -> bool) -> String {
+    let line = |c: &Cable| {
         let channels = if c.pairs == 1 { String::new() } else { format!("\t{}", 2 * c.pairs) };
-        format!("{}\t{}\t{}{channels}\n", if c.microphone { "mic" } else { "out" }, c.id, c.name)
+        let gives: String = c.gives.iter().map(|(app, id)| format!("\t{app}={id}")).collect();
+        let kind = Kind::ALL.iter().find(|(k, _)| *k == c.kind).map_or("", |(_, word)| word);
+        format!("{kind}\t{}\t{}{channels}{gives}\n", c.id, c.name)
     };
     let cables = cables();
     let rate = if cables.rate == RATE { String::new() } else { format!("rate\t{}\n", cables.rate) };
-    rate + &cables.all.iter().map(line).collect::<String>()
+    rate + &cables.all.iter().map(|(_, c)| c).filter(|c| which(c)).map(line).collect::<String>()
+}
+/// The cables without the shared microphone, if there is one.
+pub fn unshared() -> Option<Setup> {
+    let now = cables();
+    let all = now.all.iter().map(|(_, c)| c);
+    let cables: Vec<_> = all.filter(|c| c.kind != Kind::Shared).cloned().collect();
+    (cables.len() < now.all.len()).then_some(Setup { rate: now.rate, cables })
 }
 
 /// What Core Audio has to hear about after a change.
 #[derive(Default, PartialEq)]
 pub struct Changes {
     pub devices: bool,
+    /// Applications get other microphones
+    pub gives: bool,
     /// The devices and streams with another name
     pub renamed: Vec<AudioObjectID>,
     /// The devices that need another rate, and which. That happens only when Core Audio has stopped them.
@@ -147,12 +196,12 @@ pub fn set(Setup { rate, cables: list }: Setup) -> Changes {
     let before: Vec<u32> = old.iter().map(|(n, _)| *n).collect();
     let mut kept = vec![];
     for cable in list {
-        let what = |c: &Cable| (c.id.clone(), c.microphone, c.pairs);
+        let what = |c: &Cable| (c.id.clone(), c.kind, c.pairs);
         let same = old.iter().position(|(_, c)| what(c) == what(&cable));
         let number = same.map(|i| {
             let (number, was) = old.swap_remove(i);
-            let sides =
-                [false, true].map(|mixer| Side { number, mixer, microphone: cable.microphone, pairs: cable.pairs });
+            let sides = [false, true].map(|mixer| Side { number, mixer, kind: cable.kind, pairs: cable.pairs });
+            changes.gives |= was.gives != cable.gives;
             if new_rate {
                 changes.rates.extend(sides.iter().map(|s| (s.device(), rate)));
             }
@@ -176,13 +225,140 @@ pub fn set(Setup { rate, cables: list }: Setup) -> Changes {
             slot.running.iter().for_each(|r| r.store(0, SeqCst));
             slot.rates.iter().for_each(|r| r.store(rate, SeqCst));
             slot.ring.clear();
-            slot.state.store(next << 3 | (cable.pairs - 1) << 1 | cable.microphone as u32, SeqCst);
+            slot.state.store(next << 4 | (cable.pairs - 1) << 2 | cable.kind as u32, SeqCst);
             Some(next)
         });
         now.all.extend(number.map(|n| (n, cable)));
     }
     changes.devices = before != now.all.iter().map(|(n, _)| *n).collect::<Vec<_>>();
+    give(&now, &mut clients());
     changes
+}
+
+/// A program that Core Audio has told a shared microphone about.
+struct Client {
+    device: AudioObjectID,
+    id: u32,
+    pid: i32,
+    /// Its bundle identifier, or the name of its file if it has none
+    name: String,
+}
+static CLIENTS: Mutex<Vec<Client>> = Mutex::new(vec![]);
+
+fn clients() -> MutexGuard<'static, Vec<Client>> {
+    CLIENTS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Which cable a client hears, for audio threads: its device and ID, and the cable's number, or 0 for none.
+struct Gift {
+    to: AtomicU64,
+    cable: AtomicU32,
+}
+const GIFTS: usize = 2048;
+static GIVEN: [Gift; GIFTS] = [const { Gift { to: AtomicU64::new(0), cable: AtomicU32::new(0) } }; GIFTS];
+/// How many of them may be in use
+static LAST: AtomicU32 = AtomicU32::new(0);
+
+fn key(device: AudioObjectID, client: u32) -> u64 {
+    (device as u64) << 32 | client as u64
+}
+
+/// Whether a program belongs to an application: helpers are named after it.
+fn belongs(program: &str, app: &str) -> bool {
+    let (program, app) = (program.to_lowercase(), app.to_lowercase());
+    program.strip_prefix(&app).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+}
+
+/// Notes what every client hears. One that isn't noted hears nothing, never what's for another.
+fn give(cables: &Cables, clients: &mut Vec<Client>) {
+    let shared = cables.all.iter().find(|(_, c)| c.kind == Kind::Shared);
+    let Some((number, shared)) = shared else {
+        clients.clear();
+        GIVEN.iter().for_each(|g| g.to.store(0, Release));
+        LAST.store(0, Release);
+        return;
+    };
+    let device = Side { number: *number, kind: Kind::Shared, mixer: false, pairs: shared.pairs }.device();
+    clients.retain(|c| c.device == device);
+    let hears = |client: &Client| {
+        let process = format!("pid:{}", client.pid);
+        let own = shared.gives.iter().filter(|(app, _)| *app == process || belongs(&client.name, app));
+        // the one that says most about it
+        let own = own.max_by_key(|(app, _)| (*app == process, app.len()));
+        match own.or_else(|| shared.gives.iter().find(|(app, _)| app == "*")) {
+            // nothing if that microphone is gone
+            Some((_, id)) => {
+                let found = cables.all.iter().find(|(_, c)| c.id == *id && c.kind.microphone());
+                found.map_or(0, |(n, _)| *n)
+            }
+            None => *number,
+        }
+    };
+    let wanted: Vec<_> = clients.iter().map(|c| (key(c.device, c.id), hears(c))).collect();
+    // those that stay keep their place, so that they never miss one
+    for g in &GIVEN[..LAST.load(Acquire) as usize] {
+        let to = g.to.load(Acquire);
+        match wanted.iter().find(|(k, _)| *k == to) {
+            Some((_, cable)) => g.cable.store(*cable, Release),
+            None => g.to.store(0, Release),
+        }
+    }
+    for (to, cable) in wanted {
+        if GIVEN.iter().any(|g| g.to.load(Acquire) == to) {
+            continue;
+        }
+        let Some(free) = GIVEN.iter().position(|g| g.to.load(Acquire) == 0) else { return };
+        GIVEN[free].cable.store(cable, Release);
+        GIVEN[free].to.store(to, Release);
+        LAST.fetch_max(free as u32 + 1, AcqRel);
+    }
+}
+
+/// Core Audio says which programs there are before they record.
+pub fn add_client(id: AudioObjectID, client: u32, pid: i32, name: Option<String>) -> bool {
+    let Some(side) = device(id) else { return false };
+    if side.kind == Kind::Shared && !side.mixer {
+        let name = name.filter(|n| !n.is_empty()).or_else(|| program(pid)).unwrap_or_default();
+        let cables = cables();
+        let mut clients = clients();
+        clients.retain(|c| (c.device, c.id) != (id, client));
+        clients.push(Client { device: id, id: client, pid, name });
+        give(&cables, &mut clients);
+    }
+    true
+}
+pub fn remove_client(id: AudioObjectID, client: u32) -> bool {
+    let Some(side) = device(id) else { return false };
+    if side.kind == Kind::Shared && !side.mixer {
+        let cables = cables();
+        let mut clients = clients();
+        clients.retain(|c| (c.device, c.id) != (id, client));
+        give(&cables, &mut clients);
+    }
+    true
+}
+/// Whether this is the shared microphone that applications see
+pub fn is_shared(id: AudioObjectID) -> bool {
+    device(id).is_some_and(|side| side.kind == Kind::Shared && !side.mixer)
+}
+
+fn program(pid: i32) -> Option<String> {
+    let mut path = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    let len = unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
+    let path = std::str::from_utf8(path.get(..usize::try_from(len).ok()?)?).ok()?;
+    path.rsplit('/').next().map(str::to_owned)
+}
+
+/// What a client of the shared microphone hears: the first two channels of its cable.
+pub fn read_shared(device: AudioObjectID, client: u32, time: i64, audio: &mut [[f32; 2]]) {
+    let given = &GIVEN[..LAST.load(Acquire) as usize];
+    let number = given.iter().find(|g| g.to.load(Acquire) == key(device, client)).map(|g| g.cable.load(Acquire));
+    let slot = number.filter(|n| *n != 0).map(|n| (n, &SLOTS[n as usize % MAX]));
+    let state = slot.map(|(n, s)| (n, s.state.load(Acquire), &s.ring));
+    match state.filter(|(n, state, _)| state >> 4 == *n) {
+        Some((_, state, ring)) => ring.read_first(time, (state >> 2 & 3) as usize + 1, audio),
+        None => audio.fill([0.0; 2]),
+    }
 }
 
 /// A cable has four objects, from 2 on: the device applications see, its stream, and the same for the mixer.
@@ -198,7 +374,7 @@ enum Object {
 struct Side {
     /// Counts all cables there ever were, from 1
     number: u32,
-    microphone: bool,
+    kind: Kind,
     mixer: bool,
     pairs: u32,
 }
@@ -214,7 +390,7 @@ impl Side {
         self.slot().rates[self.mixer as usize].load(Acquire) as f64
     }
     fn input(self) -> bool {
-        self.microphone != self.mixer
+        self.kind.microphone() != self.mixer
     }
     /// Something of its cable, unless that has just been removed.
     fn cable(self, f: impl Fn(&Cable) -> String) -> Result<String, Failure> {
@@ -236,7 +412,7 @@ fn uid(cable: &Cable, mixer: bool) -> String {
 fn sides() -> Vec<(Side, String)> {
     let cables = cables();
     let both = |(number, c): &(u32, Cable)| {
-        let side = |mixer| Side { number: *number, microphone: c.microphone, mixer, pairs: c.pairs };
+        let side = |mixer| Side { number: *number, kind: c.kind, mixer, pairs: c.pairs };
         [false, true].map(|mixer| (side(mixer), uid(c, mixer)))
     };
     cables.all.iter().flat_map(both).collect()
@@ -249,10 +425,11 @@ fn object(id: AudioObjectID) -> Option<Object> {
     let index = id.checked_sub(2)?;
     let number = index / 4;
     let state = SLOTS[number as usize % MAX].state.load(Acquire);
-    if number == 0 || state >> 3 != number {
+    if number == 0 || state >> 4 != number {
         return None;
     }
-    let side = Side { number, microphone: state % 2 == 1, mixer: index & 2 != 0, pairs: (state >> 1 & 3) + 1 };
+    let kind = Kind::ALL[state as usize & 3].0;
+    let side = Side { number, kind, mixer: index & 2 != 0, pairs: (state >> 2 & 3) + 1 };
     Some(if index.is_multiple_of(2) { Object::Device(side) } else { Object::Stream(side) })
 }
 
@@ -362,11 +539,53 @@ fn text(s: impl Into<String>) -> Value {
     Value::Text(s.into())
 }
 
+/// The device that Core Audio is looking at to see if it can be the default input
+static LOOKED_AT: AtomicU32 = AtomicU32::new(0);
+
+/// Notes what Core Audio asks itself (no process does) just before it's answered. It makes no device the default whose
+/// format can't be mixed, which it finds out by asking whether it can be, and then for the format. Only to that the
+/// shared microphone says that it can be mixed: what comes to applications depends on what else Core Audio is told. If
+/// it ever asks in another order, this microphone can't be the default, but never do applications get another's sound.
+/// The questions come as messages, on any thread.
+pub fn asked(object: u32, address: &AudioObjectPropertyAddress, process: libc::pid_t) -> bool {
+    let Some(Object::Device(side) | Object::Stream(side)) = self::object(object) else { return false };
+    if process != 0 || side.kind != Kind::Shared || side.mixer {
+        return false;
+    }
+    let input = address.mScope == kAudioObjectPropertyScopeInput;
+    match address.mSelector {
+        kAudioDevicePropertyDeviceCanBeDefaultDevice if input => LOOKED_AT.store(side.device(), Relaxed),
+        // it may look for the streams in between
+        kAudioDevicePropertyStreams | kAudioObjectPropertyOwnedObjects => {}
+        what => {
+            let before = LOOKED_AT.swap(0, Relaxed);
+            // macOS 27 asks for the physical one
+            let format = [kAudioStreamPropertyPhysicalFormat, kAudioStreamPropertyVirtualFormat].contains(&what);
+            return format && object == before + 1;
+        }
+    }
+    false
+}
+
+/// The format for that question
+pub fn mixable(value: Value) -> Value {
+    let Value::Bytes { mut bytes, element } = value else { return value };
+    let at = std::mem::offset_of!(AudioStreamBasicDescription, mFormatFlags);
+    if let Some(flags) = bytes.get_mut(at..at + 4) {
+        let now = u32::from_ne_bytes([flags[0], flags[1], flags[2], flags[3]]);
+        flags.copy_from_slice(&(now & !kAudioFormatFlagIsNonMixable).to_ne_bytes());
+    }
+    Value::Bytes { bytes, element }
+}
+
 fn format(side: Side) -> AudioStreamBasicDescription {
+    // All clients of a device get one copy of its audio, unless it says that it can't be mixed: then each asks for its
+    // own. Apple doesn't document that; it's so in macOS 27.
+    let each = if side.kind == Kind::Shared && !side.mixer { kAudioFormatFlagIsNonMixable } else { 0 };
     AudioStreamBasicDescription {
         mSampleRate: side.rate(),
         mFormatID: kAudioFormatLinearPCM,
-        mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+        mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked | each,
         mBytesPerPacket: 8 * side.pairs,
         mFramesPerPacket: 1,
         mBytesPerFrame: 8 * side.pairs,
@@ -480,12 +699,12 @@ fn device_property(side: Side, address: &AudioObjectPropertyAddress) -> Result<V
         kAudioDevicePropertyClockDomain => one(0x6275_736d_u32),
         kAudioDevicePropertyDeviceIsAlive => one(1u32),
         kAudioDevicePropertyDeviceIsRunning => one((side.slot().running[side.mixer as usize].load(Relaxed) > 0) as u32),
-        kAudioDevicePropertyDeviceCanBeDefaultDevice => one((ours && !side.mixer) as u32),
+        kAudioDevicePropertyDeviceCanBeDefaultDevice => one((ours && !side.mixer && side.kind != Kind::Hidden) as u32),
         kAudioDevicePropertyDeviceCanBeDefaultSystemDevice => one((ours && !side.mixer && !side.input()) as u32),
         kAudioDevicePropertyLatency | kAudioDevicePropertySafetyOffset => one(0u32),
         kAudioDevicePropertyNominalSampleRate => one(side.rate()),
         kAudioDevicePropertyAvailableNominalSampleRates => one(rates(side.rate())),
-        kAudioDevicePropertyIsHidden => one(side.mixer as u32),
+        kAudioDevicePropertyIsHidden => one((side.mixer || side.kind == Kind::Hidden) as u32),
         kAudioDevicePropertyPreferredChannelsForStereo => one([1u32, 2]),
         kAudioDevicePropertyPreferredChannelLayout => layout(side.pairs),
         kAudioDevicePropertyZeroTimeStampPeriod => one(PERIOD),

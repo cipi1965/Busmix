@@ -95,11 +95,15 @@ static HOST: Host =
     Host { properties_changed, copy_from_storage, write_to_storage, delete_from_storage, request_configuration_change };
 
 fn set_text(text: &str) -> i32 {
+    set_text_as(0, text)
+}
+/// As the program with this process ID
+fn set_text_as(process: i32, text: &str) -> i32 {
     let (d, i) = driver();
     let text = CFString::from_str(text);
     let data: *const CFString = &*text;
     let a = address(LIST, GLOBAL);
-    unsafe { (i.set_property_data)(d, 1, 0, &a, 0, null(), 8, (&raw const data).cast()) }
+    unsafe { (i.set_property_data)(d, 1, process, &a, 0, null(), 8, (&raw const data).cast()) }
 }
 
 /// The plug-in for one test at a time, with the usual cables.
@@ -601,6 +605,142 @@ fn cables_come_go_and_change_names_while_others_run() {
     assert_eq!(ids().len(), 2 * MAX);
     assert_eq!(set_text(""), 0);
     assert!(ids().is_empty());
+}
+
+/// What a client hears of one frame that each of some cables plays.
+fn hears(id: u32, client: u32) -> [f32; 2] {
+    let (d, i) = driver();
+    let mut cycle: CycleInfo = unsafe { std::mem::zeroed() };
+    cycle.input.mSampleTime = 7e6;
+    let mut audio = [[9.0f32; 2]; 64];
+    let out = audio.as_mut_ptr().cast();
+    assert_eq!(unsafe { (i.do_io_operation)(d, id, id + 1, client, READ, 64, &cycle, out, null_mut()) }, 0);
+    assert!(audio.iter().all(|f| *f == audio[0]));
+    audio[0]
+}
+
+#[test]
+fn a_shared_microphone_gives_each_application_its_own() {
+    let _lease = lease();
+    let (d, i) = driver();
+    let me = 4321;
+    let shared = |gives: &str| {
+        format!("mic\tb1\tCall mic\nown\tb2\tRecording\t8\nout\tin1\tMusic\napp\tapps\tBusmix Microphone{gives}\n")
+    };
+    let first = shared("\tcom.example.Calls=b1\tcom.example.browser=b2");
+    assert_eq!(set_text_as(me, &first), 0);
+    assert_eq!(string(1, LIST), first);
+    // it's nothing for after a restart
+    stored("mic\tb1\tCall mic\nown\tb2\tRecording\t8\nout\tin1\tMusic\n");
+    let [b1, b2, apps] = ["b1", "b2", "apps"].map(|id| device(&format!("busmix:{id}")));
+    let can = |id| values::<u32>(id, kAudioDevicePropertyDeviceCanBeDefaultDevice, INPUT);
+    assert_eq!([can(b1), can(b2), can(apps)], [[1], [0], [1]]);
+    assert_eq!([b1, b2, apps].map(|id| value::<u32>(id, kAudioDevicePropertyIsHidden)), [0, 1, 0]);
+    // each client asks for itself only if the format says so
+    let flags = |id: u32| value::<AudioStreamBasicDescription>(id + 1, kAudioStreamPropertyVirtualFormat).mFormatFlags;
+    assert_eq!([b1, b2, apps].map(|id| flags(id) & kAudioFormatFlagIsNonMixable != 0), [false, false, true]);
+
+    let client = |id: u32, process: i32, name: Option<&str>, come: bool| {
+        let bundle = name.map(CFString::from_str);
+        let bundle = bundle.as_ref().map_or(null(), |b| &raw const **b);
+        let info = ClientInfo { id, process, native_endian: 1, bundle };
+        let what = if come { i.add_device_client } else { i.remove_device_client };
+        // Core Audio says it for every device
+        let all: Vec<u32> = values(1, kAudioPlugInPropertyDeviceList, GLOBAL);
+        for id in all {
+            let e = unsafe { what(d, id, &info) };
+            // the shared one may go while it's being said
+            assert!(e == 0 || !come, "{e:#x}");
+        }
+    };
+    client(1, 100, Some("com.example.calls"), true);
+    client(2, 101, Some("com.example.browser.helper.Renderer"), true);
+    client(3, 102, Some("com.example.browserish"), true);
+    client(4, 103, None, true);
+    client(5, me, Some("dev.busmix.app"), true);
+    let play = || {
+        for (id, pairs, sound) in [("b1", 1, 0.1), ("b2", 4, 0.2), ("apps", 1, 0.5)] {
+            let mut block = vec![[9.0; 2]; 64 * pairs as usize];
+            block.iter_mut().step_by(pairs as usize).for_each(|f| *f = [sound, -sound]);
+            assert_eq!(wide_io(device(&format!("busmix:{id}:mixer")), WRITE, 7e6, pairs, &mut block), 0);
+        }
+    };
+    play();
+    let all = || [1, 2, 3, 4, 99].map(|c| hears(apps, c)[0]);
+    assert_eq!(all(), [0.1, 0.2, 0.5, 0.5, 0.0], "one that nobody announced hears nothing");
+    assert_eq!(hears(apps, 2), [0.2, -0.2], "the first two channels");
+
+    // other choices, while they record
+    assert_eq!(set_text_as(me, &shared("\tpid:103=b2\t*=b1")), 0);
+    assert_eq!(device("busmix:apps"), apps, "nobody may lose it");
+    assert_eq!(all(), [0.1, 0.1, 0.1, 0.2, 0.0]);
+    assert_eq!(set_text_as(me, &shared("\tcom.example.calls=gone")), 0);
+    assert_eq!(all(), [0.0, 0.5, 0.5, 0.5, 0.0], "never another one's");
+    client(3, 102, Some("com.example.browserish"), false);
+    assert_eq!(all(), [0.0, 0.5, 0.0, 0.5, 0.0]);
+
+    // very many come and go
+    for n in 0..5000 {
+        client(1000 + n, 7, Some("x"), true);
+        assert_eq!(hears(apps, 1000 + n)[0], 0.5);
+        client(1000 + n, 7, Some("x"), false);
+    }
+
+    // it goes with the program that wanted it, and the others stay
+    assert_eq!(set_text_as(me, &first), 0);
+    client(5, me, Some("dev.busmix.app"), false);
+    assert_eq!(device("busmix:apps"), kAudioObjectUnknown);
+    assert_eq!((device("busmix:b1"), device("busmix:b2")), (b1, b2));
+
+    for bad in ["\tnothing", "\t=b1", "\ta=b 1", "\n app\ttwo\tTwo", "\napp\ttwo\tTwo"] {
+        assert_ne!(set_text(&shared(bad)), 0, "{bad:?}");
+    }
+}
+
+#[test]
+fn the_shared_microphone_can_be_the_default() {
+    let _lease = lease();
+    assert_eq!(set_text(&format!("{}app\tall\tAll\tone=b1\n", text_of(&CABLES))), 0);
+    let all = device("busmix:all");
+    let ask = |object: u32, selector: u32, scope: u32, process: libc::pid_t| {
+        let (d, i) = driver();
+        let (a, mut data, mut used) = (address(selector, scope), [0u8; 256], 0);
+        let e = unsafe {
+            (i.get_property_data)(d, object, process, &a, 0, null(), 256, &mut used, data.as_mut_ptr().cast())
+        };
+        assert_eq!(e, 0);
+        data
+    };
+    let apart = |process: libc::pid_t| {
+        let data = ask(all + 1, kAudioStreamPropertyPhysicalFormat, GLOBAL, process);
+        let format = unsafe { data.as_ptr().cast::<AudioStreamBasicDescription>().read_unaligned() };
+        format.mFormatFlags & kAudioFormatFlagIsNonMixable != 0
+    };
+    let look = |process| ask(all, kAudioDevicePropertyDeviceCanBeDefaultDevice, INPUT, process);
+    assert!(apart(0) && apart(7));
+    // only right after that question, once, and only for Core Audio itself
+    look(0);
+    assert!(!apart(0) && apart(0));
+    look(0);
+    assert!(apart(7) && !apart(0));
+    look(7);
+    assert!(apart(0));
+    // it sets a device up after other questions
+    look(0);
+    ask(all, kAudioDevicePropertySafetyOffset, INPUT, 0);
+    assert!(apart(0));
+    look(0);
+    ask(all + 1, kAudioStreamPropertyStartingChannel, GLOBAL, 0);
+    assert!(apart(0));
+    // which come on any thread, between those about other devices
+    look(0);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            ask(device("busmix:b1") + 1, kAudioStreamPropertyPhysicalFormat, GLOBAL, 0);
+            assert!(!apart(0));
+        });
+    });
+    assert_eq!(set_text(&text_of(&CABLES)), 0);
 }
 
 #[test]

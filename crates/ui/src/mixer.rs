@@ -22,13 +22,14 @@ use crate::updates;
 use crate::vban::Panels;
 use busmix_io::engine::{BUSES, CHANNELS, Cell, Controls, INPUTS, Level, Routes};
 use busmix_io::{
-    App, Bus, Config, Device, From, Goes, Input, Layout, PluginStatus, Recorder, Sendspin, Session, SlotStatus, Source,
-    SourcePlace, Status, Strip, fader_decibels, fader_position, files, new_id, platform,
+    App, Bus, Config, Device, From, Goes, Input, Layout, Listener, PluginStatus, Recorder, Sendspin, Session,
+    SlotStatus, Source, SourcePlace, Status, Strip, fader_decibels, fader_position, files, new_id, platform,
 };
 use gpui::{
     AnyWindowHandle, AppContext, Context, Entity, FocusHandle, KeyDownEvent, MouseButton, MouseMoveEvent, Pixels,
     Point, ScrollHandle, Size, Window, WindowBounds, px, size,
 };
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
@@ -160,12 +161,16 @@ pub struct Drag {
 pub enum List {
     Strip(Fader),
     Sources(usize),
+    /// The applications that record a bus
+    Listeners(usize),
     /// Of a physical bus, or for a new one
     Outputs(Option<usize>),
     /// Buffer and sample rate
     Sound,
     /// The buses that can be the main output
     Main,
+    /// The microphones for applications that have no bus
+    OtherMicrophone,
     /// Who may set the mixer from elsewhere
     Remote,
     /// Opening with the computer, and closing
@@ -305,6 +310,13 @@ pub struct Mixer {
     pub shown: Shown,
     /// What the open loudness tab shows
     pub course: Course,
+    /// Who records now, and what applications are called
+    pub listeners: Vec<Listener>,
+    pub app_names: BTreeMap<String, String>,
+    /// The name of the microphone for applications that have no bus, when the settings were opened
+    pub other_microphone: String,
+    #[cfg(any(test, feature = "pictures"))]
+    pub pretend_listeners: Option<Vec<Listener>>,
     /// The value that's being typed
     pub typing: Option<Typing>,
     /// The strip that's being dragged to another place
@@ -466,6 +478,11 @@ impl Mixer {
             dragged: false,
             shown: Shown::default(),
             course: Course::default(),
+            listeners: vec![],
+            app_names: BTreeMap::new(),
+            other_microphone: String::new(),
+            #[cfg(any(test, feature = "pictures"))]
+            pretend_listeners: None,
             typing: None,
             moving: None,
             reach: None,
@@ -545,6 +562,7 @@ impl Mixer {
         if list == List::Settings {
             self.login.found(login::state());
             self.updates = updates::state();
+            self.other_microphone = self.find_other_microphone();
         }
         self.session.watch_vban(matches!(list, List::Streams(_)));
         self.vban.look();
@@ -588,7 +606,10 @@ impl Mixer {
 
     /// Finds what an open list offers.
     pub fn find_devices(&self, list: List, cx: &mut Context<Self>) {
-        let find = || (platform::devices().unwrap_or_default(), platform::apps().unwrap_or_default());
+        let find = move || match list {
+            List::Listeners(_) => (vec![], platform::recorders().unwrap_or_default()),
+            _ => (platform::devices().unwrap_or_default(), platform::apps().unwrap_or_default()),
+        };
         cx.spawn(async move |this, cx| {
             platform::try_devices();
             loop {
@@ -787,6 +808,12 @@ impl Mixer {
             cx.notify();
             return;
         }
+        if let (Act::Hears(app, on), List::Listeners(bus)) = (&act, list) {
+            // the same here
+            self.problem = self.session.set_heard_by(bus, app, *on).err();
+            cx.notify();
+            return;
+        }
         if let (Act::Streams, List::Sources(input)) = (&act, list) {
             self.open_menu(List::Streams(input), window, cx);
             return;
@@ -800,6 +827,15 @@ impl Mixer {
         if let Act::Buffer(device, buffer) = act {
             self.problem = self.session.set_buffer(&device, buffer).err();
             cx.notify();
+            return;
+        }
+        if let Act::OtherMicrophone(id) = act {
+            self.session.set_microphone(id);
+            self.open_menu(List::Settings, window, cx);
+            return;
+        }
+        if act == Act::Settings {
+            self.open_menu(List::Settings, window, cx);
             return;
         }
         if let Act::Main(bus) = act {
@@ -940,6 +976,7 @@ impl Mixer {
             (status.server, status.streaming) = (Some(server.name.clone()), true);
             (status.paired, status.format) = (vec![server.clone()], [48_000, 16, 2]);
         }
+        self.update_hearing();
         self.update_vban();
         self.update_scenes();
         self.update_recorders();
@@ -2696,6 +2733,58 @@ mod tests {
         assert_eq!((config(&view, cx).inputs[0].channels, kept(cx)), (2, 0));
         cx.simulate_keystrokes("escape");
         assert!(cx.debug_bounds("channels-bus-0").is_none(), "nothing is known of a device that isn't there");
+    }
+
+    #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "GPUI knows where things are only in debug builds")]
+    fn applications_are_given_a_bus(cx: &mut TestAppContext) {
+        let (view, cx) = open(None, cx);
+        let heard = |cx: &mut VisualTestContext| {
+            config(&view, cx).buses.into_iter().map(|b| b.heard_by.join(" ")).collect::<Vec<_>>()
+        };
+        let found = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            let app = |id: &str, name: &str| App { id: id.into(), name: name.into(), playing: false, regular: true };
+            view.update(cx, |m, cx| {
+                m.menu.as_mut().unwrap().found = Some((vec![], vec![app("test.chat", "Chat"), app("test.obs", "OBS")]));
+                cx.notify();
+            });
+        };
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("add-listener-0").is_none(), "a physical one");
+        click(cx, "add-listener-1");
+        found(cx);
+        // the list stays open for more
+        click(cx, "choice-Chat");
+        click(cx, "choice-OBS");
+        assert_eq!(heard(cx), ["", "test.chat test.obs", ""]);
+        cx.simulate_keystrokes("escape");
+        // a row of its own, which opens the list too
+        assert!(cx.debug_bounds("hears-1-test.chat").is_some());
+        click(cx, "hears-1-test.obs");
+        found(cx);
+        click(cx, "choice-OBS");
+        assert_eq!(heard(cx), ["", "test.chat", ""]);
+        cx.simulate_keystrokes("escape");
+        // to another bus
+        click(cx, "add-listener-2");
+        found(cx);
+        click(cx, "choice-Chat");
+        cx.simulate_keystrokes("escape");
+        assert_eq!(heard(cx), ["", "", "test.chat"]);
+        // one that keeps its own microphone takes a line more
+        cx.run_until_parked();
+        let height = |cx: &mut VisualTestContext| cx.debug_bounds("hears-2-test.chat").unwrap().size.height;
+        let quiet = height(cx);
+        view.update(cx, |m, cx| {
+            m.pretend_listeners = Some(vec![Listener { app: "test.chat".into(), hears: vec![], others: true }]);
+            m.update();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(height(cx) > quiet);
+        view.update(cx, |m, _| m.session.undo().unwrap());
+        assert_eq!(heard(cx), ["", "test.chat", ""]);
     }
 
     #[gpui::test]

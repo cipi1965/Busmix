@@ -23,6 +23,12 @@ pub enum Act {
     Volume(bool),
     /// Whether Sendspin servers can play a bus elsewhere
     Sendspin(bool),
+    /// Chooses what all applications record that have no bus, or the default input
+    OtherMicrophone(Option<String>),
+    /// Back to the settings
+    Settings,
+    /// Whether an application records a bus
+    Hears(String, bool),
     /// Shows the VBAN streams an input can have
     Streams,
     /// Whether a bus is sent with VBAN
@@ -91,7 +97,7 @@ pub enum Row {
     Back(String, Act),
 }
 
-fn item(text: impl Into<String>, detail: impl Into<String>, chosen: bool, act: Act) -> Row {
+pub fn item(text: impl Into<String>, detail: impl Into<String>, chosen: bool, act: Act) -> Row {
     Row::Item { text: text.into(), detail: detail.into(), chosen, act }
 }
 
@@ -617,6 +623,7 @@ mod tests {
             name: "X".into(),
             channels: 2,
             goes: Goes::Device(d.into()),
+            heard_by: vec![],
             recorder: None,
             outputs: vec![],
             sendspin: false,
@@ -677,6 +684,7 @@ mod tests {
             name: "X".into(),
             channels: 2,
             goes: Goes::Device("asio:1".into()),
+            heard_by: vec![],
             recorder: None,
             outputs: vec![],
             sendspin: false,
@@ -794,6 +802,7 @@ mod tests {
             name: name.into(),
             channels: 2,
             goes,
+            heard_by: vec![],
             recorder: None,
             outputs: vec![],
             sendspin: false,

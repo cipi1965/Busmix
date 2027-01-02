@@ -7,9 +7,9 @@ mod usbip;
 mod virtual_usb;
 mod wasapi;
 
-pub use apps::{app_name, apps};
+pub use apps::{app_name, apps, listeners, recorders};
 pub use asio::{show_panel, try_device, try_devices};
-pub use route::{Router, can_share};
+pub use route::{HEARS, PASSES, Router, can_share, usual_microphone};
 pub use virtual_usb::{open_virtual_microphone, open_virtual_output, set_cables};
 pub use wasapi::{Dial, open_app, raw, volume};
 

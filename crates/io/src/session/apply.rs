@@ -96,6 +96,9 @@ impl Session {
         if wanted.buffers != layout.buffers {
             self.edit(|l| l.buffers = wanted.buffers.clone());
         }
+        if wanted.microphone != layout.microphone {
+            self.set_microphone(wanted.microphone.clone());
+        }
         tried(self.set_vban_port(wanted.vban_port.port));
 
         // what there is
@@ -341,6 +344,14 @@ impl Session {
         }
         if self.layout().bus(index).is_some_and(|b| b.outputs != wanted.outputs) {
             self.set_bus_outputs(index, &wanted.outputs)?;
+        }
+        if place.heard_by != wanted.heard_by {
+            // it may just have been taken from another one, which gets there on its own
+            self.edit(|l| {
+                let all = &wanted.heard_by;
+                l.buses.iter_mut().for_each(|b| b.heard_by.retain(|a| !all.iter().any(|w| w.eq_ignore_ascii_case(a))));
+                l.buses.iter_mut().filter(|b| b.index == index).for_each(|b| b.heard_by = all.clone());
+            });
         }
         if place.sendspin != wanted.sendspin {
             self.set_sendspin(index, wanted.sendspin);

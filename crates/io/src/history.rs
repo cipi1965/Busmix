@@ -144,11 +144,13 @@ fn describe(edits: &[Edit], before: &Config, after: &Config) -> String {
                 "loudness_target" => "Loudness target",
                 "device" => "Device",
                 "recorder" => "Format",
+                "heard_by" => "Applications",
                 _ => "Settings",
             };
             format!("{what} of {name}")
         }
         ["sound", "main", ..] => "Main output".into(),
+        ["sound", "microphone", ..] => "Microphone for all other applications".into(),
         ["sound", ..] => "Sample rate and buffer".into(),
         ["faders", ..] => "Range of faders".into(),
         ["vban", ..] => "Port for VBAN".into(),

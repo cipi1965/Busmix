@@ -2,6 +2,7 @@
 
 use crate::choices::{self, Act, Row};
 use crate::effects::MOST;
+use crate::hearing::{self, HEARS};
 use crate::look::*;
 use crate::mixer::{Fader, Held, List, Menu, Mixer, is_waiting, position, route_position};
 use crate::order::Kind;
@@ -572,6 +573,13 @@ impl Mixer {
                     below = below.child(div().flex_none().flex().justify_between().child(change).children(volume));
                     under = Some(list);
                 }
+                let apart = physical || self.layout.bus(b).is_none_or(|b| b.recorder.is_some());
+                if HEARS && !apart {
+                    let list = List::Listeners(b);
+                    below = below.children(self.hearing(b, cx));
+                    below = below.child(link(format!("add-listener-{b}"), "+ Add application", list, cx));
+                    under = Some(list);
+                }
                 below = below.children(self.sendspin_state(Strip::Bus(b), name, cx));
                 below = below.children(self.sent_state(b, cx));
             }
@@ -744,9 +752,20 @@ impl Mixer {
             }
             List::Virtual => ("Add a bus", Some(choices::virtual_kinds()), 218.),
             List::Main => ("Main output", Some(choices::main_output(&self.layout, &self.status)), 300.),
+            List::OtherMicrophone => {
+                let chosen = self.layout.microphone.as_deref();
+                let usual = busmix_io::platform::usual_microphone;
+                let rows = found.map(|(devices, _)| hearing::microphones(chosen, devices, usual));
+                ("Microphone for all other applications", rows, 340.)
+            }
             List::Sources(input) => {
                 let rows = found.map(|(devices, apps)| choices::sources(&self.layout, input, devices, apps, label));
                 ("Sources", rows, DEVICES_WIDTH)
+            }
+            List::Listeners(bus) => {
+                let name = |app: &str| self.app_name(app);
+                let rows = found.map(|(_, apps)| hearing::rows(&self.layout, bus, apps, &self.listeners, name));
+                ("Applications", rows, 320.)
             }
             // drawn by their own panels
             List::Remote
@@ -784,7 +803,17 @@ impl Mixer {
         };
         let mut below = 0;
         let mut items: Vec<AnyElement> = match rows {
-            None => vec![div().p(px(8.)).text_color(rgb(SECONDARY)).child("Looking for devices").into_any_element()],
+            None => vec![
+                div()
+                    .p(px(8.))
+                    .text_color(rgb(SECONDARY))
+                    .child(if matches!(menu.list, List::Listeners(_)) {
+                        "Looking for applications"
+                    } else {
+                        "Looking for devices"
+                    })
+                    .into_any_element(),
+            ],
             Some(rows) => {
                 // what's under the line is always visible
                 below = rows.iter().rposition(|r| *r == Row::Line).map_or(0, |line| rows.len() - line);
@@ -988,7 +1017,9 @@ impl Mixer {
         let open = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
             this.open_menu(list, window, cx);
         };
-        let shown = self.menu.as_ref().filter(|m| m.list == list).map(|menu| match list {
+        // the settings lead to another list in their place
+        let here = |m: &&Menu| m.list == list || (m.list, list) == (List::OtherMicrophone, List::Settings);
+        let shown = self.menu.as_ref().filter(here).map(|menu| match menu.list {
             List::Remote => self.remote_panel(&menu.focus, cx),
             List::Settings => self.settings_panel(&menu.focus, cx),
             List::Scenes => self.scenes_panel(&menu.focus, cx),

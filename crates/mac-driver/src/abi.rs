@@ -36,6 +36,16 @@ pub struct CycleInfo {
     pub device_ticks_per_frame: f64,
 }
 
+/// `AudioServerPlugInClientInfo`
+#[repr(C)]
+pub struct ClientInfo {
+    pub id: u32,
+    pub process: libc::pid_t,
+    pub native_endian: u8,
+    /// Null for programs that have none
+    pub bundle: *const CFString,
+}
+
 /// `AudioServerPlugInDriverInterface`
 #[repr(C)]
 pub struct Interface {
@@ -46,8 +56,8 @@ pub struct Interface {
     pub initialize: unsafe extern "C" fn(Driver, *const Host) -> i32,
     pub create_device: extern "C" fn(Driver, *const c_void, *const c_void, *mut u32) -> i32,
     pub destroy_device: extern "C" fn(Driver, u32) -> i32,
-    pub add_device_client: extern "C" fn(Driver, u32, *const c_void) -> i32,
-    pub remove_device_client: extern "C" fn(Driver, u32, *const c_void) -> i32,
+    pub add_device_client: unsafe extern "C" fn(Driver, u32, *const ClientInfo) -> i32,
+    pub remove_device_client: unsafe extern "C" fn(Driver, u32, *const ClientInfo) -> i32,
     pub perform_configuration_change: extern "C" fn(Driver, u32, u64, *mut c_void) -> i32,
     pub abort_configuration_change: extern "C" fn(Driver, u32, u64, *mut c_void) -> i32,
     pub has_property: unsafe extern "C" fn(Driver, u32, libc::pid_t, Address) -> u8,
@@ -77,8 +87,8 @@ static INTERFACE: Interface = Interface {
     initialize,
     create_device,
     destroy_device,
-    add_device_client: client,
-    remove_device_client: client,
+    add_device_client,
+    remove_device_client,
     perform_configuration_change: change_rate,
     abort_configuration_change: keep_rate,
     has_property,
@@ -160,8 +170,19 @@ fn status(ok: bool) -> i32 {
     if ok { 0 } else { kAudioHardwareBadObjectError }
 }
 
-extern "C" fn client(_: Driver, device: u32, _: *const c_void) -> i32 {
-    status(objects::is_device(device))
+unsafe extern "C" fn add_device_client(_: Driver, device: u32, info: *const ClientInfo) -> i32 {
+    let Some(info) = (unsafe { info.as_ref() }) else { return ILLEGAL };
+    let bundle = unsafe { info.bundle.as_ref() }.map(|b| b.to_string());
+    status(objects::add_client(device, info.id, info.process, bundle))
+}
+unsafe extern "C" fn remove_device_client(_: Driver, device: u32, info: *const ClientInfo) -> i32 {
+    let Some(info) = (unsafe { info.as_ref() }) else { return ILLEGAL };
+    let shared = objects::is_shared(device);
+    let known = objects::remove_client(device, info.id);
+    if shared {
+        host::ended(info.process);
+    }
+    status(known)
 }
 /// The only change there is: `action` is the new sample rate.
 extern "C" fn change_rate(_: Driver, device: u32, action: u64, _: *mut c_void) -> i32 {
@@ -235,7 +256,7 @@ unsafe extern "C" fn get_property_data_size(
 unsafe extern "C" fn get_property_data(
     _: Driver,
     object: u32,
-    _: libc::pid_t,
+    process: libc::pid_t,
     address: Address,
     qualifier_size: u32,
     qualifier: *const c_void,
@@ -246,7 +267,9 @@ unsafe extern "C" fn get_property_data(
     if out_size.is_null() || out.is_null() {
         return ILLEGAL;
     }
+    let as_default = !address.is_null() && objects::asked(object, unsafe { &*address }, process);
     let value = match unsafe { property(object, address, qualifier_size, qualifier) } {
+        Ok(value) if as_default => objects::mixable(value),
         Ok(value) => value,
         Err(e) => return e,
     };
@@ -279,7 +302,7 @@ unsafe extern "C" fn get_property_data(
 unsafe extern "C" fn set_property_data(
     _: Driver,
     object: u32,
-    _: libc::pid_t,
+    process: libc::pid_t,
     address: Address,
     _: u32,
     _: *const c_void,
@@ -298,6 +321,7 @@ unsafe extern "C" fn set_property_data(
         let text = unsafe { data.cast::<*const CFString>().read_unaligned().as_ref() };
         return match text.and_then(|t| objects::parse(&t.to_string())) {
             Some(setup) => {
+                host::set_owner(process);
                 host::set(setup);
                 0
             }
@@ -380,7 +404,7 @@ unsafe extern "C" fn do_io_operation(
     _: Driver,
     device: u32,
     stream: u32,
-    _: u32,
+    client: u32,
     operation: u32,
     frames: u32,
     cycle: *const CycleInfo,
@@ -398,6 +422,9 @@ unsafe extern "C" fn do_io_operation(
     };
     let audio = unsafe { std::slice::from_raw_parts_mut(buffer.cast::<[f32; 2]>(), frames as usize * pairs) };
     match operation {
+        READ if objects::is_shared(device) => {
+            objects::read_shared(device, client, cycle.input.mSampleTime as i64, audio)
+        }
         READ if input => ring.read(cycle.input.mSampleTime as i64, pairs, audio),
         WRITE if !input => ring.write(cycle.output.mSampleTime as i64, pairs, audio),
         _ => return UNSUPPORTED,

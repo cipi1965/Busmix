@@ -398,6 +398,10 @@ pub struct Bus {
     /// Whether music programs can record a virtual bus from the mixer's own ASIO device (Windows)
     #[serde(default, skip_serializing_if = "is_default")]
     pub daw: bool,
+    /// The applications that record a virtual bus instead of a microphone: program names on Windows, bundle identifiers on
+    /// a Mac. Each is only in one bus.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub heard_by: Vec<String>,
     /// A virtual bus that's recorded into files
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recorder: Option<Recorder>,
@@ -511,6 +515,7 @@ impl Bus {
             adaptive: false,
             microphone: false,
             daw: false,
+            heard_by: vec![],
             recorder: None,
             sendspin: false,
             vban: vban::Sent::default(),
@@ -606,6 +611,9 @@ pub struct Config {
     pub buffers: BTreeMap<String, u32>,
     /// The ID of the bus whose device is the clock for all others while it's connected
     pub main: Option<String>,
+    /// The ID of the microphone for all applications that don't record a bus, while some do (Mac). Without it, it's the
+    /// default input.
+    pub microphone: Option<String>,
     pub inputs: Vec<Input>,
     /// Without that one, the first with a connected device is the clock
     pub buses: Vec<Bus>,
@@ -659,27 +667,42 @@ struct FileSound {
     buffer: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     main: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    microphone: Option<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     devices: BTreeMap<String, u32>,
 }
 impl Default for FileSound {
     fn default() -> Self {
         let Sound { rate, buffer } = Sound::default();
-        Self { rate, buffer, main: None, devices: BTreeMap::new() }
+        Self { rate, buffer, main: None, microphone: None, devices: BTreeMap::new() }
     }
 }
 
 impl std::convert::From<File> for Config {
     fn from(File { sound, vban, faders, inputs, buses, scenes, controls, midi }: File) -> Self {
-        let FileSound { rate, buffer, main, devices } = sound;
+        let FileSound { rate, buffer, main, microphone, devices } = sound;
         let sound = Sound { rate, buffer };
-        Self { sound, buffers: devices, main, inputs, buses, vban_port: vban, faders, scenes, controls, midi }
+        Self {
+            sound,
+            buffers: devices,
+            main,
+            microphone,
+            inputs,
+            buses,
+            vban_port: vban,
+            faders,
+            scenes,
+            controls,
+            midi,
+        }
     }
 }
 impl std::convert::From<Config> for File {
     fn from(config: Config) -> Self {
-        let Config { sound, buffers, main, inputs, buses, vban_port, faders, scenes, controls, midi } = config;
-        let sound = FileSound { rate: sound.rate, buffer: sound.buffer, main, devices: buffers };
+        let Config { sound, buffers, main, microphone, inputs, buses, vban_port, faders, scenes, controls, midi } =
+            config;
+        let sound = FileSound { rate: sound.rate, buffer: sound.buffer, main, microphone, devices: buffers };
         Self { sound, vban: vban_port, faders, inputs, buses, scenes, controls, midi }
     }
 }
@@ -698,7 +721,7 @@ pub(crate) fn free_number(used: impl Iterator<Item = u32> + Clone) -> u32 {
 /// It's what a bus is for, so there's nothing else like that.
 pub(crate) fn check_recorder(bus: &Bus) -> Result<()> {
     let Some(recorder) = &bus.recorder else { return Ok(()) };
-    if bus.device.is_some() || bus.microphone || bus.daw {
+    if bus.device.is_some() || bus.microphone || bus.daw || !bus.heard_by.is_empty() {
         return Err(format!("{} can't be a recorder and something else", bus.name));
     }
     recorder.format().check(bus.channels).map_err(|e| format!("{}: {e}", bus.name))
@@ -877,6 +900,15 @@ impl Config {
             if (bus.microphone || bus.daw) && bus.device.is_some() {
                 return Err(format!("{} can't have a device and be a microphone", bus.name));
             }
+            if !bus.heard_by.is_empty() && bus.device.is_some() {
+                return Err(format!("{} can't have a device and be recorded by applications", bus.name));
+            }
+            for app in &bus.heard_by {
+                let same = self.buses.iter().flat_map(|b| &b.heard_by).filter(|a| a.eq_ignore_ascii_case(app));
+                if app.is_empty() || app.chars().any(char::is_control) || same.count() > 1 {
+                    return Err(format!("{app:?} can't record {}, or is there twice", bus.name));
+                }
+            }
             check_recorder(bus)?;
             bus.vban.check()?;
             bus.levels.keys().try_for_each(|id| place(id).map(drop))?;
@@ -905,7 +937,7 @@ impl Config {
     /// The IDs of the devices applications see, but for those of inserts.
     fn cables(&self) -> impl Iterator<Item = &str> {
         let outputs = self.inputs.iter().filter(|i| i.sources.iter().any(|s| s.from == From::Output));
-        let microphones = self.buses.iter().filter(|b| b.microphone);
+        let microphones = self.buses.iter().filter(|b| b.microphone || !b.heard_by.is_empty());
         outputs.map(|i| i.id.as_str()).chain(microphones.map(|b| b.id.as_str()))
     }
 }

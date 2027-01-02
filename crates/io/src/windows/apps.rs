@@ -1,8 +1,9 @@
 //! Applications that use audio.
 
-use super::wasapi::{enumerator, id};
+use super::virtual_usb;
+use super::wasapi::{self, enumerator, id};
 use super::{Handle, at};
-use crate::{App, Result};
+use crate::{App, Hears, Listener, Result};
 use std::collections::HashMap;
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::CLSCTX_ALL;
@@ -41,11 +42,12 @@ fn root(all: &HashMap<u32, Process>, mut process: u32) -> u32 {
     process
 }
 
-/// What a process plays to an output
+/// What a process plays to an output, or records from an input
 pub struct Session {
     pub process: u32,
+    /// Or recording
     pub playing: bool,
-    /// The output's ID
+    /// The device's ID
     pub endpoint: String,
     control: IAudioSessionControl2,
 }
@@ -64,21 +66,20 @@ impl Session {
     }
 }
 
-/// What all processes play, or only what they play to one output.
-pub fn sessions(output: Option<&str>) -> Result<Vec<Session>> {
+/// What all processes play or record, or only what they do with one device.
+pub fn sessions(flow: EDataFlow, device: Option<&str>) -> Result<Vec<Session>> {
     let mut found = vec![];
     unsafe {
-        let devices =
-            enumerator()?.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE).map_err(at("EnumAudioEndpoints"))?;
+        let devices = enumerator()?.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE).map_err(at("EnumAudioEndpoints"))?;
         for i in 0..devices.GetCount().map_err(at("GetCount"))? {
-            let Some((device, endpoint)) = devices.Item(i).ok().and_then(|d| id(&d).map(|id| (d, id))) else {
+            let Some((found_device, endpoint)) = devices.Item(i).ok().and_then(|d| id(&d).map(|id| (d, id))) else {
                 continue;
             };
-            if output.is_some_and(|o| o != endpoint) {
+            if device.is_some_and(|d| d != endpoint) {
                 continue;
             }
             let list = || {
-                let manager: IAudioSessionManager2 = device.Activate(CLSCTX_ALL, None)?;
+                let manager: IAudioSessionManager2 = found_device.Activate(CLSCTX_ALL, None)?;
                 manager.GetSessionEnumerator()
             };
             let Ok(list) = list() else { continue };
@@ -102,9 +103,44 @@ pub fn app_name(app: &str) -> String {
 }
 
 pub fn apps() -> Result<Vec<App>> {
+    Ok(named(sessions(eRender, None)?.iter().map(|s| (s.process, s.playing))))
+}
+
+/// The applications that could record, also those that only play: a call may not have begun yet. `playing` is whether
+/// they record now.
+pub fn recorders() -> Result<Vec<App>> {
+    let record = sessions(eCapture, None)?;
+    let record = record.iter().map(|s| (s.process, s.playing));
+    let others = sessions(eRender, None).unwrap_or_default();
+    Ok(named(record.chain(others.iter().map(|s| (s.process, false)))))
+}
+
+/// Who records now, and which of these virtual microphones.
+pub fn listeners(_hears: &[Hears], cables: &[String]) -> Vec<Listener> {
+    let (all, ours) = (processes(), wasapi::own_endpoints().unwrap_or_default());
+    let mut found: Vec<Listener> = vec![];
+    let me = std::process::id();
+    for s in sessions(eCapture, None).unwrap_or_default().iter().filter(|s| s.playing && s.process != me) {
+        let Some(name) = all.get(&s.process).map(|p| &p.name) else { continue };
+        let at = found.iter().position(|l| l.app.eq_ignore_ascii_case(name)).unwrap_or_else(|| {
+            found.push(Listener { app: name.clone(), ..Default::default() });
+            found.len() - 1
+        });
+        let endpoint = ours.iter().find(|e| e.id == s.endpoint);
+        match endpoint.and_then(|e| cables.iter().find(|c| virtual_usb::belongs(e, c))) {
+            Some(cable) if found[at].hears.contains(cable) => {}
+            Some(cable) => found[at].hears.push(cable.clone()),
+            None => found[at].others = true,
+        }
+    }
+    found
+}
+
+/// The applications of these processes, each once. Those that do something come first.
+fn named(processes_with: impl Iterator<Item = (u32, bool)>) -> Vec<App> {
     let all = processes();
     let mut apps: Vec<App> = vec![];
-    for Session { process, playing, .. } in sessions(None)? {
+    for (process, playing) in processes_with {
         let Some(name) = all.get(&process).map(|p| &p.name) else { continue };
         match apps.iter_mut().find(|a| a.id.eq_ignore_ascii_case(name)) {
             Some(app) => app.playing |= playing,
@@ -114,7 +150,7 @@ pub fn apps() -> Result<Vec<App>> {
         }
     }
     apps.sort_by(|a, b| b.playing.cmp(&a.playing).then_with(|| a.id.cmp(&b.id)));
-    Ok(apps)
+    apps
 }
 
 impl Process {
@@ -138,7 +174,7 @@ pub fn find(app: &str) -> Option<u32> {
     let all = processes();
     let me = std::process::id();
     let is_app = |process: &u32| *process != me && all.get(process).is_some_and(|p| p.belongs_to(app));
-    let mut playing = sessions(None).unwrap_or_default();
+    let mut playing = sessions(eRender, None).unwrap_or_default();
     playing.sort_by_key(|s| !s.playing);
     let with_audio = playing.into_iter().map(|s| s.process).find(is_app);
     with_audio.or_else(|| all.keys().copied().filter(|p| is_app(p)).min()).map(|p| root(&all, p))

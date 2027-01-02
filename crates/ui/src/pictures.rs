@@ -7,12 +7,34 @@ use crate::typing::Value;
 use crate::updates;
 use busmix_io::engine::{Cell, Mix};
 use busmix_io::{
-    Bus, Config, Control, DetourPlace, Does, FileKind, Measure, Midi, Paired, Recorder, Session, Signal, Strip,
+    App, Bus, Config, Control, DetourPlace, Does, FileKind, Listener, Measure, Midi, Paired, Recorder, Session, Signal,
+    Strip,
 };
 use gpui::{AppContext, Bounds, Context, HeadlessAppContext, Point, Window, WindowBounds, px, size};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
+
+/// Applications that this computer may not have
+fn hearing(name: &str, mixer: &mut Mixer) {
+    let on = name.starts_with("hearing");
+    let all = [("discord", "Discord"), ("zoom", "Zoom"), ("chrome", "Google Chrome"), ("telegram", "Telegram")];
+    for (bus, app) in [(1, 0), (1, 1), (2, 2)] {
+        let _ = mixer.session.set_heard_by(bus, all[app].0, on);
+    }
+    if !on {
+        return;
+    }
+    mixer.app_names = all.iter().map(|(id, name)| ((*id).into(), (*name).into())).collect();
+    let listener =
+        |app: usize, hears: Vec<String>| Listener { app: all[app].0.into(), others: hears.is_empty(), hears };
+    let bus = mixer.session.layout().bus(1).map(|b| b.id.clone());
+    mixer.pretend_listeners = Some(vec![listener(0, bus.into_iter().collect()), listener(1, vec![])]);
+    let app = |(id, name): &(&str, &str)| App { id: (*id).into(), name: (*name).into(), playing: false, regular: true };
+    if let Some(menu) = &mut mixer.menu {
+        menu.found = Some((vec![], all.iter().map(app).collect()));
+    }
+}
 
 pub fn draw(folder: &Path) -> busmix_io::Result<()> {
     // away from the plugins that this computer's mixer knows; nothing else runs yet
@@ -34,6 +56,8 @@ pub fn draw(folder: &Path) -> busmix_io::Result<()> {
         ("strips", None),
         ("typing", None),
         ("order", None),
+        ("hearing", None),
+        ("hearing-list", Some(List::Listeners(1))),
         ("mono", Some(List::Strip(Fader::Input(1)))),
         ("mono-matrix", Some(List::Matrix(Fader::Input(1)))),
         ("matrix", Some(List::Matrix(Fader::Input(2)))),
@@ -50,6 +74,7 @@ pub fn draw(folder: &Path) -> busmix_io::Result<()> {
         ("main", Some(List::Main)),
         ("sound", Some(List::Sound)),
         ("settings", Some(List::Settings)),
+        ("other-microphone", Some(List::OtherMicrophone)),
         ("update", Some(List::Settings)),
         ("device-volume", Some(List::Strip(Fader::Bus(0)))),
         ("buffer", Some(List::Sound)),
@@ -196,6 +221,7 @@ pub fn draw(folder: &Path) -> busmix_io::Result<()> {
                 }
                 mixer.pretend_loudness = name;
                 mixer.pretend_recorder = name.strip_prefix("recorder-");
+                hearing(name, mixer);
                 mixer.update();
                 mixer.ends = [-14.0, -20.0];
                 if name == "delay" {

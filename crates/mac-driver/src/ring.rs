@@ -60,9 +60,16 @@ impl Ring {
 
     /// What was written for these sample times; silence where nothing was.
     pub fn read(&self, time: i64, pairs: usize, output: &mut [[f32; 2]]) {
+        self.read_some(time, pairs, pairs, output);
+    }
+    /// Only the first pair of each frame
+    pub fn read_first(&self, time: i64, pairs: usize, output: &mut [[f32; 2]]) {
+        self.read_some(time, pairs, 1, output);
+    }
+    fn read_some(&self, time: i64, pairs: usize, wanted: usize, output: &mut [[f32; 2]]) {
         let end = self.end.load(Acquire);
         let start = self.start.load(Acquire).max(end.saturating_sub(FRAMES));
-        for (i, output) in output.chunks_exact_mut(pairs).enumerate() {
+        for (i, output) in output.chunks_exact_mut(wanted).enumerate() {
             let t = time + i as i64;
             let there = (start..end).contains(&t);
             for (f, from) in output.iter_mut().zip(self.frame(t, pairs)) {

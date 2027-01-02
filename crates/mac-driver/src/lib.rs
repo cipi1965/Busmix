@@ -8,6 +8,8 @@
 //! |---|---|---|
 //! | `mic` | a microphone | a hidden output |
 //! | `out` | an output | a hidden microphone |
+//! | `own` | nothing: it's hidden | a hidden output |
+//! | `app` | a microphone that's another one for each application | a hidden output, for those that were given none |
 //!
 //! The mixer sets which cables there are, through a property of the plug-in ([`LIST`]). They stay when it ends, and
 //! after a restart, so that applications don't lose the device they were set to.

@@ -2,8 +2,8 @@
 
 use crate::stream::{Activity, Backend, InputFn, OutputFn, Shape, Stream, scratch};
 use crate::volume::{NONE, Turns, Volume};
-use crate::{App, Cable, Device, Result, Routed, Sound};
-use busmix_engine::{Controls, Frame, MAX_BLOCK, now_ns};
+use crate::{App, Cable, Device, Result, Sound};
+use busmix_engine::{Frame, MAX_BLOCK, now_ns};
 use objc2::AnyThread;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2_app_kit::{NSApplicationActivationPolicy, NSRunningApplication, NSWorkspace};
@@ -15,6 +15,10 @@ use std::ffi::{CStr, c_void};
 use std::ptr::{NonNull, null};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+
+#[path = "mac/hear.rs"]
+mod hear;
+pub use hear::{HEARS, PASSES, Router, listeners, recorders, usual_microphone};
 
 const SYSTEM: AudioObjectID = kAudioObjectSystemObject as u32;
 const GLOBAL: u32 = kAudioObjectPropertyScopeGlobal;
@@ -556,6 +560,9 @@ fn join(joint: &Arc<Joint>, make: impl FnOnce(Shape) -> InputFn) -> Result<Strea
 /// Turns off the streams the callback doesn't need. Otherwise, playing to a Bluetooth headset would also open its
 /// microphone, which makes it switch to telephone quality.
 fn use_streams(device: AudioObjectID, proc_id: AudioDeviceIOProcID, scope: u32, on: u32) {
+    use_some_streams(device, proc_id, scope, |_| on != 0);
+}
+fn use_some_streams(device: AudioObjectID, proc_id: AudioDeviceIOProcID, scope: u32, on: impl Fn(usize) -> bool) {
     let count = list::<AudioObjectID>(device, kAudioDevicePropertyStreams, scope).len();
     let Some(proc_id) = proc_id.filter(|_| count > 0) else { return };
     // AudioHardwareIOProcStreamUsage: a pointer, a count, and a flag for each stream
@@ -564,7 +571,7 @@ fn use_streams(device: AudioObjectID, proc_id: AudioDeviceIOProcID, scope: u32, 
     usage[0] = u32::from_ne_bytes(pointer[..4].try_into().unwrap());
     usage[1] = u32::from_ne_bytes(pointer[4..].try_into().unwrap());
     usage[2] = count as u32;
-    usage[3..3 + count].fill(on);
+    usage[3..3 + count].iter_mut().enumerate().for_each(|(n, u)| *u = on(n) as u32);
     // only an optimisation: not all devices support it
     set(device, kAudioDevicePropertyIOProcStreamUsage, scope, &usage[0], 12 + 4 * count);
 }
@@ -808,6 +815,7 @@ pub fn watch(watcher: Watcher) {
 const NOT_INSTALLED: &str = "the Busmix driver isn't installed (see crates/mac-driver/install.sh)";
 const OLD_RATE: &str = "The virtual devices stay at 48 kHz until the new Busmix driver is installed";
 const OLD_CHANNELS: &str = "The virtual devices keep 2 channels until the new Busmix driver is installed";
+const OLD_GIVES: &str = "Applications can't be given a bus until the new Busmix driver is installed";
 /// The driver's property with the list of its devices
 const LIST: u32 = u32::from_be_bytes(*b"bmxl");
 
@@ -815,30 +823,28 @@ const LIST: u32 = u32::from_be_bytes(*b"bmxl");
 pub fn can_share(_app: &str) -> bool {
     false
 }
-pub struct Router;
-impl Router {
-    pub fn new(_controls: Arc<Controls>) -> Self {
-        Self
-    }
-    pub fn set(&mut self, _apps: Vec<Routed>, _cables: &[Cable], _rate: u32, _hidden: Vec<String>) {}
-}
 
 /// Makes the driver have exactly these devices, all with this rate. Those that stay aren't interrupted, unless the
 /// rate changes. The answer is false if some take longer to appear or change.
 pub fn set_cables(cables: &[Cable], rate: u32) -> Result<bool> {
-    let bundle = CFString::from_str("dev.busmix.driver");
-    let driver = translate(kAudioHardwarePropertyTranslateBundleIDToPlugIn, &bundle).ok_or(NOT_INSTALLED)?;
+    let driver = driver().ok_or(NOT_INSTALLED)?;
+    let shared = lock(&hear::LINE);
     let usual = rate == Sound::default().rate;
     // what's as usual isn't said, as older drivers don't know that there's a choice
-    let text_for = |rated: bool, wide: bool| {
+    let text_for = |rated: bool, wide: bool, given: bool| {
         let line = |c: &Cable| {
             let channels = if wide && c.channels != 2 { format!("\t{}", c.channels) } else { String::new() };
-            format!("{}\t{}\t{}{channels}\n", if c.microphone { "mic" } else { "out" }, c.id, c.name)
+            let kind = match c.microphone {
+                true if c.hidden && given => "own",
+                true => "mic",
+                false => "out",
+            };
+            format!("{kind}\t{}\t{}{channels}\n", c.id, c.name)
         };
         let first = if rated && !usual { format!("rate\t{rate}\n") } else { String::new() };
-        first + &cables.iter().map(line).collect::<String>()
+        first + &cables.iter().map(line).collect::<String>() + if given { &shared } else { "" }
     };
-    let wanted = text_for(true, true);
+    let wanted = text_for(true, true, true);
     let now = text(driver, LIST).ok_or("the installed Busmix driver is too old (see crates/mac-driver/install.sh)")?;
     let ready = || {
         cables.iter().all(|c| {
@@ -854,16 +860,11 @@ pub fn set_cables(cables: &[Cable], rate: u32) -> Result<bool> {
     if now == wanted {
         return Ok(ready());
     }
-    let send = |text: &str| {
-        let text = CFString::from_str(text);
-        let data: *const CFString = &*text;
-        check(set(driver, LIST, GLOBAL, &data, size_of_val(&data)), "changing the virtual devices")
-    };
-    if let Err(e) = send(&wanted) {
+    if let Err(e) = send(driver, &wanted) {
         // an older driver: the devices themselves still work, and are converted
-        for (rated, wide, why) in [(true, false, OLD_CHANNELS), (false, false, OLD_RATE)] {
-            let less = text_for(rated, wide);
-            if less != wanted && (now == less || send(&less).is_ok()) {
+        for (rated, wide, why) in [(true, true, OLD_GIVES), (true, false, OLD_CHANNELS), (false, false, OLD_RATE)] {
+            let less = text_for(rated, wide, false);
+            if less != wanted && (now == less || send(driver, &less).is_ok()) {
                 return Err(why.into());
             }
         }
@@ -875,6 +876,16 @@ pub fn set_cables(cables: &[Cable], rate: u32) -> Result<bool> {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     Ok(ready())
+}
+
+fn driver() -> Option<AudioObjectID> {
+    let bundle = CFString::from_str("dev.busmix.driver");
+    translate(kAudioHardwarePropertyTranslateBundleIDToPlugIn, &bundle)
+}
+fn send(driver: AudioObjectID, text: &str) -> Result<()> {
+    let text = CFString::from_str(text);
+    let data: *const CFString = &*text;
+    check(set(driver, LIST, GLOBAL, &data, size_of_val(&data)), "changing the virtual devices")
 }
 
 fn mixer_uid(id: &str) -> String {

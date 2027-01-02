@@ -70,6 +70,26 @@ A physical bus's fader can also be its device's volume ("Fader sets the device's
 system's volume and mute move the fader as well. When it's first asked, the device is turned down by 3 dB for a moment, as
 some, like NDI's on the Mac, only claim to have a volume. ASIO devices have none.
 
+## Applications that record a bus
+
+"+ Add application" at the bottom of a virtual bus makes an application record that bus instead of the microphone,
+without changing anything in the application (`heard_by` in the file). It says "Recording" while it does. Each application
+records one bus at a time. Taking it out of the list or quitting Busmix gives back what it had before.
+
+The application has to be set to "Default" in its own settings, and some only follow after a restart. One that's marked
+"uses another microphone" has its own choice: choose the bus there, with "Show as a microphone in other apps" in the bus's
+menu.
+
+On Windows this changes the default microphone of that application, for calls too. Programs that use ASIO can't be
+changed this way. One that records in the first second after it was opened may still have the microphone from before.
+
+On a Mac, "Busmix Microphone" is the default input while a bus has applications. It gives each of them its bus, the
+first two channels of it, and passes your microphone on to all others, which hear it a little later than without Busmix.
+That microphone is open only while one of them records, so the first moment of a recording is missing there. It's the
+default input as it was before, and follows when you choose another one in System Settings. "Microphone for all other
+applications" in Settings chooses a fixed one (`microphone` under `[sound]` in the file). This needs the Busmix driver
+of this version.
+
 ## Options
 
 "Options" on a strip, one of its badges or its waveform opens a window with its effects, insert, plugins, matrix and
